@@ -1,0 +1,6 @@
+[submodule "tools/mothbridge-pascal/mothbridge-630"]
+	path = tools/mothbridge-pascal/mothbridge-630
+	url = https://github.com/nvsaim/mothbridge-630.git
+[submodule "tools/mothbridge-pascal/nmx-intel"]
+	path = tools/mothbridge-pascal/nmx-intel
+	url = https://github.com/kitsuneislife/nmx-intel.git
