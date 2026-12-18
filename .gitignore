@@ -1,0 +1,12 @@
+.DS_Store
+*.o
+*.d
+*.bak*
+*.orig
+*.log
+*.ips
+*.spin
+build/
+backups/
+*.tar.gz
+*.zip

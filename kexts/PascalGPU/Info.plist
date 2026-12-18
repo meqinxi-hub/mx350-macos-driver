@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>PascalGPU</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.mx350.pascalgpu</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>PascalGPU</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.43.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.43.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>PascalGPU</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.mx350.pascalgpu</string>
+			<key>IOClass</key>
+			<string>PascalGPU</string>
+			<key>IONameMatch</key>
+			<string>pci10de,1c94</string>
+			<key>IOPCIMatch</key>
+			<string>0x1c9410de</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x1c9410de</string>
+			<key>IOProbeScore</key>
+			<integer>2000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOACPIFamily</key>
+		<string>1.0.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>1.0.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>8.0</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Root</string>
+</dict>
+</plist>

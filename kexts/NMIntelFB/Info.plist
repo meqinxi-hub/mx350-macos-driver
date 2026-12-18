@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>NMIntelFB</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.nullmoth.NMIntelFB</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>NMIntelFB</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1</string>
+	<key>CFBundleVersion</key>
+	<string>0.1</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>NMIntelFB</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.nullmoth.NMIntelFB</string>
+			<key>IOClass</key>
+			<string>NMIntelFB</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x9b418086 0x9b3e8086 0x3e9b8086</string>
+			<key>IOProbeScore</key>
+			<integer>60000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>NMIntelFBClaim</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.nullmoth.NMIntelFB</string>
+			<key>IOClass</key>
+			<string>NMIntelFBClaim</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x9b418086 0x9b3e8086 0x3e9b8086</string>
+			<key>IOProbeScore</key>
+			<integer>90000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>NMIntelFBPanel</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.nullmoth.NMIntelFB</string>
+			<key>IOClass</key>
+			<string>NMIntelFB</string>
+			<key>IOProbeScore</key>
+			<integer>60000</integer>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>nm-intel-panel</key>
+				<true/>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>IOService</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.AppleGraphicsDeviceControl</key>
+		<string>1.0.0</string>
+		<key>com.apple.iokit.IOGraphicsFamily</key>
+		<string>1.0.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>1.0.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>8.0</string>
+	</dict>
+</dict>
+</plist>
