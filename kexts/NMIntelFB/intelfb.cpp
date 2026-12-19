@@ -13,6 +13,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOFramebufferShared.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <libkern/OSAtomic.h>
@@ -270,16 +271,28 @@ class NMIntelFB : public IOFramebuffer {
     volatile int fRamMode = 0;        // 0 firmware pages, 1 one RAM buffer, 2 two RAM buffers flipped
     volatile unsigned fFront = 0;     // the buffer PLANE_SURF was last set to
     uint32_t fSurfLow = 0;            // PLANE_SURF's non-address bits, kept on every flip
-    // Intel Gen9+ 64x64 ARGB8888 hardware cursor plane (CUR_CTL/CUR_BASE/CUR_POS)
+    // Intel Gen9+ 64x64 ARGB8888 hardware cursor plane (CUR_CTL/CUR_BASE/CUR_POS).
+    // cursorImage in setCursorImage() is NOT a pointer: it is the shared-memory cursor frame index (0/1), which Apple's
+    // IOFramebuffer::convertCursorImage() passes through as (void *)(uintptr_t)frame (same as NVRMFB does). Passing it
+    // to convertCursorImage() is also required during IOFramebuffer::postOpen()'s "testingCursor" probe: that call is
+    // how the driver's supported descriptor gets into the IOFBCursorInfo property WindowServer reads to decide whether
+    // to use the hardware cursor at all.
     IOBufferMemoryDescriptor *fCurBuf = nullptr;
+    uint32_t *fCurTmp = nullptr;   // 16 KiB conversion staging for convertCursorImage()
     unsigned long long fCurPages[4] = {}, fCurOldPte[4] = {};
     uint32_t fCurGgtt = 0;
     bool fCurReady = false;
     bool fCurVisible = false;
+    bool fCurPlaneOn = false;
+    bool fCurDdbOk = false;
+    uint32_t fCurDdbStart = 0, fCurDdbEnd = 0;
     SInt32 fCurX = 0, fCurY = 0;
+    uint32_t fCurImgW = 0, fCurImgH = 0, fCurHotX = 0, fCurHotY = 0;
     void curPtes(bool ours);
     bool curInit();
     void curFree();
+    void curApplyStateToHw();
+    void curApplyPlane(bool on);
     void ramPtes(unsigned b, bool ours);
     int ramMap(unsigned b);
     bool flipLatched(unsigned wantUs);
@@ -304,6 +317,34 @@ public:
     }
     IOReturn getAppleSense(IOIndex connectIndex, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override;
     int ramSet(int mode);
+    bool curPlaneEnabled() const { return fCurPlaneOn; }
+    void setCurPlane(bool on) { curApplyPlane(on); }
+    void curRegsInto(char *b, size_t n) {
+        if (!fRegs || fPipe < 0) { snprintf(b, n, "no registers"); return; }
+        const uint32_t pb = 0x7027Cu + (uint32_t)fPipe * 0x1000u;
+        const uint32_t wb = 0x70140u + (uint32_t)fPipe * 0x1000u;
+        const uint32_t *cp = fCurBuf ? (const uint32_t *)fCurBuf->getBytesNoCopy() : nullptr;
+        unsigned nz = 0;
+        if (cp) for (unsigned i = 0; i < 4096; i++) if (cp[i]) nz++;
+        snprintf(b, n, "ready %d plane %d ddbok %d ddb %u..%u img %ux%u hot %u,%u vis %d at %d,%d pcfg %08x curcfg %08x wm0 %08x wmt %08x ctl %08x pos %08x base %08x live %08x pixnz %u p0 %08x p1 %08x",
+                 fCurReady ? 1 : 0, fCurPlaneOn ? 1 : 0, fCurDdbOk ? 1 : 0, fCurDdbStart, fCurDdbEnd,
+                 fCurImgW, fCurImgH, fCurHotX, fCurHotY, fCurVisible ? 1 : 0, (int)fCurX, (int)fCurY,
+                 rd(pb), rd(wb + 0x3Cu), rd(wb), rd(wb + 0x28u), rd(CUR_CTL(fPipe)), rd(CUR_POS(fPipe)),
+                 rd(CUR_BASE(fPipe)), rd(0x700ACu + (uint32_t)fPipe * 0x1000u), nz, cp ? cp[0] : 0, cp ? cp[1] : 0);
+        size_t l = strlen(b);
+        const StdFBShmem_t *sh = (const StdFBShmem_t *)priv;
+        if (l < n) {
+            if (sh) {
+                const unsigned f = sh->frame & 3;
+                snprintf(b + l, n - l, " | sh cap %u act %u show %d obsc %d shld %u shflag %d frame %u sz %ux%u hot %u,%u",
+                         (unsigned)sh->hardwareCursorCapable, (unsigned)sh->hardwareCursorActive,
+                         (int)sh->cursorShow, (int)sh->cursorObscured, (unsigned)sh->hardwareCursorShields,
+                         (int)sh->shieldFlag, (unsigned)sh->frame,
+                         (unsigned)sh->cursorSize[f].width, (unsigned)sh->cursorSize[f].height,
+                         (unsigned)sh->hotSpot[f].x, (unsigned)sh->hotSpot[f].y);
+            } else snprintf(b + l, n - l, " | sh NULL");
+        }
+    }
     // intelfb-0018: the display registers that say whether the panel is lit (pipe, plane, panel power, PWM backlight,
     // first scan-out PTE): logged at sleep and wake, and read on demand through sysctl debug.nmintelfb_regs
     void regsInto(char *b, size_t n) {
@@ -464,7 +505,10 @@ public:
     }
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
         ifb_attr("sa", (uint32_t)attribute);
-        if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+        if (attribute == kIOWindowServerActiveAttribute) {
+            static unsigned nwsa; if (nwsa++ < 16) IFBLOG("wsa: set value 0x%lx (#%u)", (unsigned long)value, nwsa);
+            return kIOReturnSuccess;
+        }
         if (attribute == kIOPowerAttribute) {
             if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); handleEvent(kIOFBNotifyDidPowerOn);
                          return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
@@ -493,11 +537,19 @@ public:
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         ifb_attr("ga", (uint32_t)attribute);
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
-        if (attribute == kIOHardwareCursorAttribute) { if (value) *value = fCurReady ? 1 : 0; return kIOReturnSuccess; }
+        if (attribute == kIOHardwareCursorAttribute) {
+            static unsigned ngc; if (ngc++ < 8) IFBLOG("hwcursor: getAttribute crsr -> %d (#%u)", fCurReady ? 1 : 0, ngc);
+            if (value) *value = fCurReady ? 1 : 0; return kIOReturnSuccess;
+        }
+        if (attribute == kIOCursorControlAttribute) {
+            static int n; if (n++ < 4) IFBLOG("hwcursor: getAttribute crsc #%d", n + 1);
+        }
         return IOFramebuffer::getAttribute(attribute, value);
     }
     IOReturn setCursorImage(void *cursorImage) override;
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
+    void flushCursor() override;
+    void curLogState(const char *tag);
     IOReturn getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value) override;
 };
 
@@ -844,6 +896,7 @@ bool NMIntelFB::startReal(IOService *provider)
     }
     if (!IOFramebuffer::start(provider)) { curFree(); ifb_trail("fb-start-failed"); if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); } OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
     ifb_trail("fb-started");
+    curLogState("after-fb-start");
     setProperty("NMIntelFBPipe", fPipe, 32);
     setProperty("NMIntelFBDisplayVersion", fVer, 32);
     setProperty("built-in", kOSBooleanTrue);   // the panel is the laptop's own (kConnectionFlags says so too)
@@ -1502,10 +1555,32 @@ SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_flips, CTLFLAG_RD | CTLFLAG_LOCKED, (SIn
 SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_flip_waits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gIfbFlipWaits, "frames that waited for the previous flip to reach the panel");
 SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_flip_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gIfbFlipWaitUs, "microseconds spent in those waits");
 SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_flip_late, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gIfbFlipLate, "waits given up after 20 ms (that frame may tear)");
+static int ifb_cur_sysctl SYSCTL_HANDLER_ARGS
+{
+    char b[320] = "no cursor";
+    if (NMIntelFB *fb = gIfbRamFB) fb->curRegsInto(b, sizeof b);
+    return sysctl_handle_string(oidp, b, sizeof b, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_cur, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            ifb_cur_sysctl, "A", "Gen9 hardware cursor: DDB, watermark and CUR_* register state");
+static int ifb_curplane_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    if (NMIntelFB *fb0 = gIfbRamFB) v = fb0->curPlaneEnabled() ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    NMIntelFB *fb = gIfbRamFB;
+    if (!fb) return ENXIO;
+    fb->setCurPlane(v != 0);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_curplane, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,
+            ifb_curplane_sysctl, "I", "1 = program the Gen9 cursor plane (WM/DDB/CUR_CTL/POS/BASE), 0 = protocol only, plane off");
 static void ifb_ram_register(NMIntelFB *fb)
 {
     sysctl_oid *o[] = { &sysctl__debug_nmintelfb_ram, &sysctl__debug_nmintelfb_regs, &sysctl__debug_nmintelfb_flips,
-                        &sysctl__debug_nmintelfb_flip_waits, &sysctl__debug_nmintelfb_flip_wait_us, &sysctl__debug_nmintelfb_flip_late };
+                        &sysctl__debug_nmintelfb_flip_waits, &sysctl__debug_nmintelfb_flip_wait_us, &sysctl__debug_nmintelfb_flip_late,
+                        &sysctl__debug_nmintelfb_cur, &sysctl__debug_nmintelfb_curplane };
     if (fb && !gIfbRamFB) { gIfbRamFB = fb; for (sysctl_oid *x : o) sysctl_register_oid(x); }
     else if (!fb && gIfbRamFB) { for (sysctl_oid *x : o) sysctl_unregister_oid(x); gIfbRamFB = nullptr; }
 }
@@ -1591,13 +1666,18 @@ bool NMIntelFB::curInit()
     PE_parse_boot_argn("ifb_hwcursor", &knob, sizeof(knob));
     if (!knob) { IFBLOG("hwcursor: disabled by ifb_hwcursor=0"); return false; }
 
-    // Place 16 KiB cursor buffer 2 MiB past the primary framebuffer in GGTT
+    // Place the 16 KiB cursor buffer after BOTH RAM scanout buffers in the GGTT. With debug.nmintelfb_ram=2
+// buffer 0 sits at fSurf (firmware offset) and buffer 1 2 MiB past its end; placing the cursor at 0x800000
+// (the old single-buffer spot) overwrote buffer 1's PTEs and made flips scan out cursor pages.
     const unsigned long long fbLen = (unsigned long long)fRowBytes * fHeight;
-    const uint32_t ggtt = (uint32_t)((fSurf + fbLen + 0x1FFFFFull) & ~0x1FFFFFull);
-    if ((uint64_t)ggtt + 16384ull > fApertureLen) {
-        IFBLOG("hwcursor: ggtt 0x%x past aperture 0x%llx", ggtt, (unsigned long long)fApertureLen);
+    const unsigned long long fbPages = (fbLen + 4095ull) & ~4095ull;
+    const unsigned long long ram1 = ((uint64_t)fSurf + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+    const unsigned long long curBase = (ram1 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+    if (curBase + 16384ull > fApertureLen || curBase > 0xFFFFFFFFull) {
+        IFBLOG("hwcursor: ggtt 0x%llx past aperture 0x%llx", curBase, (unsigned long long)fApertureLen);
         return false;
     }
+    const uint32_t ggtt = (uint32_t)curBase;
     if (fMMIO->getLength() < 0x800000ull + ((uint64_t)(ggtt >> 12) + 4ull) * 8ull) {
         IFBLOG("hwcursor: ggtt 0x%x past MMIO len 0x%llx", ggtt, (unsigned long long)fMMIO->getLength());
         return false;
@@ -1638,13 +1718,47 @@ bool NMIntelFB::curInit()
     }
 
     fCurBuf = m;
+    fCurTmp = (uint32_t *)IOMalloc(16384);
+    if (!fCurTmp) {
+        curPtes(false);
+        fCurBuf = nullptr; fCurGgtt = 0;
+        m->complete(); m->release();
+        IFBLOG("hwcursor: conversion staging alloc failed");
+        return false;
+    }
+    bzero(fCurTmp, 16384);
+
+    // Gen9+ display DDB: give the cursor plane a slice inside the 508 usable blocks of this LP display
+    // (dbuf.size = 512 - 4 blocks reserved for the bypass path). PLANE_BUF_CFG_1_A at 0x7027c: start bits 12:0,
+    // end-1 bits 28:16. The primary plane owns 0..446 here; the cursor must stay <= 508 (446..510 overran the
+    // reserved top blocks and caused display FIFO corruption/underrun). The watermark below asks for 32 blocks /
+    // 31 lines, so the allocation must be larger than the watermark (Bspec: blocks >= allocation is invalid).
+    const uint32_t kDdbUsable = 508u;
+    const uint32_t pcfg = rd(0x7027Cu + (uint32_t)fPipe * 0x1000u);
+    const uint32_t ps = pcfg & 0x1FFFu, pr = (pcfg >> 16) & 0x1FFFu;
+    const uint32_t pe = pr ? pr + 1u : 0u;
+    if (pe && pe + 40u <= kDdbUsable) {
+        uint32_t want = pe + 64u;
+        if (want > kDdbUsable) want = kDdbUsable;
+        fCurDdbStart = pe; fCurDdbEnd = want; fCurDdbOk = true;
+    } else if (ps >= 40u && ps <= kDdbUsable) {
+        fCurDdbStart = ps - 48u; fCurDdbEnd = ps; fCurDdbOk = true;
+    }
+
     fCurReady = true;
     fCurVisible = false;
     wr(CUR_CTL(fPipe), 0u);
     wr(CUR_POS(fPipe), 0u);
     wr(CUR_BASE(fPipe), fCurGgtt);
-    IFBLOG("hwcursor: Gen%d pipe %c 64x64 ARGB ready at GGTT 0x%x (phys 0x%llx)",
-           fVer, 'A' + fPipe, fCurGgtt, fCurPages[0]);
+    IFBLOG("hwcursor: Gen%d pipe %c 64x64 ARGB ready at GGTT 0x%x (phys 0x%llx), aperture 0x%llx mmio 0x%llx pcfg=0x%08x prim %u..%u curDdb %u..%u ok=%d",
+           fVer, 'A' + fPipe, fCurGgtt, fCurPages[0], (unsigned long long)fApertureLen, (unsigned long long)fMMIO->getLength(),
+           pcfg, ps, pe, fCurDdbStart, fCurDdbEnd, fCurDdbOk ? 1 : 0);
+
+    // Default ON: the hardware cursor protocol is verified working (IOFBCursorInfo populated, WindowServer calling
+    // setCursorImage(frame)/setCursorState, CURSURFLIVE following CURBASE). ifb_curplane=0 remains a safe off switch.
+    uint32_t planeDefault = 1;
+    PE_parse_boot_argn("ifb_curplane", &planeDefault, sizeof planeDefault);
+    if (planeDefault) curApplyPlane(true);
     return true;
 }
 
@@ -1657,15 +1771,25 @@ void NMIntelFB::curFree()
     }
     fCurReady = false;
     fCurVisible = false;
+    fCurPlaneOn = false;
     fCurGgtt = 0;
+    if (fCurTmp) { IOFree(fCurTmp, 16384); fCurTmp = nullptr; }
     if (fCurBuf) { fCurBuf->complete(); OSSafeReleaseNULL(fCurBuf); }
 }
 
 IOReturn NMIntelFB::setCursorImage(void *cursorImage)
 {
-    if (!fCurReady || !fCurBuf || !fRegs || fPipe < 0) return kIOReturnUnsupported;
-    if (!cursorImage) return kIOReturnBadArgument;
-
+    static SInt64 sCurImgCalls = 0, sCurImgFails = 0;
+    const SInt64 n = OSIncrementAtomic64(&sCurImgCalls) + 1;
+    if (OSNumber *num = OSNumber::withNumber((uint64_t)n, 64)) { setProperty("NMIntelFBCursorImgCalls", num); num->release(); }
+    if (!fCurReady || !fCurBuf || !fCurTmp || !fRegs || fPipe < 0) {
+        static unsigned sBadState = 0; if (++sBadState <= 8) IFBLOG("hwcursor: image bad-state call %lld ready=%d buf=%p tmp=%p pipe=%d", (long long)n, fCurReady?1:0, fCurBuf, fCurTmp, fPipe);
+        return kIOReturnUnsupported;
+    }
+    // cursorImage is the shared-memory frame index 0/1 (not a pointer). convertCursorImage() reads
+    // __private->cursorImages[frame], converts it into our 32-bit descriptor, and ALSO records the descriptor in the
+    // IOFBCursorInfo property when IOFramebuffer::postOpen() is probing (testingCursor); returning Unsupported for
+    // that probe is the normal path, just as NVRMFB does.
     IOHardwareCursorDescriptor desc;
     bzero(&desc, sizeof(desc));
     desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
@@ -1673,78 +1797,179 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
     desc.height = 64;
     desc.width = 64;
     desc.bitDepth = 32;
-    desc.supportedSpecialEncodings = kTransparentEncodedPixel;
-    desc.numColors = 0;
+    desc.maskBitDepth = 0;
     desc.colorEncodings = nullptr;
+    desc.numColors = 0;
     desc.flags = 0;
+    desc.supportedSpecialEncodings = kTransparentEncodedPixel;
 
     IOHardwareCursorInfo info;
     bzero(&info, sizeof(info));
     info.majorVersion = kHardwareCursorInfoMajorVersion;
     info.minorVersion = kHardwareCursorInfoMinorVersion;
-    info.hardwareCursorData = (UInt8 *)fCurBuf->getBytesNoCopy();
-
-    bzero(info.hardwareCursorData, 16384);
+    info.hardwareCursorData = (UInt8 *)fCurTmp;
+    bzero(fCurTmp, 16384);
     if (!convertCursorImage(cursorImage, &desc, &info)) {
         static unsigned sCurFail = 0;
-        if (++sCurFail <= 4) IFBLOG("hwcursor: convertCursorImage declined (%u)", sCurFail);
+        const SInt64 fails = OSIncrementAtomic64(&sCurImgFails) + 1;
+        if (OSNumber *num = OSNumber::withNumber((uint64_t)fails, 64)) { setProperty("NMIntelFBCursorImgFails", num); num->release(); }
+        if (++sCurFail <= 8) IFBLOG("hwcursor: convertCursorImage declined #%u frame %lu", sCurFail, (unsigned long)(uintptr_t)cursorImage);
+        // A real cursor frame WindowServer cannot convert means it will fall back to a software cursor. Leaving our
+        // plane enabled would keep showing the previous cursor image (a stale second pointer on the desktop), so
+        // drop the hardware plane and let the next successful setCursorState() show it again.
+        if (fCurPlaneOn && fCurVisible) { wr(CUR_CTL(fPipe), 0u); fCurVisible = false; }
         return kIOReturnUnsupported;
     }
 
-    // Premultiply RGB by alpha and expand narrower cursor stride into 64x64 plane in-place (bottom-up)
-    const uint32_t cw = info.cursorWidth, ch = info.cursorHeight;
-    if (cw > 0 && cw <= 64 && ch > 0 && ch <= 64) {
-        uint32_t *px = (uint32_t *)info.hardwareCursorData;
-        for (int r = (int)ch - 1; r >= 0; r--) {
-            for (int c = (int)cw - 1; c >= 0; c--) {
-                const uint32_t p = px[(size_t)r * cw + (size_t)c];
-                const uint32_t a = p >> 24;
-                const uint32_t rv = (((p >> 16) & 0xFFu) * a + 127u) / 255u;
-                const uint32_t gv = (((p >> 8) & 0xFFu) * a + 127u) / 255u;
-                const uint32_t bv = ((p & 0xFFu) * a + 127u) / 255u;
-                px[(size_t)r * 64 + (size_t)c] = (a << 24) | (rv << 16) | (gv << 8) | bv;
-            }
-            if (cw < 64) bzero(px + (size_t)r * 64 + cw, (size_t)(64 - cw) * 4);
-        }
-        if (ch < 64) bzero(px + (size_t)ch * 64, (size_t)(64 - ch) * 64 * 4);
+    uint32_t cw = info.cursorWidth, ch = info.cursorHeight;
+    if (!cw || !ch || cw > 64 || ch > 64) {
+        static unsigned sDimFail = 0;
+        if (++sDimFail <= 4) IFBLOG("hwcursor: image %ux%u does not fit 64x64 plane", cw, ch);
+        if (OSNumber *num = OSNumber::withNumber((uint64_t)(uintptr_t)cw * 1000u + ch, 64)) { setProperty("NMIntelFBCursorImgTooBig", num); num->release(); }
+        if (fCurPlaneOn && fCurVisible) { wr(CUR_CTL(fPipe), 0u); fCurVisible = false; }
+        return kIOReturnUnsupported;
     }
-
+    uint32_t *dst = (uint32_t *)fCurBuf->getBytesNoCopy();
+    if (!dst) return kIOReturnNoMemory;
+    bzero(dst, 16384);
+    // convertCursorImage returns straight-alpha 32-bit ARGB packed with cw stride; the Gen9 plane wants premultiplied
+    // ARGB with a fixed 64-pixel stride.
+    for (uint32_t y = 0; y < ch; y++) {
+        const uint32_t *srow = fCurTmp + (size_t)y * cw;
+        uint32_t *drow = dst + (size_t)y * 64;
+        for (uint32_t x = 0; x < cw; x++) {
+            const uint32_t p = srow[x], a = p >> 24;
+            const uint32_t r = (((p >> 16) & 0xFFu) * a + 127u) / 255u;
+            const uint32_t g = (((p >> 8) & 0xFFu) * a + 127u) / 255u;
+            const uint32_t b = ((p & 0xFFu) * a + 127u) / 255u;
+            drow[x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
     for (size_t o = 0; o < 16384; o += 64)
-        __asm__ volatile("clflush %0" : : "m"(((volatile const char *)info.hardwareCursorData)[o]));
+        __asm__ volatile("clflush %0" : : "m"(((volatile const char *)dst)[o]));
     __asm__ volatile("mfence" ::: "memory");
 
+    fCurImgW = cw; fCurImgH = ch; fCurHotX = info.cursorHotSpotX; fCurHotY = info.cursorHotSpotY;
     static unsigned sCurImgs = 0;
-    if (++sCurImgs <= 4)
-        IFBLOG("hwcursor: image %u: %ux%u hot %u,%u", sCurImgs, cw, ch,
-               (unsigned)info.cursorHotSpotX, (unsigned)info.cursorHotSpotY);
+    if (++sCurImgs <= 12)
+        IFBLOG("hwcursor: image %u call %lld frame %lu %ux%u hot %u,%u plane=%d", sCurImgs, (long long)n,
+               (unsigned long)(uintptr_t)cursorImage, cw, ch, (unsigned)info.cursorHotSpotX, (unsigned)info.cursorHotSpotY, fCurPlaneOn ? 1 : 0);
 
-    if (fCurVisible) wr(CUR_BASE(fPipe), fCurGgtt);
+    if (fCurPlaneOn && fCurVisible) {
+        SInt32 px = fCurX, py = fCurY;
+        uint32_t pos = 0;
+        if (px < 0) { pos |= (1u << 15); px = -px; }
+        pos |= ((uint32_t)px & 0x7FFFu);
+        if (py < 0) { pos |= (1u << 31); py = -py; }
+        pos |= (((uint32_t)py & 0x7FFFu) << 16);
+        wr(CUR_CTL(fPipe), 0x27u);
+        wr(CUR_POS(fPipe), pos);
+        wr(CUR_BASE(fPipe), fCurGgtt);
+    }
     return kIOReturnSuccess;
 }
 
 IOReturn NMIntelFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
+    static SInt64 sCurStateCalls = 0;
+    const SInt64 n = OSIncrementAtomic64(&sCurStateCalls) + 1;
+    if ((n & 31) == 1) { if (OSNumber *num = OSNumber::withNumber((uint64_t)n, 64)) { setProperty("NMIntelFBCursorStateCalls", num); num->release(); } }
     if (!fCurReady || !fRegs || fPipe < 0) return kIOReturnUnsupported;
     static unsigned sCurStates = 0;
-    if (++sCurStates <= 2)
-        IFBLOG("hwcursor: state %u: (%d,%d) vis=%d", sCurStates, (int)x, (int)y, visible ? 1 : 0);
+    if (++sCurStates <= 8) {
+        IFBLOG("hwcursor: state %u (call %lld): (%d,%d) vis=%d plane=%d", sCurStates, (long long)n, (int)x, (int)y, visible ? 1 : 0, fCurPlaneOn ? 1 : 0);
+        if (sCurStates == 1) curLogState("state-1");
+    }
     fCurX = x;
     fCurY = y;
     fCurVisible = visible;
-    if (!visible) {
-        wr(CUR_CTL(fPipe), 0u);
-        wr(CUR_BASE(fPipe), fCurGgtt);
-        return kIOReturnSuccess;
-    }
-    uint32_t pos = 0;
-    if (x < 0) pos |= (1u << 15) | ((uint32_t)(-x) & 0x1FFFu);
-    else       pos |= ((uint32_t)x & 0x1FFFu);
-    if (y < 0) pos |= (1u << 31) | (((uint32_t)(-y) & 0x1FFFu) << 16);
-    else       pos |= (((uint32_t)y & 0x1FFFu) << 16);
+    if (fCurPlaneOn) curApplyStateToHw();
+    return kIOReturnSuccess;
+}
 
-    // Gen9+ MCURSOR_MODE_64_ARGB_AX = 0x27 (64x64 32bpp premultiplied ARGB)
-    wr(CUR_CTL(fPipe), 0x27u);
+void NMIntelFB::curApplyStateToHw()
+{
+    if (!fCurReady || !fRegs || fPipe < 0) return;
+    if (!fCurPlaneOn || !fCurVisible) {
+        wr(CUR_CTL(fPipe), 0u);
+        return;
+    }
+    SInt32 px = fCurX, py = fCurY;
+    uint32_t pos = 0;
+    // Gen9 CURPOS: X sign bit 15, |X| bits 14:0; Y sign bit 31, |Y| bits 30:16 (Linux intel_cursor_position).
+    if (px < 0) { pos |= (1u << 15); px = -px; }
+    pos |= ((uint32_t)px & 0x7FFFu);
+    if (py < 0) { pos |= (1u << 31); py = -py; }
+    pos |= (((uint32_t)py & 0x7FFFu) << 16);
+    // Linux i9xx_cursor_update_arm order: WM/DDB were written by curApplyPlane(), then CURCNTR, CURPOS, CURBASE.
+    wr(CUR_CTL(fPipe), 0x27u);   // MCURSOR_MODE_64_ARGB_AX (64x64 32bpp premultiplied ARGB)
     wr(CUR_POS(fPipe), pos);
     wr(CUR_BASE(fPipe), fCurGgtt);
-    return kIOReturnSuccess;
+}
+
+void NMIntelFB::curApplyPlane(bool on)
+{
+    if (!fCurReady || !fRegs || fPipe < 0) { IFBLOG("hwcursor: plane toggle failed (not ready)"); return; }
+    if (!on) {
+        wr(CUR_CTL(fPipe), 0u);
+        fCurPlaneOn = false;
+        IFBLOG("hwcursor: plane OFF");
+        return;
+    }
+    if (!fCurDdbOk) { IFBLOG("hwcursor: plane refused (no cursor DDB slice)"); return; }
+    // Curve: cursor 64x64 ARGB needs 16 KiB = 32 DDB blocks of 512 B, 64 lines. The DDB slice is 64 blocks so the
+    // watermark (blocks 32 < allocation 64) passes the Bspec check. Program all 8 Gen9 watermark levels (0x70140+4*l)
+    // and the transition watermark (0x70168) before enabling CURCNTR; then CUR_BUF_CFG (0x7017c).
+    // lines: 31 (hardware clamps/masks a 64-lines value to 0 on this pipe; 31 is a non-zero prefetch), blocks: 32.
+    const uint32_t wm = (1u << 31) | (31u << 14) | 32u;   // CUR_WM_EN | CUR_WM_LINES(31) | CUR_WM_BLOCKS(32)
+    const uint32_t wbase = 0x70140u + (uint32_t)fPipe * 0x1000u;
+    for (unsigned l = 0; l < 8; l++) wr(wbase + l * 4u, wm);
+    wr(wbase + 0x28u, wm);   // CUR_WM_TRANS(pipe)
+    wr(wbase + 0x3Cu, ((fCurDdbEnd - 1u) << 16) | (fCurDdbStart & 0x1FFFu));   // CUR_BUF_CFG(pipe)
+    fCurPlaneOn = true;
+    IFBLOG("hwcursor: plane ON ddb %u..%u wm=0x%08x", fCurDdbStart, fCurDdbEnd, wm);
+    curApplyStateToHw();
+}
+
+void NMIntelFB::curLogState(const char *tag)
+{
+    if (!priv) { IFBLOG("hwcursor: state[%s] priv=NULL", tag); return; }
+    const int f = priv->frame & (kIOFBNumCursorIndex - 1);
+    const uint64_t pv = (uint64_t)(uintptr_t)priv, sh = (uint64_t)(uintptr_t)sharedCursor;
+    IFBLOG("hwcursor: state[%s] priv=%08x:%08x shared=%08x:%08x cap=%u active=%u shields=%u show=%d obsc=%d loc=%d,%d frame=%d sz=%ux%u hot=%u,%u",
+           tag, (unsigned)(pv >> 32), (unsigned)pv, (unsigned)(sh >> 32), (unsigned)sh,
+           (unsigned)priv->hardwareCursorCapable, (unsigned)priv->hardwareCursorActive, (unsigned)priv->hardwareCursorShields,
+           (int)priv->cursorShow, (int)priv->cursorObscured, (int)priv->cursorLoc.x, (int)priv->cursorLoc.y, (int)priv->frame,
+           (unsigned)priv->cursorSize[f].width, (unsigned)priv->cursorSize[f].height,
+           (unsigned)priv->hotSpot[f].x, (unsigned)priv->hotSpot[f].y);
+    const volatile uint32_t *cp = (const volatile uint32_t *)(const volatile void *)priv->cursor;
+    IFBLOG("hwcursor: cursordata[0..15] %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+           cp[0], cp[1], cp[2], cp[3], cp[4], cp[5], cp[6], cp[7], cp[8], cp[9], cp[10], cp[11], cp[12], cp[13], cp[14], cp[15]);
+    if (sharedCursor) {
+        const uint32_t scLen = (uint32_t)sharedCursor->getLength();
+        const uint32_t *sp = (const uint32_t *)sharedCursor->getBytesNoCopy();
+        if (sp) IFBLOG("hwcursor: sharedCursor len=%u bytes[0..15] %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                       scLen, sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], sp[11], sp[12], sp[13], sp[14], sp[15]);
+        else IFBLOG("hwcursor: sharedCursor len=%u no-bytes", scLen);
+    } else IFBLOG("hwcursor: sharedCursor NULL");
+    const unsigned w = priv->cursorSize[f].width, h = priv->cursorSize[f].height;
+    if (w && h && w <= 256 && h <= 256) {
+        unsigned nz = 0, first = 0xffffffffu; uint32_t firstv = 0;
+        for (unsigned i = 0; i < w * h && i < 8192; i++) { const uint32_t v = cp[i]; if (v) { nz++; if (first == 0xffffffffu) { first = i; firstv = v; } } }
+        const unsigned r5 = w * 5;
+        IFBLOG("hwcursor: cursorpix w=%u h=%u nz=%u first=%d:%08x row5=%08x %08x %08x %08x %08x %08x %08x %08x",
+               w, h, nz, (int)first, firstv,
+               r5 + 8 < 8192 ? cp[r5] : 0, r5 + 9 < 8192 ? cp[r5+1] : 0, r5 + 10 < 8192 ? cp[r5+2] : 0, r5 + 11 < 8192 ? cp[r5+3] : 0,
+               r5 + 12 < 8192 ? cp[r5+4] : 0, r5 + 13 < 8192 ? cp[r5+5] : 0, r5 + 14 < 8192 ? cp[r5+6] : 0, r5 + 15 < 8192 ? cp[r5+7] : 0);
+    }
+}
+
+void NMIntelFB::flushCursor()
+{
+    static SInt64 sCurFlushCalls = 0;
+    const SInt64 n = OSIncrementAtomic64(&sCurFlushCalls) + 1;
+    if ((n & 31) == 1) { if (OSNumber *num = OSNumber::withNumber((uint64_t)n, 64)) { setProperty("NMIntelFBCursorFlushCalls", num); num->release(); } }
+    static unsigned sCurFlushes = 0;
+    if (++sCurFlushes <= 8) IFBLOG("hwcursor: flushCursor %u (call %lld)", sCurFlushes, (long long)n);
+    IOFramebuffer::flushCursor();
 }

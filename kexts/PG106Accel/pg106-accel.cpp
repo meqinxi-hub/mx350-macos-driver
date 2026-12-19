@@ -125,6 +125,37 @@ public:
 // IOAccelDisplayPipe::signalTransactionInterrupt(void *): the family re-checks isTransactionComplete
 extern "C" void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg);
 
+// NMIntelFB's Gen9 double-buffered RAM scanout (intelfb-0017 / intelfb-0019). The panel scans out of one of
+// two RAM buffers in system memory. nmIntelFBRamPages hands over the back buffer (waiting for the previous flip
+// to latch first); nmIntelFBRamFlip points PLANE_SURF at the buffer just written, at the next vblank.
+// Same layout as struct NMIntelFBRamPages in intelfb.cpp.
+#define NMINTELFB_RAM_VERSION 1u
+static const char *const kPgaNmIntelRamFn = "nmIntelFBRamPages";
+static const char *const kPgaNmIntelRamFlipFn = "nmIntelFBRamFlip";
+struct PgaNmIntelRamPages {
+    unsigned int version, pitch;
+    const unsigned long long *pages;
+    unsigned long long count, length;
+    volatile void *kva;
+};
+// WindowServer kernel waits (NVMTL's nvmtl_ws_kernel_waits): PG106Kif's surface_wait asks PascalGPU whether a
+// surface still has a pending GPU mark from WindowServer's commit; the worker waits here before reading it.
+static const char *const kPgaSurfWaitFn = "org.helios300.pg106.kif.surface_wait";
+struct PgaSurfWait {
+    uint32_t abi, size;
+    uint32_t surface_id, timeout_ms, result, pad0;
+};
+// Row hashes for one copy destination. The panel's two RAM buffers alternate, so each keeps its own table:
+// a row is copied (and flushed) only when it differs from what that buffer already holds.
+static constexpr uint32_t kPgaMaxHashRows = 2160;
+struct PgaRowHash {
+    uint64_t row[kPgaMaxHashRows];
+    uintptr_t dst;
+    uint32_t dpitch, wbytes, h, fmt;
+    bool valid;
+};
+static PgaRowHash gPgaRowHashMain;
+
 static const unsigned kPgaStamps = 4096;        // 16 KB of 32-bit stamps, NVAccel's size
 static const unsigned kPgaReadyPollMs = 2000;   // chosen: a Metal app started during bring-up waits at most this long
 static const unsigned kPgaCopyWaitUs = 100000;  // a copy that has not landed in 100 ms: the GPU is stuck, drop the frame
@@ -141,13 +172,14 @@ extern "C" boolean_t ml_at_interrupt_context(void); // Libkern KPI
 enum {
     kStFrames, kStFlips, kStCopiesCE, kStCopiesCPU, kStCpuFB, kStDropBusy, kStDropGeom, kStDropCopy, kStDropFlip,
     kStFlipLate, kStFlipAborted, kStFlipTimeout, kStStampsGPU, kStStampsCPU, kStStampTimeouts, kStVramAllocs,
-    kStVramRefused, kStVaKif, kStVaPlaceholder, kStMapVram, kStMapSys, kStMapSysSkipped, kStMapBudget, kStKifLost, kStDropGpuOff, kStCount
+    kStVramRefused, kStVaKif, kStVaPlaceholder, kStMapVram, kStMapSys, kStMapSysSkipped, kStMapBudget, kStKifLost, kStDropGpuOff,
+    kStFramesRam, kStCount
 };
 static const char *const kStNames[kStCount] = {
     "frames", "flips", "copies_ce", "copies_cpu", "frames_cpu_fb", "dropped_busy", "dropped_geometry",
     "dropped_copy", "dropped_flip", "flip_busy", "flip_aborted", "flip_done_timeout", "stamps_gpu", "stamps_cpu",
     "stamp_timeouts", "vram_allocs", "vram_refused", "va_kif", "va_placeholder", "maps_vram", "maps_sysmem",
-    "maps_sysmem_unwired", "maps_over_budget", "kif_lost", "dropped_gpu_off"
+    "maps_sysmem_unwired", "maps_over_budget", "kif_lost", "dropped_gpu_off", "frames_ramflip"
 };
 static SInt64 gSt[kStCount];
 #define PGA_COUNT(k) OSAddAtomic64(1, &gSt[k])
@@ -860,6 +892,13 @@ struct PgaWorker {
     IOMemoryMap *fbMap = nullptr; uint64_t fbMapPhys = 0, fbMapBytes = 0;   // PG106FB's scanout through BAR1
     enum pga_path lastPath = PGA_PATH_NONE;
     unsigned logs = 0, ringStuck = 0;
+    // NMIntelFB Gen9 panel: the two RAM buffers flipped at vblank and one row-hash table for each
+    const unsigned long long *ramPages[2] = {};
+    PgaRowHash ramHash[2] = {};
+    unsigned ramLogs = 0;
+    bool ramAnnounced = false;
+    unsigned surfLogs = 0;
+    unsigned waitLogs = 0;
 };
 static PgaWorker gW;
 
@@ -1110,11 +1149,6 @@ struct PgaXr10Lut {
 };
 static constexpr PgaXr10Lut kPgaXr10Lut{};
 
-static constexpr uint32_t kPgaMaxHashRows = 2160;
-static uint64_t gPgaRowHash[kPgaMaxHashRows];
-static uintptr_t gPgaHashDst = 0;
-static uint32_t gPgaHashDpitch = 0, gPgaHashWbytes = 0, gPgaHashH = 0, gPgaHashFmt = 0;
-static bool gPgaHashValid = false;
 static uint64_t gPgaRowsCopied = 0, gPgaRowsSkipped = 0;
 
 static inline uint64_t pgaHashRow64(const uint8_t *row, uint32_t wbytes)
@@ -1142,26 +1176,27 @@ static inline uint64_t pgaHashRow64(const uint8_t *row, uint32_t wbytes)
     return h ^ (h >> 30);
 }
 
-static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *src, uint64_t spitch, uint32_t wbytes, uint32_t h, uint32_t fmt = PG106_KIF_FMT_BGRA)
+static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *src, uint64_t spitch, uint32_t wbytes, uint32_t h, uint32_t fmt = PG106_KIF_FMT_BGRA,
+                       PgaRowHash *hs = &gPgaRowHashMain, bool flush = false)
 {
     const uint32_t nw = wbytes / 4;
     const uint8_t *const lut = kPgaXr10Lut.t;
     const bool canHash = (h <= kPgaMaxHashRows) && (((uintptr_t)src & 7u) == 0u);
-    const bool reuse = canHash && gPgaHashValid &&
-        gPgaHashDst == (uintptr_t)dst && gPgaHashDpitch == dpitch &&
-        gPgaHashWbytes == wbytes && gPgaHashH == h && gPgaHashFmt == fmt;
+    const bool reuse = canHash && hs->valid &&
+        hs->dst == (uintptr_t)dst && hs->dpitch == dpitch &&
+        hs->wbytes == wbytes && hs->h == h && hs->fmt == fmt;
     for (uint32_t y = 0; y < h; y++) {
         if ((y & 15u) == 0u && __atomic_load_n(&gPgaGpuOff, __ATOMIC_RELAXED)) {
-            gPgaHashValid = false;
+            hs->valid = false;
             return false;
         }
         if (canHash) {
             const uint64_t rh = pgaHashRow64(src + (uint64_t)y * spitch, wbytes);
-            if (reuse && gPgaRowHash[y] == rh) {
+            if (reuse && hs->row[y] == rh) {
                 gPgaRowsSkipped++;
                 continue;
             }
-            gPgaRowHash[y] = rh;
+            hs->row[y] = rh;
         }
         gPgaRowsCopied++;
         uint8_t *db = (uint8_t *)(uintptr_t)(dst + (uint64_t)y * dpitch);
@@ -1197,18 +1232,53 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
         } else {
             bcopy(sp, db, wbytes);
         }
+        if (flush) {
+            // The display does not snoop CPU caches (intelfb.cpp ramMap): push every copied row to DRAM.
+            for (uint32_t o = 0; o < wbytes; o += 64) __asm__ volatile("clflush %0" : : "m"(db[o]));
+        }
     }
+    if (flush) __asm__ volatile("mfence" ::: "memory");
     if (canHash) {
-        gPgaHashDst = (uintptr_t)dst;
-        gPgaHashDpitch = dpitch;
-        gPgaHashWbytes = wbytes;
-        gPgaHashH = h;
-        gPgaHashFmt = fmt;
-        gPgaHashValid = true;
+        hs->dst = (uintptr_t)dst;
+        hs->dpitch = dpitch;
+        hs->wbytes = wbytes;
+        hs->h = h;
+        hs->fmt = fmt;
+        hs->valid = true;
     } else {
-        gPgaHashValid = false;
+        hs->valid = false;
     }
     return true;
+}
+
+// WindowServer kernel waits: NVMTL marks the surfaces of a composite command buffer pending in PascalGPU when it
+// commits, and its completion thread releases them after the GPU finished and published the surfaces. The worker
+// waits for that mark before reading the surface, so WindowServer's own thread returns from commit once the
+// composite is scheduled instead of waiting for every composite itself. A 100 ms bound matches NVAccel's.
+static void pgaWaitSurface(IOSurface *s)
+{
+    PG106Accel *a = gPga;
+    if (!a || !s) return;
+    uint32_t enabled = 1;
+    pgaBootArg("pga_surfwait", &enabled);
+    if (!enabled) return;
+    IOService *pg = a->copyPG106();
+    if (!pg) return;
+    struct PgaSurfWait w;
+    bzero(&w, sizeof w); w.abi = PG106_KIF_ABI; w.size = sizeof w;
+    w.surface_id = s->getSurfaceID();
+    w.timeout_ms = 100;
+    const uint64_t t0 = pgaNowUs();
+    const IOReturn r = pgaKif(pg, kPgaSurfWaitFn, &w);
+    pg->release();
+    if (r != kIOReturnSuccess) return;
+    const uint64_t us = pgaNowUs() - t0;
+    if (w.result != 0) {
+        static unsigned timeouts = 0;
+        PGA_LOG_CAPPED(timeouts, 8, "surface %u: GPU mark still pending after %llu us (timeout)", w.surface_id, (unsigned long long)us);
+    } else if (us > 4000) {
+        PGA_LOG_CAPPED(gW.surfLogs, 8, "surface %u: GPU composite published after %llu us", w.surface_id, (unsigned long long)us);
+    }
 }
 
 // One frame onto the HDMI screen. Returns when it is on screen, or was dropped (counted).
@@ -1244,6 +1314,57 @@ static void pgaPresent(IOSurface *s)
         return;
     }
     const uint64_t need = sh * sp;
+    pgaWaitSurface(s);
+    // NMIntelFB panel (pga_panel): prefer its Gen9 double-buffered RAM scanout. The back buffer is system RAM,
+    // so the CPU copy is a cached memcpy + clflush of changed rows, and the flip lands at the next vblank
+    // (tear-free). Falls back to the aperture copy below when the panel has not enabled RAM mode.
+    if (path == PGA_PATH_CPU_FB && fb->getProperty("PascalBridgePanel") == kOSBooleanTrue) {
+        uint32_t ramPath = 1;
+        pgaBootArg("pga_rampath", &ramPath);
+        if (ramPath) {
+            struct PgaNmIntelRamPages rp;
+            bzero(&rp, sizeof rp); rp.version = NMINTELFB_RAM_VERSION;
+            const IOReturn rr = pgaKif(fb, kPgaNmIntelRamFn, &rp);
+            if (rr == kIOReturnSuccess && rp.kva && rp.pages && rp.count &&
+                (uint64_t)rp.pitch >= (uint64_t)W * 4 && rp.length >= (uint64_t)rp.pitch * H) {
+                int slot = -1;
+                if (gW.ramPages[0] == rp.pages) slot = 0;
+                else if (gW.ramPages[1] == rp.pages) slot = 1;
+                else if (!gW.ramPages[0]) { gW.ramPages[0] = rp.pages; slot = 0; }
+                else if (!gW.ramPages[1]) { gW.ramPages[1] = rp.pages; slot = 1; }
+                if (slot >= 0) {
+                    const uint8_t *src = pgaSrcCpu(s, md, need);
+                    bool done = false;
+                    if (src && pgaCopyEnter()) {
+                        done = pgaCpuCopy((volatile uint8_t *)(uintptr_t)rp.kva, rp.pitch, src, sp, W * 4, H,
+                                          s->getPixelFormat(), &gW.ramHash[slot], true);
+                        pgaCopyLeave();
+                    }
+                    if (done) {
+                        const IOReturn fr = pgaKif(fb, kPgaNmIntelRamFlipFn, (void *)(uintptr_t)rp.pages);
+                        if (fr == kIOReturnSuccess) {
+                            if (!gW.ramAnnounced) {
+                                gW.ramAnnounced = true;
+                                PGA_LOG("HDMI frames: panel RAM flip (%u bytes, pitch %u)", (unsigned)rp.length, rp.pitch);
+                                a->setProperty("PG106AccelFramePath", "panel RAM flip (CPU copy into RAM back buffer + vblank flip)");
+                            }
+                            PGA_COUNT(kStFramesRam);
+                            PGA_COUNT(kStFlips);
+                            fb->release();
+                            return;
+                        }
+                        PGA_LOG_CAPPED(gW.ramLogs, 4, "panel RAM flip refused (0x%x)", (unsigned)fr);
+                    } else {
+                        PGA_COUNT(kStDropCopy);
+                        fb->release();
+                        return;
+                    }
+                }
+            } else if (rr != kIOReturnSuccess) {
+                PGA_LOG_CAPPED(gW.ramLogs, 2, "panel RAM scanout not ready (0x%x); frames use the aperture path", (unsigned)rr);
+            }
+        }
+    }
     if (path == PGA_PATH_CPU_FB) {
         const uint8_t *src = pgaSrcCpu(s, md, need);
         volatile uint8_t *dst = pgaFbCpu();

@@ -5051,9 +5051,15 @@ IOReturn PascalGPUUserClient::externalMethod(uint32_t selector, IOExternalMethod
     return r;
 }
 
+// Known-good kernel-waits default (same as the version the user confirmed ran smoothly): ON.
+// boot-arg pga_surfwait=0 turns the kernel-waits path off (probe fails, WindowServer falls back to sync waits).
+static int gPgaSurfOn = 1;   // boot-arg pga_surfwait=0/1 overrides (probe fails, WindowServer falls back when 0)
+static void pgaSurfMark(uint32_t id, bool pending);
+
 IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments *a) {
     // 0.40.0: local users also get the native VM/push selectors 11..16 (user VA range only, see nvBind)
-    if (!fAdmin && (selector < 6 || selector > 16 || selector == 10)) return kIOReturnNotPermitted;
+    // 0.43.0+: selector 17 is the NVMTL WindowServer surface mark (no context needed).
+    if (!fAdmin && (selector < 6 || (selector > 16 && selector != 17) || selector == 10)) return kIOReturnNotPermitted;
     uint32_t c = 0;
     if (selector >= 11 && selector <= 16 && !(c = cid())) return kIOReturnNoResources;   // all contexts in use
     switch (selector) {
@@ -5197,9 +5203,149 @@ IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments 
             a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
         return fOwner->nvWait(c, a->scalarInput[0], a->scalarInput[1], a->scalarOutput);
     }
+    case 17: {  // surface-gpu-mark (NVMTL WindowServer kernel waits): surface id, pending (0/1) -> status 0
+        if (a->scalarInputCount != 2 || a->scalarOutputCount != 1 || a->structureInputSize || a->structureOutputSize ||
+            a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
+        if (a->scalarInput[0] > 0xffffffffull || a->scalarInput[1] > 1) return kIOReturnBadArgument;
+        if (a->scalarInput[0] == 0) {   // probe: 0 = kernel waits available, 1 = off
+            a->scalarOutput[0] = gPgaSurfOn ? 0 : 1;
+            return kIOReturnSuccess;
+        }
+        if (gPgaSurfOn) pgaSurfMark((uint32_t)a->scalarInput[0], a->scalarInput[1] != 0);
+        a->scalarOutput[0] = 0;
+        return kIOReturnSuccess;
+    }
     default:
         return kIOReturnUnsupported;
     }
+}
+
+// NVMTL's WindowServer kernel-waits path (surface marks): WindowServer's commit marks the surfaces its composite
+// writes pending here, NVMTL's completion thread releases them when the GPU has finished (and the surfaces are
+// published). PG106Accel's display worker waits on a surface before reading it, so WindowServer's own thread no
+// longer waits in commitAndWaitUntilSubmitted for every composite. Mirrors NVAccel's nvSurfMark/nvSurfWaitReady.
+struct PgaSurfPending { uint32_t id; uint32_t seq; };
+static PgaSurfPending gPgaSurfPend[32];
+static uint32_t gPgaSurfSeq;
+static IOLock *gPgaSurfLock;
+static IOLock *pgaSurfLock() {
+    if (!gPgaSurfLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gPgaSurfLock)) IOLockFree(l);
+    }
+    return gPgaSurfLock;
+}
+static void pgaSurfMark(uint32_t id, bool pending) {
+    IOLock *l = pgaSurfLock();
+    if (!l || !id) return;
+    IOLockLock(l);
+    unsigned slot = 32, oldest = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (gPgaSurfPend[i].id == id) { slot = i; break; }
+        if (slot == 32 && !gPgaSurfPend[i].id) slot = i;
+        if (gPgaSurfPend[i].seq < gPgaSurfPend[oldest].seq) oldest = i;
+    }
+    if (pending) {
+        if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; reuse the oldest
+        gPgaSurfPend[slot].id = id; gPgaSurfPend[slot].seq = ++gPgaSurfSeq;
+    } else if (slot < 32 && gPgaSurfPend[slot].id == id) {
+        gPgaSurfPend[slot].id = 0;
+        IOLockWakeup(l, gPgaSurfPend, false);
+    }
+    IOLockUnlock(l);
+}
+static uint32_t pgaPcieCap(IOPCIDevice *d) {
+    if (!d) return 0;
+    uint8_t p = d->configRead8(0x34) & 0xfcu;
+    for (int i = 0; i < 48 && p >= 0x40; i++) {
+        if (d->configRead16(p) == 0x10) return p;
+        p = d->configRead8(p + 1) & 0xfcu;
+    }
+    return 0;
+}
+static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc) {
+    uint32_t on = 0;
+    if (!pci) return 0;
+    (void)PE_parse_boot_argn("pga_pcie3", &on, sizeof on);
+    if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)on, 32)) { svc->setProperty("PS-pcie-on", n); n->release(); } }
+    if (!on) return 0;
+    const uint32_t cap = pgaPcieCap(pci);
+    if (!cap) return 0;
+    const uint32_t caps = pci->configRead32(cap + 0x0c);
+    const uint16_t st = pci->configRead16(cap + 0x12);
+    const uint16_t ctl2 = pci->configRead16(cap + 0x20);
+    if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)st, 32)) { svc->setProperty("PS-pcie-st0", n); n->release(); } }
+    if ((caps & 0xfu) < 3) return 0;
+    // Climb to the upstream root port (an Intel IOPCIDevice ancestor with its own PCIe capability).
+    IOPCIDevice *rp = nullptr; uint32_t rpcap = 0;
+    uint32_t rpv = 0, rpptr = 0;
+    IOService *p1 = OSDynamicCast(IOService, pci->getParentEntry(gIOServicePlane));
+    IOService *p2 = p1 ? OSDynamicCast(IOService, p1->getParentEntry(gIOServicePlane)) : nullptr;
+    IOPCIDevice *cand = OSDynamicCast(IOPCIDevice, p2);
+    if (cand) {
+        rpv = cand->configRead32(0);
+        rpptr = cand->configRead8(0x34);
+        rpcap = pgaPcieCap(cand);
+        if (rpcap) rp = cand;
+    }
+    if (svc) {
+        if (rpptr || rpv) {
+            if (OSNumber *n = OSNumber::withNumber((uint64_t)rpv, 32)) { svc->setProperty("PS-pcie-rp-vendor", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber((uint64_t)(rpptr | (rpcap << 8) | (rp ? 0x10000u : 0u)), 32)) { svc->setProperty("PS-pcie-rp-probe", n); n->release(); }
+        }
+    }
+    if (rp && svc) {
+        const uint16_t rst = rp->configRead16(rpcap + 0x12);
+        if (OSNumber *n = OSNumber::withNumber((uint64_t)rst, 32)) { svc->setProperty("PS-pcie-rp-st0", n); n->release(); }
+        rp->configWrite16(rpcap + 0x20, (uint16_t)((rp->configRead16(rpcap + 0x20) & ~0xfu) | 3u));
+    }
+    pci->configWrite16(cap + 0x20, (uint16_t)((ctl2 & ~0xfu) | 3u));
+    if (rp) {
+        rp->configWrite16(rpcap + 0x10, (uint16_t)(rp->configRead16(rpcap + 0x10) | 0x20u));
+        IOSleep(100);
+    }
+    pci->configWrite16(cap + 0x10, (uint16_t)(pci->configRead16(cap + 0x10) | 0x20u));
+    IOSleep(300);
+    const uint16_t st3 = pci->configRead16(cap + 0x12);
+    const uint32_t res = (uint32_t)((st3 & 0xfu) | ((st3 & 0x3f0u) << 4));
+    if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)res, 32)) { svc->setProperty("PS-pcie-link", n); n->release(); } }
+    if (rp && svc) {
+        const uint16_t rst3 = rp->configRead16(rpcap + 0x12);
+        const uint32_t rres = (uint32_t)((rst3 & 0xfu) | ((rst3 & 0x3f0u) << 4));
+        if (OSNumber *n = OSNumber::withNumber((uint64_t)rres, 32)) { svc->setProperty("PS-pcie-rp-link", n); n->release(); }
+    }
+    return res;
+}
+static uint64_t gPgaPresentedMask;
+static IOService *gPgaPresentMaskSvc;
+static void pgaPresentedNote(uint32_t id) {
+    if (!id || id >= 64) return;
+    const uint64_t bit = 1ull << id;
+    if (__atomic_fetch_or(&gPgaPresentedMask, bit, __ATOMIC_RELAXED) & bit) return;
+    const uint64_t m = __atomic_load_n(&gPgaPresentedMask, __ATOMIC_RELAXED);
+    if (gPgaPresentMaskSvc) {
+        if (OSNumber *n = OSNumber::withNumber(m, 64)) { gPgaPresentMaskSvc->setProperty("PS-presented-mask", n); n->release(); }
+    }
+    IOLog("PascalGPU: presented surface %u (mask 0x%llx)\n", id, (unsigned long long)m);
+}
+static bool pgaSurfWait(uint32_t id, uint32_t timeout_ms) {
+    if (id) pgaPresentedNote(id);
+    IOLock *l = gPgaSurfLock;
+    if (!l || !id) return true;
+    if (timeout_ms == 0 || timeout_ms > 1000) timeout_ms = 100;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+    bool ready = true;
+    IOLockLock(l);
+    for (;;) {
+        unsigned i = 0;
+        while (i < 32 && gPgaSurfPend[i].id != id) i++;
+        if (i == 32) break;
+        if (mach_absolute_time() >= deadline) { gPgaSurfPend[i].id = 0; ready = false; break; }
+        IOLockSleepDeadline(l, gPgaSurfPend, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(l);
+    return ready;
 }
 
 // 0.40.0: CPU mapping of a BO, type = handle (IOConnectMapMemory64); the caller releases the descriptor
@@ -5231,6 +5377,10 @@ bool PascalGPU::start(IOService *provider) {
     if (!fPci) return false;
     fPci->retain();
     setProperty("PS-version", "0.43.0");
+    gPgaPresentMaskSvc = this;
+    if (OSNumber *pm = OSNumber::withNumber((uint64_t)0, 64)) { setProperty("PS-presented-mask", pm); pm->release(); }
+    { uint32_t on = 1; if (PE_parse_boot_argn("pga_surfwait", &on, sizeof on)) gPgaSurfOn = on ? 1 : 0;
+      setProperty("PS-surface-gpu-marks", gPgaSurfOn ? "on" : "off"); }
     setProperty("IOUserClientClass", "PascalGPUUserClient");   // 0.13.0: pascalctl
     // Truthful PCI-backed registration; this does not claim IOAccelerator or Metal support.
     uint32_t pciId = fPci->configRead32(0x00);
@@ -5297,6 +5447,7 @@ bool PascalGPU::start(IOService *provider) {
     }
     // 0.14.0: la VBIOS resta in memoria per pascalctl reset (liberata in stop)
     registerService();
+    (void)pgaTryPcie3(fPci, this);
     return true;    // resta caricato, così le proprietà si leggono con ioreg
 }
 
@@ -5319,6 +5470,10 @@ struct PgkVram {
     uint32_t flags, pad0;
     uint64_t handle, vram_offset, actual_bytes;
     uint64_t bar1_phys, kva, gpu_va, cookie;
+};
+struct PgkSurfWait {
+    uint32_t abi, size;
+    uint32_t surface_id, timeout_ms, result, pad0;
 };
 inline bool pgkAbiOk(uintptr_t theirs) {
     return ((theirs >> 16) == 1u) && ((theirs & 0xffffu) == 0u);
@@ -5393,6 +5548,14 @@ IOReturn PascalGPU::callPlatformFunction(const OSSymbol *fn, bool waitForFunctio
         const uint64_t bytes = (uint64_t)nchunks * kNvVramChunk;
         fNvVramTotal = (fNvVramTotal >= bytes) ? (fNvVramTotal - bytes) : 0ull;
         IOLockUnlock(fCmdLock);
+        return kIOReturnSuccess;
+    }
+
+    if (pgkStrEq(name, "org.helios300.pg106.kif.surface_wait")) {
+        auto *r = (PgkSurfWait *)p1;
+        if (r->size < sizeof(PgkSurfWait) || !pgkAbiOk(r->abi)) return kIOReturnBadArgument;
+        r->abi = kPgkAbi;
+        r->result = pgaSurfWait(r->surface_id, r->timeout_ms) ? 0u : 1u;
         return kIOReturnSuccess;
     }
 
