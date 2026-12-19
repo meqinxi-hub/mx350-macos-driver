@@ -1149,6 +1149,29 @@ struct PgaXr10Lut {
 };
 static constexpr PgaXr10Lut kPgaXr10Lut{};
 
+static bool pgaHasClflushopt()
+{
+    static int sHas = -1;
+    if (sHas < 0) {
+        uint32_t a = 7, b = 0, c = 0, d = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        sHas = (b & (1u << 23)) ? 1 : 0;
+    }
+    return sHas != 0;
+}
+
+static inline void pgaFlushRange(const void *p, uint32_t len)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    if (pgaHasClflushopt()) {
+        for (uint32_t o = 0; o < len; o += 64)
+            __asm__ volatile(".byte 0x66; clflush %0" : : "m"(b[o]));
+    } else {
+        for (uint32_t o = 0; o < len; o += 64)
+            __asm__ volatile("clflush %0" : : "m"(b[o]));
+    }
+}
+
 static uint64_t gPgaRowsCopied = 0, gPgaRowsSkipped = 0;
 
 static inline uint64_t pgaHashRow64(const uint8_t *row, uint32_t wbytes)
@@ -1185,6 +1208,7 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
     const bool reuse = canHash && hs->valid &&
         hs->dst == (uintptr_t)dst && hs->dpitch == dpitch &&
         hs->wbytes == wbytes && hs->h == h && hs->fmt == fmt;
+    uint32_t copiedRows = 0;
     for (uint32_t y = 0; y < h; y++) {
         if ((y & 15u) == 0u && __atomic_load_n(&gPgaGpuOff, __ATOMIC_RELAXED)) {
             hs->valid = false;
@@ -1199,6 +1223,7 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
             hs->row[y] = rh;
         }
         gPgaRowsCopied++;
+        copiedRows++;
         uint8_t *db = (uint8_t *)(uintptr_t)(dst + (uint64_t)y * dpitch);
         const uint32_t *sp = (const uint32_t *)(src + (uint64_t)y * spitch);
         if (fmt == 0x6c313072u) {
@@ -1233,11 +1258,11 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
             bcopy(sp, db, wbytes);
         }
         if (flush) {
-            // The display does not snoop CPU caches (intelfb.cpp ramMap): push every copied row to DRAM.
-            for (uint32_t o = 0; o < wbytes; o += 64) __asm__ volatile("clflush %0" : : "m"(db[o]));
+            // The display does not snoop CPU caches (intelfb.cpp ramMap): push every copied row to DRAM via pipelined clflushopt.
+            pgaFlushRange(db, wbytes);
         }
     }
-    if (flush) __asm__ volatile("mfence" ::: "memory");
+    if (flush && copiedRows) __asm__ volatile("mfence" ::: "memory");
     if (canHash) {
         hs->dst = (uintptr_t)dst;
         hs->dpitch = dpitch;
@@ -1259,9 +1284,9 @@ static void pgaWaitSurface(IOSurface *s)
 {
     PG106Accel *a = gPga;
     if (!a || !s) return;
-    uint32_t enabled = 1;
-    pgaBootArg("pga_surfwait", &enabled);
-    if (!enabled) return;
+    static int sSurfWait = -1;
+    if (sSurfWait < 0) { uint32_t enabled = 1; pgaBootArg("pga_surfwait", &enabled); sSurfWait = enabled ? 1 : 0; }
+    if (!sSurfWait) return;
     IOService *pg = a->copyPG106();
     if (!pg) return;
     struct PgaSurfWait w;
@@ -1318,10 +1343,12 @@ static void pgaPresent(IOSurface *s)
     // NMIntelFB panel (pga_panel): prefer its Gen9 double-buffered RAM scanout. The back buffer is system RAM,
     // so the CPU copy is a cached memcpy + clflush of changed rows, and the flip lands at the next vblank
     // (tear-free). Falls back to the aperture copy below when the panel has not enabled RAM mode.
-    if (path == PGA_PATH_CPU_FB && fb->getProperty("PascalBridgePanel") == kOSBooleanTrue) {
-        uint32_t ramPath = 1;
-        pgaBootArg("pga_rampath", &ramPath);
-        if (ramPath) {
+    static IOService *sBridgeFb = nullptr; static bool sIsBridge = false;
+    if (fb != sBridgeFb) { sBridgeFb = fb; sIsBridge = (fb->getProperty("PascalBridgePanel") == kOSBooleanTrue); }
+    if (path == PGA_PATH_CPU_FB && sIsBridge) {
+        static int sRamPath = -1;
+        if (sRamPath < 0) { uint32_t ramPath = 1; pgaBootArg("pga_rampath", &ramPath); sRamPath = ramPath ? 1 : 0; }
+        if (sRamPath) {
             struct PgaNmIntelRamPages rp;
             bzero(&rp, sizeof rp); rp.version = NMINTELFB_RAM_VERSION;
             const IOReturn rr = pgaKif(fb, kPgaNmIntelRamFn, &rp);

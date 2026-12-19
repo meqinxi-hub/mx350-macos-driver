@@ -33,6 +33,29 @@ struct NVRMRmHandles { unsigned int version; void *kapiDevice; unsigned int hCli
 #define NMINTELFB_RAM_VERSION 1u
 #define NMINTELFB_FN_RAM      "nmIntelFBRamPages"
 #define NMINTELFB_FN_RAM_FLIP "nmIntelFBRamFlip"   // intelfb-0019: p1 = the pages NVAccel just wrote
+static bool ifbHasClflushopt()
+{
+    static int sHas = -1;
+    if (sHas < 0) {
+        uint32_t a = 7, b = 0, c = 0, d = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        sHas = (b & (1u << 23)) ? 1 : 0;
+    }
+    return sHas != 0;
+}
+
+static inline void ifbFlushRange(const void *p, size_t len)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    if (ifbHasClflushopt()) {
+        for (size_t o = 0; o < len; o += 64)
+            __asm__ volatile(".byte 0x66; clflush %0" : : "m"(b[o]));
+    } else {
+        for (size_t o = 0; o < len; o += 64)
+            __asm__ volatile("clflush %0" : : "m"(b[o]));
+    }
+}
+
 static volatile SInt64 gIfbFlips, gIfbFlipWaits, gIfbFlipWaitUs, gIfbFlipLate;
 struct NMIntelFBRamPages { unsigned int version, pitch; const unsigned long long *pages; unsigned long long count, length; volatile void *kva; };
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1515,7 +1538,7 @@ int NMIntelFB::ramMap(unsigned b)
     // the picture on the panel first, so the switch shows no black frame (buffer 0 reads the aperture: slow, once)
     memcpy(fRam[b]->getBytesNoCopy(), b ? fRam[0]->getBytesNoCopy() : (const void *)fSurfMap->getVirtualAddress(), (size_t)len);
     // the display does not snoop CPU caches: push the copy out to RAM (the copy engine's writes reach RAM themselves)
-    for (size_t o = 0; o < len; o += 64) __asm__ volatile("clflush %0" : : "m"(((volatile const char *)fRam[b]->getBytesNoCopy())[o]));
+    ifbFlushRange(fRam[b]->getBytesNoCopy(), len);
     __asm__ volatile("mfence" ::: "memory");
     ramPtes(b, true);
     for (unsigned i = 0; i < n; i++) if (g[i] != (fRamPages[b][i] | 1ull)) {
@@ -1736,8 +1759,7 @@ bool NMIntelFB::curInit()
     if (!ok) { m->complete(); m->release(); IFBLOG("hwcursor: bad phys pages"); return false; }
 
     bzero(m->getBytesNoCopy(), 65536);
-    for (size_t o = 0; o < 65536; o += 64)
-        __asm__ volatile("clflush %0" : : "m"(((volatile const char *)m->getBytesNoCopy())[o]));
+    ifbFlushRange(m->getBytesNoCopy(), 65536);
     __asm__ volatile("mfence" ::: "memory");
 
     fCurGgtt = ggtt;
@@ -1880,8 +1902,7 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
             drow[x] = (a << 24) | (r << 16) | (g << 8) | b;
         }
     }
-    for (size_t o = 0; o < dirtyBytes; o += 64)
-        __asm__ volatile("clflush %0" : : "m"(((volatile const char *)dst)[o]));
+    ifbFlushRange(dst, dirtyBytes);
     __asm__ volatile("mfence" ::: "memory");
     fCurPrevH = ch;
 
