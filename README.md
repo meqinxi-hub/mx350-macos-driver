@@ -1,6 +1,6 @@
 # MX350 macOS Driver (Pascal GP107 + Intel Gen9 eDP Bridge)
 
-Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP panel** (`1920x1080 @ 59.87 Hz`) on **macOS 26.7.3 (`25G342`)**.
+Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP panel** (`1920x1080 @ 59.95 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
 本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 内屏（NMIntelFB）** 的源码、补丁、配置与编译产物，欢迎社区开发者一起协作优化！
 
@@ -8,38 +8,48 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 
 | Component | Details |
 | --- | --- |
-| **dGPU** | NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB VRAM / 1760 MiB exposed to Metal, 256 MiB BAR1) |
-| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:3e9b`/`9b3e`), Pipe A eDP `1920x1080 @ 59.87 Hz` |
-| **OS** | macOS 26.7.3 (`25G342`), OpenCore |
+| **dGPU** | NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, PCIe **Gen3 x4**, 2048 MiB VRAM / 1760 MiB exposed to Metal, 256 MiB BAR1) |
+| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
+| **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## What Works / 当前已验证功能
+## Latest Milestone (`v4-stable-hwcur128`) / 最新进展
 
-- **Fast Boot (124.4 s -> 35.3 s, -72%)**
-  - Fixed 60 s `AppleGPUWrangler` timeout (`GPUWranglerWaitForPublish: 0xe00002d6`) via `class-code = <00800500>` on `PciRoot(0x0)/Pci(0x2,0x0)` + removing `IOPCIClassMatch` from `NMIntelFB`.
-  - Reduced `ifb_agdc_auto` sleep from `15000 ms` to `500 ms` (`NMIntelFBAGDC` up in 0.5 s).
-  - Removed `NVMTL_EAGER_LINK_PROBE=1` from `nvrm610.conf` (stopped boot CPU storm).
-- **PascalGPU (`kexts/PascalGPU`)**: Native GP107 `PG106KifABI` v1.0 (`CAP_VRAM`), throttled IORegistry writes, tighter `nvIdle()`/`nvWait()` spin-before-sleep.
-- **PG106Accel (`kexts/PG106Accel`)**: 64-bit dirty-row hash skipping (`gPgaRowHash[2160]`) in `pgaCpuCopy()`, throttled `gPgaGpuOff` atomic loads.
-- **NMIntelFB (`kexts/NMIntelFB`)**: Gen9 64x64 ARGB hardware cursor setup (`kTransparentEncodedPixel` + alpha premultiply) and unlocked Gen9 RAM scanout (`fVer < 9`, inspired by `mothbridge-630` patch `9024`).
-- **NVMTLDriver Patch (`patches/nvmtl-456-362-small-surface.patch`)**: Built against `nvidia-macos-driver` commit `fddef5f` (matches `libnvmtl_translate.dylib` without `nvmtl_tile_rewrite`):
-  - `#456`: `nvmtl_mm_compact()` compacts freed entries in `g_mm` when `n >= 4096`.
-  - `#362` Part 2: `NVMTLSurfShadow` caches `<= 64 KB` small IOSurface uploads and bypasses `nvmtl_vk_image_write_host`.
-- **VRAM Reporting Note**: `PascalGPU` detects the full **2048 MiB** (`PS-vram-total-mb = 2048`) and reserves **288 MiB** internally (WPR, firmware, page tables, channels), reporting **1760 MiB** (`1.72 GiB` -> displayed as `1.7 GB` in About This Mac).
+- **PCIe Gen3 x4 Link Training (`PascalGPU` + `pga_pcie3=1`)**
+  - Upgrades MX350 link from Gen1 x4 (`2.5 GT/s`) to **Gen3 x4 (`8.0 GT/s`, `PS-pcie-link = 1027` / `0x403`, `PS-pcie-rp-link = 1027`)**.
+  - Paired with `PG106Accel` double-buffered RAM flip (`debug.nmintelfb_ram = 2`) and `NVMTLDriver` surface-out optimizations (`patches/nvmtl-mx350-surfaceout-optimization.patch`), 900x620 60 Hz animation jumped from **30.6 fps -> ~58.75 fps** (`470 flips / 8.00 s`, zero drops/timeouts/late flips).
+- **Gen9 Native 128x128 Hardware Cursor (`NMIntelFB` V4)**
+  - Upgraded the Intel Gen9 Pipe A hardware cursor plane from `64x64` (`0x27`) to **`128x128` 32bpp premultiplied ARGB (`CUR_CTL = 0x22`, `MCURSOR_MODE_128_ARGB_AX`)** backed by 64 KiB (16 pages) GGTT inside the existing 62-block DDB slice (`446..508`, `CUR_WM = 0x8007c020`).
+  - Fixes `WindowServer` silently disabling the hardware cursor (`vis = 0`) and falling back to Metal software compositing when Accessibility cursor scaling (`mouseDriverCursorSize` > 1.0x, e.g. 1.79x / `50x71 px`) exceeds 64 px.
+  - Zero-lock cursor hot path: removed `OSNumber::withNumber` + `setProperty` allocations from `setCursorState` / `setCursorImage` / `flushCursor` (exposed via atomic counters in `sysctl debug.nmintelfb_cur`), and armed `CUR_BASE = 0` on disable.
+- **VBL Phase-Lock & Wake Hardening (`NMIntelFB` V3/V4.1)**
+  - Phase-locked `vblThread` to hardware `PIPE_DSL` (`0x70000`) + `FRMCOUNT` (`0x70040`) and switched VBL waits to `THREAD_INTERRUPTIBLE` (eliminates permanent +1.0 phantom load average).
+  - Tightened `flipLatched` polling step from `IOSleep(1)` to `250 us` `assert_wait_deadline`.
+  - Hardened `NMIntelFB::setPowerState` wake path to re-arm cursor GGTT PTEs, DDB, watermarks, and `CUR_CTL/POS/BASE` on display wake.
+- **Idle Efficiency & Fast Boot**
+  - Idle `WindowServer` CPU verified at **~0.4%** (`2 flips / 3 s`, `waits = 0`), MX350 idle temperature **~47 °C** (`PS-job-temp-now = 47`).
+  - Fixed 60 s `AppleGPUWrangler` timeout (`class-code = <00800500>` on iGPU), reduced `ifb_agdc_auto` sleep from `15000 ms` -> `500 ms`, and set OpenCore `SetApfsTrimTimeout = 0` (cuts ~6.6 s APFS boot TRIM stall on Intel 660p NVMe).
+- **VRAM Reporting Note**: `PascalGPU` detects the full **2048 MiB** (`PS-vram-total-mb = 2048`) and reserves **288 MiB** internally (WPR, firmware, page tables, channels), reporting **1760 MiB** (`1.72 GiB` -> `1.7 GB` in About This Mac).
 
-## Known Issues — Help Wanted / 待协作优化的问题
+## Known Limitations — Help Wanted / 当前限制与待优化方向
 
-1. **Software Cursor Lag (`NMIntelFB::setCursorImage` not called)**
-   - `NMIntelFB` initializes the Gen9 Pipe A 64x64 ARGB cursor plane and returns `1` for `kIOHardwareCursorAttribute` (`trail: ga:crsr`).
-   - However, `IOFBCursorInfo` remains empty and `WindowServer` calls `setCursorImage` / `setCursorState` **0 times** after login.
-2. **CPU-Copy Frame Path (~30 FPS cap)**
-   - `PG106AccelFramePath` is currently `"CPU copy into the framebuffer's scanout"` (`frames_cpu_fb > 0`, `copies_ce = 0`, `flips = 0`).
-   - Next step: wire `PG106Accel` to `NMIntelFB`'s unlocked Gen9 double-buffered RAM flip (`NMINTELFB_FN_RAM` / `NMINTELFB_FN_RAM_FLIP`) + NVIDIA Copy Engine (target: 60 Hz tear-free).
-3. **Translator Alignment (`libnvmtl_translate.dylib`)**
-   - The bundled `libnvmtl_translate.dylib` does not export `nvmtl_tile_rewrite`, so newer `NVMTLDriver` branches (`680aeb0`) hang `WindowServer` for 40 s on watchdog timeout. Keep `NVMTLDriver` aligned with `fddef5f` until the translator is upgraded together.
+1. **External HDMI Output (Single-Pipe Only)**
+   - `NMIntelFB` currently drives only the built-in eDP panel (`getConnectionCount() == 1`, `mode == 1`, reusing BIOS/GOP Pipe A).
+   - Native HDMI output via Intel Gen9 DDI-B/C requires GMBUS EDID reading, HPD detection, DPLL clock programming, dual-pipe DDB partitioning, and a second `IOFramebuffer` instance. (Workaround: USB DisplayLink dock.)
+2. **S3 Deep Sleep / Resume**
+   - `PascalGPU` does not yet implement full S3 suspend/resume (PCIe Gen3 retrain + VRAM/context restore). For daily use, keep display sleep enabled (`displaysleep 15`) and disable S3 sleep (`sudo pmset -a sleep 0 standby 0 autopoweroff 0`).
+3. **Hardware Video Decode (VideoToolbox)**
+   - Because Intel iGPU runs only `NMIntelFB` (scanout-only without Apple's media/VDA stack), browser/player H.264/HEVC playback relies on CPU decoding.
+4. **256x256 Cursor / HiDPI Scaling**
+   - `128x128` hardware cursor natively covers up to ~2.0x Accessibility pointer scaling; larger sizes or scaled HiDPI modes would need Gen9 Pipe Scaler / `256x256` (`0x23`) DDB watermark tuning.
 
-## Downloads / 编译产物下载
+## Recommended Boot Args & Daily Settings / 推荐引导与电源配置
 
-Prebuilt binaries (`PascalGPU-fullopt.kext`, `PG106Accel.kext`, `NMIntelFB.kext`, patched `NVMTLDriver`, and `nvrm610.conf`) are attached in **Releases (`v0.1.0-alpha`)**.
+```text
+boot-args: darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 pga_pcie3=1
+```
+
+- OpenCore: `Kernel -> Quirks -> SetApfsTrimTimeout = 0`
+- Power (avoid S3 until PascalGPU S3 resume is implemented): `sudo pmset -a sleep 0 standby 0 autopoweroff 0 displaysleep 15`
 
 > Always back up your existing kexts, `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver`, `EFI/OC/config.plist`, and Preboot `AuxiliaryKernelExtensions.kc` before testing.
 
