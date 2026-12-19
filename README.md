@@ -12,7 +12,25 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.1-surfmark-fix`) / 最新进展
+## Latest Milestone (`v6.3.1`) / 最新进展
+
+- **V6.3 / V6.3.1 (`0.44.0-v6.3`) — Fault Isolation, Safe Telemetry & Zero-Spam Video Fallback**
+  - **`PascalGPU.kext` (`0.44.0-v6.3`)**:
+    - Added per-client context state machine (`kNvCtxFree / kNvCtxActive / kNvCtxFaulted / kNvCtxClosing`) with fast-reject for faulted/closing clients in `nvSubmit()` / `nvWait()`, preventing bad clients from repeatedly hammering the shared GR channel.
+    - Hardened `nvClientClosed()` with safe page-table slot quarantine: if the GPU cannot drain or flush TLB cleanly on client teardown, the slot and its PD0/PT tables are quarantined (`kNvCtxFaulted`) instead of being recycled while the MMU could still walk them.
+    - Added low-overhead read-only GP107M telemetry to IORegistry: live die temperature `PS-temp-c` (sampled from `0x020460` every 256 submits only when changed, ~52 °C idle), `PS-ptop-nvdec = 0`, and `PS-nv-fault-count`.
+  - **`NVMTLDriver` (`patches/nvmtl-v6.3-nvdec-guard-and-submitahead.patch`)**:
+    - Verified via `10de:1c94` hardware `PS-ptop` table that this MX350 silicon has **0 physical NVDEC and 0 physical NVENC** (only `GR`, 4x `CE/LCE`, `SEC2`). Added `access(path, R_OK)` guards before `dlopen("libnvdec_*")` in `NVMTLDevice.m` and set `NVMTL_NO_NVDEC=1`, `NVMTL_NO_NVDEC_HEVC=1`, `NVMTL_NO_NVENC=1` in `config/nvrm610.conf` to eliminate wasted probes and log spam.
+    - Hardened `nvmtlSubmitAhead` in `NVMTLEventSync.m` with a local `NSArray *parts = _parts` snapshot against concurrent retirement.
+  - **Safe Allowlist & System Hygiene (`config/nvmtl-allow.txt`)**:
+    - Switched from wildcard `*` to an explicit daily-driver allowlist excluding `loginwindow`, `SecurityAgent`, and sandbox-blocked `iconservicesagent` (eliminating boot-time `WindowServer` watchdog panics and `PascalGPUUserClient` sandbox denials).
+  - **Live Verified Metrics (macOS 26.7.3)**: `PS-pcie-link = 1027` (**Gen3 x4**), `debug.nmintelfb_ram = 3` (triple-buffer mailbox), `frames_ramflip = 454 / 454` (**0 drops, 0 timeouts, 0 GPU faults**), copy **1.32–1.52 ms/frame**, flip **12–16 µs/frame**, GPU **52 °C**, 1-min load **1.12** (CPU **88.4% idle**).
+
+- **V6.2 (`v6.2-daily-opt`) — 6-Slot `pgaSrcCpu` LRU & 32-Client Expansion**
+  - **`PG106Accel.kext`**: Replaced the 1-slot `pgaSrcCpu()` IOSurface mapping cache with a **6-slot LRU cache** (`kPgaCpuSrcSlots = 6`), eliminating per-frame 8 MiB `prepare()`/`map()`/`complete()` + cross-CPU TLB shootdowns across WindowServer's rotating swapchain surfaces; switched `clflushopt` barrier from `mfence` to lighter `sfence` (`ram_copy_us` dropped from **6.00–7.30 ms/frame** to **~1.3–1.8 ms/frame**).
+  - **`PascalGPU.kext`**: Raised multi-client limits (`kNvClients` `8 -> 32`, `kNvMaxUserClients` `16 -> 64`, `kNvBoSlots` `2048 -> 4096`, `kNvMapSlots` `8192 -> 16384`).
+
+### Previous V6.x Milestones (`v6.1-surfmark-fix` / `v6-triplebuf`)
 
 - **Fix 100 ms Window-Drag Stalls (`PascalGPU` V6.1 — `pgaSurfMark` Protocol Alignment)**
   - Fixed a reference-count mismatch between `NVMTLEventSync.m` (which counts overlapping WindowServer command-buffer holders in userspace via `NSCountedSet` and sends a single `pending=false` release when the last holder finishes) and `PascalGPU::pgaSurfMark()` (which previously incremented `refs++` on every `pending=true` and only decremented once on `pending=false`).
@@ -54,8 +72,8 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
    - Native HDMI output via Intel Gen9 DDI-B/C requires GMBUS EDID reading, HPD detection, DPLL clock programming, dual-pipe DDB partitioning, and a second `IOFramebuffer` instance. (Workaround: USB DisplayLink dock.)
 3. **S3 Deep Sleep / Resume**
    - `PascalGPU` does not yet implement full S3 suspend/resume (PCIe Gen3 retrain + VRAM/context restore). For daily use, keep display sleep enabled (`displaysleep 15`) and disable S3 sleep (`sudo pmset -a sleep 0 standby 0 autopoweroff 0`).
-4. **Hardware Video Decode (VideoToolbox)**
-   - Because Intel iGPU runs only `NMIntelFB` (scanout-only without Apple's media/VDA stack), browser/player H.264/HEVC playback relies on CPU decoding. Static wallpapers are recommended over dynamic aerial video wallpapers on the lock screen.
+4. **Hardware Video Decode / Encode (VideoToolbox)**
+   - Hardware `PS-ptop` inspection on this MX350 (`10de:1c94`) confirms **0 physical NVDEC and 0 physical NVENC** (fused off on silicon), and Intel iGPU runs scanout-only `NMIntelFB` without Apple's VDA stack. Browser/player H.264/HEVC playback cleanly falls back to CPU decoding with `NVMTL_NO_NVDEC=1` / `NVMTL_NO_NVENC=1`. Static wallpapers are recommended over dynamic aerial video wallpapers.
 5. **256x256 Cursor / HiDPI Scaling**
    - `128x128` hardware cursor natively covers up to ~2.0x Accessibility pointer scaling; larger sizes or scaled HiDPI modes would need Gen9 Pipe Scaler / `256x256` (`0x23`) DDB watermark tuning.
 
@@ -75,9 +93,3 @@ boot-args: darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 
 - `nullmoth/nvidia-macos-driver`
 - `nvsaim/mothbridge-630`
 - `kitsuneislife/nmx-intel`
-
-
-- **V6.2 (`v6.2-daily-opt`)** — Daily-driver stability & 3.3x–4.0x copy-path speedup:
-  - **`PG106Accel.kext`**: Replaced the 1-slot `pgaSrcCpu()` IOSurface mapping cache with a **6-slot LRU cache** (`kPgaCpuSrcSlots = 6`), eliminating per-frame 8 MiB `prepare()`/`map()`/`complete()` + cross-CPU TLB shootdowns across WindowServer's rotating swapchain surfaces; switched `clflushopt` barrier from `mfence` to lighter `sfence`. Measured `ram_copy_us` dropped from **6.00–7.30 ms/frame** to **1.81 ms/frame** (`0` drops).
-  - **`PascalGPU.kext`**: Raised multi-client limits for wildcard (`*`) Metal acceleration: `kNvClients` `8 -> 32`, `kNvMaxUserClients` `16 -> 64`, `kNvBoSlots` `2048 -> 4096`, `kNvMapSlots` `8192 -> 16384`, `kNvTotalMax` `1 GiB -> 2 GiB`, eliminating `vkCreateDevice -> -2` failures when >8 apps run concurrently.
-  - **`NVMTLDriver.bundle` & Config**: Guarded `SURFNEW`/`SURFSTAT` syslog spam in `NVMTLObjects.m` behind `nvmtl_debug_stats_on()`; opened `nvmtl-allow.txt` (`*`) so `iconservicesagent` and all apps render natively via Metal (fixing macOS 26 Tahoe Liquid Glass icon corruption); cleaned `nvrm610.conf` (`NVMTL_VRAM_HEADROOM_MB=128`, removed experimental knobs); set `1777` permissions on shared shader caches (`aircache`/`spvcache`).
