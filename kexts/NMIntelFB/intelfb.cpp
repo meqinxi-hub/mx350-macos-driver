@@ -323,7 +323,29 @@ class NMIntelFB : public IOFramebuffer {
     bool flipLatched(unsigned wantUs);
     void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fRegs + off) = v; }
     class NMIntelFBBacklight *fBacklight = nullptr;   // intelfb-0020: the panel's brightness control
+    uint32_t fSavedBlcDuty = 0;
+    bool     fBlcAsleep = false;
     void publishBacklight();
+    void blSetDisplayPower(bool on) {
+        if (!fRegs) return;
+        const uint32_t ctl = rd(kBlcCtl), f = rd(kBlcFreq);
+        if (!f || !(ctl & (1u << 31))) return;
+        const uint32_t offDuty = (ctl & (1u << 29)) ? f : 0u;
+        if (!on) {
+            if (!fBlcAsleep) {
+                fSavedBlcDuty = rd(kBlcDuty);
+                fBlcAsleep = true;
+            }
+            wr(kBlcDuty, offDuty);
+            (void)rd(kBlcDuty);
+        } else if (fBlcAsleep) {
+            fBlcAsleep = false;
+            if (rd(kBlcDuty) == offDuty && fSavedBlcDuty != offDuty) {
+                wr(kBlcDuty, fSavedBlcDuty);
+                (void)rd(kBlcDuty);
+            }
+        }
+    }
 public:
     // intelfb-0020: BXT_BLC_PWM_CTL1/FREQ1/DUTY1 (0xC8250/54/58), the PWM the firmware left driving the panel (RTX-22)
     static constexpr uint32_t kBlcCtl = 0xC8250, kBlcFreq = 0xC8254, kBlcDuty = 0xC8258;
@@ -555,8 +577,10 @@ public:
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
         ifb_trail(ordinal ? "sp1" : "sp0");
         { char r[200]; regsInto(r, sizeof r); IFBLOG("power %lu: %s", ordinal, r); }
+        if (!ordinal) blSetDisplayPower(false);
         for (unsigned b = 0; ordinal && b < (unsigned)fRamMode; b++) ramPtes(b, true);   // intelfb-0017: in case the GGTT was rewritten while asleep
         if (ordinal && fCurReady) { curPtes(true); if (fCurPlaneOn) curApplyPlane(true); else setCursorState(fCurX, fCurY, fCurVisible); }
+        if (ordinal) blSetDisplayPower(true);
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         ifb_trail("sp-done");
         return kIOPMAckImplied;
@@ -568,8 +592,9 @@ public:
             return kIOReturnSuccess;
         }
         if (attribute == kIOPowerAttribute) {
-            if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); handleEvent(kIOFBNotifyDidPowerOn);
+            if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); blSetDisplayPower(true); handleEvent(kIOFBNotifyDidPowerOn);
                          return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
+            blSetDisplayPower(false);
             handleEvent(kIOFBNotifyWillPowerOff);
             IOReturn r = IOFramebuffer::setAttribute(attribute, value);
             return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
