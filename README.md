@@ -75,3 +75,9 @@ boot-args: darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 
 - `nullmoth/nvidia-macos-driver`
 - `nvsaim/mothbridge-630`
 - `kitsuneislife/nmx-intel`
+
+
+- **V6.2 (`v6.2-daily-opt`)** — Daily-driver stability & 3.3x–4.0x copy-path speedup:
+  - **`PG106Accel.kext`**: Replaced the 1-slot `pgaSrcCpu()` IOSurface mapping cache with a **6-slot LRU cache** (`kPgaCpuSrcSlots = 6`), eliminating per-frame 8 MiB `prepare()`/`map()`/`complete()` + cross-CPU TLB shootdowns across WindowServer's rotating swapchain surfaces; switched `clflushopt` barrier from `mfence` to lighter `sfence`. Measured `ram_copy_us` dropped from **6.00–7.30 ms/frame** to **1.81 ms/frame** (`0` drops).
+  - **`PascalGPU.kext`**: Raised multi-client limits for wildcard (`*`) Metal acceleration: `kNvClients` `8 -> 32`, `kNvMaxUserClients` `16 -> 64`, `kNvBoSlots` `2048 -> 4096`, `kNvMapSlots` `8192 -> 16384`, `kNvTotalMax` `1 GiB -> 2 GiB`, eliminating `vkCreateDevice -> -2` failures when >8 apps run concurrently.
+  - **`NVMTLDriver.bundle` & Config**: Guarded `SURFNEW`/`SURFSTAT` syslog spam in `NVMTLObjects.m` behind `nvmtl_debug_stats_on()`; opened `nvmtl-allow.txt` (`*`) so `iconservicesagent` and all apps render natively via Metal (fixing macOS 26 Tahoe Liquid Glass icon corruption); cleaned `nvrm610.conf` (`NVMTL_VRAM_HEADROOM_MB=128`, removed experimental knobs); set `1777` permissions on shared shader caches (`aircache`/`spvcache`).

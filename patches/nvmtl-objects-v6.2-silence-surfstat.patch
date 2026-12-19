@@ -1,0 +1,3 @@
+# NVMTLObjects.m (V6.2): Guard unconditional SURFNEW and SURFSTAT syslog(LOG_ERR) calls
+# inside nvmtl_sid_note() behind nvmtl_debug_stats_on() to eliminate continuous logd spam
+# during everyday desktop/browser/video usage.

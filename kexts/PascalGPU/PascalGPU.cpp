@@ -288,14 +288,14 @@ static constexpr uint8_t  kAppPreOs = 0x01, kAppDevinit = 0x04;
 // 0.40.0 (P4): native VM limits (see specs/p4-gpu-vm-push.md)
 static constexpr uint32_t kNvPool = 0x0C000000, kNvPoolEnd = 0x0E000000;          // PD0/PT tables in VRAM, never mapped in a VMM
 static constexpr uint64_t kNvVaLo = 0x100000000ull, kNvVaHi = 0x1000000000ull;     // user VA [4 GiB, 64 GiB)
-static constexpr uint64_t kNvBoMax = 256ull << 20, kNvTotalMax = 1ull << 30;
-static constexpr uint32_t kNvBoSlots = 2048, kNvMapSlots = 8192, kNvSegMax = 64, kNvInflight = 16;
+static constexpr uint64_t kNvBoMax = 256ull << 20, kNvTotalMax = 2ull << 30;
+static constexpr uint32_t kNvBoSlots = 4096, kNvMapSlots = 16384, kNvSegMax = 64, kNvInflight = 16;
 // Device-local GDDR5 VRAM BO arena: [256 MiB, 2016 MiB) = 1760 MiB (safe above kNvPoolEnd=224 MiB, below WPR=2046 MiB)
 static constexpr uint64_t kNvVramBase = 0x10000000ull, kNvVramEnd = 0x7E000000ull, kNvVramChunk = 0x10000ull;
 static constexpr uint32_t kNvVramChunks = (uint32_t)((kNvVramEnd - kNvVramBase) / kNvVramChunk);
 // 0.42.0: native clients with their own address space; PD1 entries of [kNvVaLo, kNvVaHi); pool tables
-static constexpr uint32_t kNvClients = 8, kNvPd1Lo = 8, kNvPd1Hi = 128, kNvPoolTables = (kNvPoolEnd - kNvPool) / 0x1000;
-static constexpr uint32_t kNvMaxUserClients = 16;
+static constexpr uint32_t kNvClients = 32, kNvPd1Lo = 8, kNvPd1Hi = 128, kNvPoolTables = (kNvPoolEnd - kNvPool) / 0x1000;
+static constexpr uint32_t kNvMaxUserClients = 64;
 static constexpr uint32_t kNvHoldMs = 2000, kNvStallMs = 10000, kNvSwitchMs = 20;
 static constexpr uint32_t kNvTrailer = 0xc00, kNvSemOff = 0x40;                     // kGcPb trailer slots, kGcSem fence
 

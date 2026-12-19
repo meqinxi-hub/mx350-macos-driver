@@ -1,0 +1,2 @@
+# Allow all processes to use MX350 Metal (NVMTLDriver)
+*

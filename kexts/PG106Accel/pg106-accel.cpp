@@ -865,6 +865,8 @@ static IORangeAllocator *pgaVaRange() { return gPga ? gPga->fVa : nullptr; }
 // in flight at a time; a frame WindowServer presents while one is in flight past PGA's bound replaces the one queued
 // behind it (NVAccel's async swap, kexts/NVRM/accel).
 struct PgaSrcMap { IOMemoryDescriptor *md; unsigned id; uint64_t bytes, va; uint64_t use; uint32_t epoch; };
+static constexpr unsigned kPgaCpuSrcSlots = 6;
+struct PgaCpuSrcMap { IOMemoryDescriptor *md; IOMemoryMap *map; unsigned id; uint64_t use; };
 struct PgaRingBuf { struct pg106_kif_vram v; };
 struct PgaWorker {
     IOLock *lock = nullptr;
@@ -889,7 +891,8 @@ struct PgaWorker {
     bool infoValid = false;
     PgaSrcMap src[kPgaSrcSlots] = {};
     uint64_t srcTick = 0;
-    IOMemoryMap *cpuSrcMap = nullptr; IOMemoryDescriptor *cpuSrcMd = nullptr; unsigned cpuSrcId = 0;
+    PgaCpuSrcMap cpuSrc[kPgaCpuSrcSlots] = {};
+    uint64_t cpuSrcTick = 0;
     IOMemoryMap *fbMap = nullptr; uint64_t fbMapPhys = 0, fbMapBytes = 0;   // PG106FB's scanout through BAR1
     enum pga_path lastPath = PGA_PATH_NONE;
     unsigned logs = 0, ringStuck = 0;
@@ -1070,9 +1073,11 @@ __attribute__((noinline)) static void pgaSrcDrop(PgaSrcMap *e)
 static void pgaSrcDropAll()
 {
     for (unsigned i = 0; i < kPgaSrcSlots; i++) pgaSrcDrop(&gW.src[i]);
-    if (gW.cpuSrcMap) { gW.cpuSrcMap->release(); gW.cpuSrcMap = nullptr; }
-    if (gW.cpuSrcMd) { gW.cpuSrcMd->complete(); gW.cpuSrcMd->release(); gW.cpuSrcMd = nullptr; }
-    gW.cpuSrcId = 0;
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
+        if (gW.cpuSrc[i].map) { gW.cpuSrc[i].map->release(); gW.cpuSrc[i].map = nullptr; }
+        if (gW.cpuSrc[i].md) { gW.cpuSrc[i].md->complete(); gW.cpuSrc[i].md->release(); gW.cpuSrc[i].md = nullptr; }
+        gW.cpuSrc[i].id = 0; gW.cpuSrc[i].use = 0;
+    }
     if (gW.fbMap) { gW.fbMap->release(); gW.fbMap = nullptr; gW.fbMapPhys = gW.fbMapBytes = 0; }
 }
 // The IOSurface's pages in the accelerator VM (read-only), kept for the next frames that use the same surface.
@@ -1107,14 +1112,24 @@ static uint64_t pgaSrcVa(IOSurface *s, IOMemoryDescriptor *md, uint64_t need)
 static const uint8_t *pgaSrcCpu(IOSurface *s, IOMemoryDescriptor *md, uint64_t need)
 {
     const unsigned id = s->getSurfaceID();
-    if (gW.cpuSrcMd == md && gW.cpuSrcId == id && gW.cpuSrcMap && gW.cpuSrcMap->getLength() >= need)
-        return (const uint8_t *)gW.cpuSrcMap->getVirtualAddress();
-    if (gW.cpuSrcMap) { gW.cpuSrcMap->release(); gW.cpuSrcMap = nullptr; }
-    if (gW.cpuSrcMd) { gW.cpuSrcMd->complete(); gW.cpuSrcMd->release(); gW.cpuSrcMd = nullptr; }
+    PgaCpuSrcMap *victim = &gW.cpuSrc[0];
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
+        PgaCpuSrcMap *e = &gW.cpuSrc[i];
+        if (e->md == md && e->id == id && e->map && e->map->getLength() >= need) {
+            e->use = ++gW.cpuSrcTick;
+            return (const uint8_t *)e->map->getVirtualAddress();
+        }
+        if (!e->md) victim = e;
+        else if (victim->md && e->use < victim->use) victim = e;
+    }
+    if (victim->map) { victim->map->release(); victim->map = nullptr; }
+    if (victim->md) { victim->md->complete(); victim->md->release(); victim->md = nullptr; }
+    victim->id = 0; victim->use = 0;
     if (md->getLength() < need || md->prepare() != kIOReturnSuccess) return nullptr;
     IOMemoryMap *m = md->map(kIOMapReadOnly);
     if (!m) { md->complete(); return nullptr; }
-    md->retain(); gW.cpuSrcMd = md; gW.cpuSrcMap = m; gW.cpuSrcId = id;
+    md->retain();
+    victim->md = md; victim->map = m; victim->id = id; victim->use = ++gW.cpuSrcTick;
     return (const uint8_t *)m->getVirtualAddress();
 }
 // PG106FB's own scanout for the CPU: its kva when it gives one, else its BAR1 address mapped here (write-combined).
@@ -1263,7 +1278,10 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
             pgaFlushRange(db, wbytes);
         }
     }
-    if (flush && copiedRows) __asm__ volatile("mfence" ::: "memory");
+    if (flush && copiedRows) {
+        if (pgaHasClflushopt()) __asm__ volatile("sfence" ::: "memory");
+        else __asm__ volatile("mfence" ::: "memory");
+    }
     if (canHash) {
         hs->dst = (uintptr_t)dst;
         hs->dpitch = dpitch;
