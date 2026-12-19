@@ -12,9 +12,15 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v4-stable-hwcur128`) / 最新进展
+## Latest Milestone (`v5.1-blc-sleep`) / 最新进展
 
-- **PCIe Gen3 x4 Link Training (`PascalGPU` + `pga_pcie3=1`)**
+- **True Display Sleep Backlight Control (`NMIntelFB` V5.1)**
+  - Added polarity-aware `blSetDisplayPower(bool on)` (`BXT_BLC_PWM_CTL1/FREQ1/DUTY1`, `0xC8250/54/58`, respecting bit 29 inverted polarity) hooked into both `setPowerState()` and `setAttribute(kIOPowerAttribute)`.
+  - Saves the current PWM duty and drives backlight to 0% on display sleep (`ordinal == 0`), then restores GGTT PTEs, 128x128 hardware cursor state, and saved backlight brightness on wake (`ordinal != 0`).
+- **Pipelined `clflushopt` DRAM Flush & Lock-Free `pgaPresent` Caching (`PG106Accel` + `NMIntelFB` V5)**
+  - Added runtime CPUID `(7,0).EBX bit 23` detection to use pipelined `clflushopt` (`.byte 0x66; clflush %0`, automatic `clflush` fallback) in `PG106Accel::pgaCpuCopy` and `NMIntelFB` (`ramMap` / `curInit` / `setCursorImage`).
+  - Cached `pga_surfwait`, `pga_rampath`, and `PascalBridgePanel` per framebuffer in `PG106Accel` (eliminating ~120 `PE_parse_boot_argn` and ~60 IORegistry lookups per second) and skipped `mfence` when `copiedRows == 0`.
+- **PCIe Gen3 x4 Link Training (`PascalGPU` + `pga_pcie3=1`, V2)**
   - Upgrades MX350 link from Gen1 x4 (`2.5 GT/s`) to **Gen3 x4 (`8.0 GT/s`, `PS-pcie-link = 1027` / `0x403`, `PS-pcie-rp-link = 1027`)**.
   - Paired with `PG106Accel` double-buffered RAM flip (`debug.nmintelfb_ram = 2`) and `NVMTLDriver` surface-out optimizations (`patches/nvmtl-mx350-surfaceout-optimization.patch`), 900x620 60 Hz animation jumped from **30.6 fps -> ~58.75 fps** (`470 flips / 8.00 s`, zero drops/timeouts/late flips).
 - **Gen9 Native 128x128 Hardware Cursor (`NMIntelFB` V4)**
@@ -24,22 +30,23 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 - **VBL Phase-Lock & Wake Hardening (`NMIntelFB` V3/V4.1)**
   - Phase-locked `vblThread` to hardware `PIPE_DSL` (`0x70000`) + `FRMCOUNT` (`0x70040`) and switched VBL waits to `THREAD_INTERRUPTIBLE` (eliminates permanent +1.0 phantom load average).
   - Tightened `flipLatched` polling step from `IOSleep(1)` to `250 us` `assert_wait_deadline`.
-  - Hardened `NMIntelFB::setPowerState` wake path to re-arm cursor GGTT PTEs, DDB, watermarks, and `CUR_CTL/POS/BASE` on display wake.
 - **Idle Efficiency & Fast Boot**
-  - Idle `WindowServer` CPU verified at **~0.4%** (`2 flips / 3 s`, `waits = 0`), MX350 idle temperature **~47 °C** (`PS-job-temp-now = 47`).
-  - Fixed 60 s `AppleGPUWrangler` timeout (`class-code = <00800500>` on iGPU), reduced `ifb_agdc_auto` sleep from `15000 ms` -> `500 ms`, and set OpenCore `SetApfsTrimTimeout = 0` (cuts ~6.6 s APFS boot TRIM stall on Intel 660p NVMe).
+  - Idle `WindowServer` CPU verified at **~0.4%** (`2 flips / 3 s`, `waits = 0`), MX350 idle temperature **~47–49 °C** (`PS-job-temp-now`).
+  - Fixed 60 s `AppleGPUWrangler` timeout (`class-code = <00800500>` on iGPU), reduced `ifb_agdc_auto` sleep from `15000 ms` -> `500 ms`, and set OpenCore `SetApfsTrimTimeout = 0` (verified APFS boot TRIM scan dropped from **6.591 s -> 0.000 s** on Intel 660p NVMe).
 - **VRAM Reporting Note**: `PascalGPU` detects the full **2048 MiB** (`PS-vram-total-mb = 2048`) and reserves **288 MiB** internally (WPR, firmware, page tables, channels), reporting **1760 MiB** (`1.72 GiB` -> `1.7 GB` in About This Mac).
 
 ## Known Limitations — Help Wanted / 当前限制与待优化方向
 
-1. **External HDMI Output (Single-Pipe Only)**
+1. **Pascal GP107 P-State / Boost Reclocking**
+   - `PascalGPU` runs VBIOS `DEVINIT` (`56 ms`) and keeps the GPU at stable VBIOS boot clocks. Full Windows-level P0 GPU Boost 3.0 reclocking requires NVIDIA-signed PMU Falcon HS firmware + undocumented RM/PMU RPC & GDDR5 MCLK retraining tables.
+2. **External HDMI Output (Single-Pipe Only)**
    - `NMIntelFB` currently drives only the built-in eDP panel (`getConnectionCount() == 1`, `mode == 1`, reusing BIOS/GOP Pipe A).
    - Native HDMI output via Intel Gen9 DDI-B/C requires GMBUS EDID reading, HPD detection, DPLL clock programming, dual-pipe DDB partitioning, and a second `IOFramebuffer` instance. (Workaround: USB DisplayLink dock.)
-2. **S3 Deep Sleep / Resume**
+3. **S3 Deep Sleep / Resume**
    - `PascalGPU` does not yet implement full S3 suspend/resume (PCIe Gen3 retrain + VRAM/context restore). For daily use, keep display sleep enabled (`displaysleep 15`) and disable S3 sleep (`sudo pmset -a sleep 0 standby 0 autopoweroff 0`).
-3. **Hardware Video Decode (VideoToolbox)**
-   - Because Intel iGPU runs only `NMIntelFB` (scanout-only without Apple's media/VDA stack), browser/player H.264/HEVC playback relies on CPU decoding.
-4. **256x256 Cursor / HiDPI Scaling**
+4. **Hardware Video Decode (VideoToolbox)**
+   - Because Intel iGPU runs only `NMIntelFB` (scanout-only without Apple's media/VDA stack), browser/player H.264/HEVC playback relies on CPU decoding. Static wallpapers are recommended over dynamic aerial video wallpapers on the lock screen.
+5. **256x256 Cursor / HiDPI Scaling**
    - `128x128` hardware cursor natively covers up to ~2.0x Accessibility pointer scaling; larger sizes or scaled HiDPI modes would need Gen9 Pipe Scaler / `256x256` (`0x23`) DDB watermark tuning.
 
 ## Recommended Boot Args & Daily Settings / 推荐引导与电源配置
