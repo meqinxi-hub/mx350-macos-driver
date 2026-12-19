@@ -5247,21 +5247,16 @@ static void pgaSurfMark(uint32_t id, bool pending) {
     }
     if (pending) {
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; reuse the oldest
-        if (gPgaSurfPend[slot].id == id) {
-            gPgaSurfPend[slot].refs++;
-        } else {
-            gPgaSurfPend[slot].id = id;
-            gPgaSurfPend[slot].refs = 1;
-        }
+        // NVMTLEventSync counts overlapping command-buffer holders in userspace (NSCountedSet) and sends a
+        // single release (pending=false) when the last holder finishes. Keep one idempotent pending bit per
+        // surface here so overlapping commits never leak refs and stall pgaSurfWait() for 100 ms.
+        gPgaSurfPend[slot].id = id;
+        gPgaSurfPend[slot].refs = 1;
         gPgaSurfPend[slot].seq = ++gPgaSurfSeq;
     } else if (slot < 32 && gPgaSurfPend[slot].id == id) {
-        if (gPgaSurfPend[slot].refs > 1) {
-            gPgaSurfPend[slot].refs--;
-        } else {
-            gPgaSurfPend[slot].id = 0;
-            gPgaSurfPend[slot].refs = 0;
-            IOLockWakeup(l, gPgaSurfPend, false);
-        }
+        gPgaSurfPend[slot].id = 0;
+        gPgaSurfPend[slot].refs = 0;
+        IOLockWakeup(l, gPgaSurfPend, false);
     }
     IOLockUnlock(l);
 }
