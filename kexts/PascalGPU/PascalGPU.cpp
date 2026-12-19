@@ -5224,7 +5224,7 @@ IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments 
 // writes pending here, NVMTL's completion thread releases them when the GPU has finished (and the surfaces are
 // published). PG106Accel's display worker waits on a surface before reading it, so WindowServer's own thread no
 // longer waits in commitAndWaitUntilSubmitted for every composite. Mirrors NVAccel's nvSurfMark/nvSurfWaitReady.
-struct PgaSurfPending { uint32_t id; uint32_t seq; };
+struct PgaSurfPending { uint32_t id; uint32_t seq; uint32_t refs; };
 static PgaSurfPending gPgaSurfPend[32];
 static uint32_t gPgaSurfSeq;
 static IOLock *gPgaSurfLock;
@@ -5247,10 +5247,21 @@ static void pgaSurfMark(uint32_t id, bool pending) {
     }
     if (pending) {
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; reuse the oldest
-        gPgaSurfPend[slot].id = id; gPgaSurfPend[slot].seq = ++gPgaSurfSeq;
+        if (gPgaSurfPend[slot].id == id) {
+            gPgaSurfPend[slot].refs++;
+        } else {
+            gPgaSurfPend[slot].id = id;
+            gPgaSurfPend[slot].refs = 1;
+        }
+        gPgaSurfPend[slot].seq = ++gPgaSurfSeq;
     } else if (slot < 32 && gPgaSurfPend[slot].id == id) {
-        gPgaSurfPend[slot].id = 0;
-        IOLockWakeup(l, gPgaSurfPend, false);
+        if (gPgaSurfPend[slot].refs > 1) {
+            gPgaSurfPend[slot].refs--;
+        } else {
+            gPgaSurfPend[slot].id = 0;
+            gPgaSurfPend[slot].refs = 0;
+            IOLockWakeup(l, gPgaSurfPend, false);
+        }
     }
     IOLockUnlock(l);
 }
@@ -5258,12 +5269,14 @@ static uint32_t pgaPcieCap(IOPCIDevice *d) {
     if (!d) return 0;
     uint8_t p = d->configRead8(0x34) & 0xfcu;
     for (int i = 0; i < 48 && p >= 0x40; i++) {
-        if (d->configRead16(p) == 0x10) return p;
+        if (d->configRead8(p) == 0x10) return p;
         p = d->configRead8(p + 1) & 0xfcu;
     }
     return 0;
 }
-static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc) {
+static inline uint32_t pgaMmioRd32(volatile uint8_t *m, uint32_t off) { return *(volatile uint32_t *)(m + off); }
+static inline void pgaMmioWr32(volatile uint8_t *m, uint32_t off, uint32_t v) { *(volatile uint32_t *)(m + off) = v; }
+static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc, volatile uint8_t *mmio, uint32_t mmioLen) {
     uint32_t on = 0;
     if (!pci) return 0;
     (void)PE_parse_boot_argn("pga_pcie3", &on, sizeof on);
@@ -5272,10 +5285,18 @@ static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc) {
     const uint32_t cap = pgaPcieCap(pci);
     if (!cap) return 0;
     const uint32_t caps = pci->configRead32(cap + 0x0c);
+    const uint32_t caps2 = pci->configRead32(cap + 0x2c);
     const uint16_t st = pci->configRead16(cap + 0x12);
-    const uint16_t ctl2 = pci->configRead16(cap + 0x20);
+    const uint16_t ctl2 = pci->configRead16(cap + 0x30);
     if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)st, 32)) { svc->setProperty("PS-pcie-st0", n); n->release(); } }
+    if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)ctl2, 32)) { svc->setProperty("PS-pcie-ctl2-0", n); n->release(); } }
     if ((caps & 0xfu) < 3) return 0;
+    if (caps2 && !(caps2 & 0x08u)) return 0;
+    if ((st & 0xfu) >= 3) {
+        const uint32_t cur = (uint32_t)((st & 0xfu) | ((st & 0x3f0u) << 4));
+        if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)cur, 32)) { svc->setProperty("PS-pcie-link", n); n->release(); } }
+        return cur;
+    }
     // Climb to the upstream root port (an Intel IOPCIDevice ancestor with its own PCIe capability).
     IOPCIDevice *rp = nullptr; uint32_t rpcap = 0;
     uint32_t rpv = 0, rpptr = 0;
@@ -5294,18 +5315,56 @@ static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc) {
             if (OSNumber *n = OSNumber::withNumber((uint64_t)(rpptr | (rpcap << 8) | (rp ? 0x10000u : 0u)), 32)) { svc->setProperty("PS-pcie-rp-probe", n); n->release(); }
         }
     }
-    if (rp && svc) {
-        const uint16_t rst = rp->configRead16(rpcap + 0x12);
-        if (OSNumber *n = OSNumber::withNumber((uint64_t)rst, 32)) { svc->setProperty("PS-pcie-rp-st0", n); n->release(); }
-        rp->configWrite16(rpcap + 0x20, (uint16_t)((rp->configRead16(rpcap + 0x20) & ~0xfu) | 3u));
-    }
-    pci->configWrite16(cap + 0x20, (uint16_t)((ctl2 & ~0xfu) | 3u));
     if (rp) {
-        rp->configWrite16(rpcap + 0x10, (uint16_t)(rp->configRead16(rpcap + 0x10) | 0x20u));
-        IOSleep(100);
+        const uint32_t rpcaps = rp->configRead32(rpcap + 0x0c);
+        const uint16_t rst = rp->configRead16(rpcap + 0x12);
+        if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)rst, 32)) { svc->setProperty("PS-pcie-rp-st0", n); n->release(); } }
+        if ((rpcaps & 0xfu) < 3) return 0;
+        const uint16_t rctl2 = rp->configRead16(rpcap + 0x30);
+        rp->configWrite16(rpcap + 0x30, (uint16_t)((rctl2 & ~0x000fu) | 0x0003u));
     }
-    pci->configWrite16(cap + 0x10, (uint16_t)(pci->configRead16(cap + 0x10) | 0x20u));
-    IOSleep(300);
+    pci->configWrite16(cap + 0x30, (uint16_t)((ctl2 & ~0x000fu) | 0x0003u));
+    // Nouveau gk104/gp107 GPU-side PCIe Gen3 transition (NV_XP 0x8c1c0 / 0x8b8c0 / 0x8c040):
+    // Pascal locks its own LTSSM target speed to Gen1 after cold boot/devinit until 0x8c040 triggers 8.0 GT/s.
+    if (mmio && mmioLen >= 0x90000u) {
+        const uint32_t xpCap = pgaMmioRd32(mmio, 0x8c1c0u);
+        const uint32_t xp0 = pgaMmioRd32(mmio, 0x8c040u);
+        if (svc) {
+            if (OSNumber *n = OSNumber::withNumber((uint64_t)xpCap, 32)) { svc->setProperty("PS-pcie-xp-8c1c0", n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber((uint64_t)xp0, 32)) { svc->setProperty("PS-pcie-xp-8c040", n); n->release(); }
+        }
+        if ((xpCap & 0x4u) && (xpCap & 0x300000u) == 0u) {
+            if ((xpCap & 0x30000u) != 0x30000u) {
+                pgaMmioWr32(mmio, 0x8c1c0u, (xpCap & ~0x30000u) | 0x30000u);
+            }
+            const uint32_t oldDl = pgaMmioRd32(mmio, 0x8b8c0u);
+            pgaMmioWr32(mmio, 0x8b8c0u, oldDl | 0x4u);
+            bool idle = false;
+            for (int t = 0; t < 200; t++) {
+                if ((pgaMmioRd32(mmio, 0x8c040u) & 0x1fu) == 0u) { idle = true; break; }
+                IOSleep(1);
+            }
+            if (idle) {
+                uint32_t v = pgaMmioRd32(mmio, 0x8c040u) & ~0xc0000u; // 0x00000 = 8.0 GT/s (Gen3)
+                pgaMmioWr32(mmio, 0x8c040u, v);
+                pgaMmioWr32(mmio, 0x8c040u, v | 0x1u);                 // trigger LTSSM link speed change
+                for (int t = 0; t < 100; t++) {
+                    if ((pgaMmioRd32(mmio, 0x8c040u) & 0x1fu) == 0u) break;
+                    IOSleep(2);
+                }
+            }
+            pgaMmioWr32(mmio, 0x8b8c0u, oldDl);
+            const uint32_t xpAfter = pgaMmioRd32(mmio, 0x8c040u);
+            if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)xpAfter, 32)) { svc->setProperty("PS-pcie-xp-after", n); n->release(); } }
+        }
+    }
+    if (rp && (pci->configRead16(cap + 0x12) & 0xfu) < 3u) {
+        for (int t = 0; t < 20 && (rp->configRead16(rpcap + 0x12) & 0x0800u); t++) IOSleep(5);
+        rp->configWrite16(rpcap + 0x10, (uint16_t)(rp->configRead16(rpcap + 0x10) | 0x0020u));
+        IOSleep(10);
+        for (int t = 0; t < 40 && (rp->configRead16(rpcap + 0x12) & 0x0800u); t++) IOSleep(5);
+        IOSleep(20);
+    }
     const uint16_t st3 = pci->configRead16(cap + 0x12);
     const uint32_t res = (uint32_t)((st3 & 0xfu) | ((st3 & 0x3f0u) << 4));
     if (svc) { if (OSNumber *n = OSNumber::withNumber((uint64_t)res, 32)) { svc->setProperty("PS-pcie-link", n); n->release(); } }
@@ -5318,15 +5377,37 @@ static uint32_t pgaTryPcie3(IOPCIDevice *pci, IOService *svc) {
 }
 static uint64_t gPgaPresentedMask;
 static IOService *gPgaPresentMaskSvc;
+static uint32_t gPgaPresentedIds[32];
+static uint32_t gPgaPresentedNext;
 static void pgaPresentedNote(uint32_t id) {
-    if (!id || id >= 64) return;
-    const uint64_t bit = 1ull << id;
-    if (__atomic_fetch_or(&gPgaPresentedMask, bit, __ATOMIC_RELAXED) & bit) return;
-    const uint64_t m = __atomic_load_n(&gPgaPresentedMask, __ATOMIC_RELAXED);
-    if (gPgaPresentMaskSvc) {
-        if (OSNumber *n = OSNumber::withNumber(m, 64)) { gPgaPresentMaskSvc->setProperty("PS-presented-mask", n); n->release(); }
+    if (!id) return;
+    bool addedMask = false;
+    if (id < 64) {
+        const uint64_t bit = 1ull << id;
+        if (!(__atomic_fetch_or(&gPgaPresentedMask, bit, __ATOMIC_RELAXED) & bit)) {
+            addedMask = true;
+            const uint64_t m = __atomic_load_n(&gPgaPresentedMask, __ATOMIC_RELAXED);
+            if (gPgaPresentMaskSvc) {
+                if (OSNumber *n = OSNumber::withNumber(m, 64)) { gPgaPresentMaskSvc->setProperty("PS-presented-mask", n); n->release(); }
+            }
+        }
     }
-    IOLog("PascalGPU: presented surface %u (mask 0x%llx)\n", id, (unsigned long long)m);
+    IOLock *l = pgaSurfLock();
+    if (l) {
+        bool found = false;
+        IOLockLock(l);
+        for (unsigned i = 0; i < 32; i++) if (gPgaPresentedIds[i] == id) { found = true; break; }
+        if (!found) {
+            gPgaPresentedIds[gPgaPresentedNext++ & 31u] = id;
+            if (gPgaPresentMaskSvc) {
+                if (OSData *d = OSData::withBytes(gPgaPresentedIds, sizeof gPgaPresentedIds)) {
+                    gPgaPresentMaskSvc->setProperty("PS-presented-ids", d); d->release();
+                }
+            }
+        }
+        IOLockUnlock(l);
+        if (!found || addedMask) IOLog("PascalGPU: presented surface %u (mask 0x%llx)\n", id, (unsigned long long)__atomic_load_n(&gPgaPresentedMask, __ATOMIC_RELAXED));
+    }
 }
 static bool pgaSurfWait(uint32_t id, uint32_t timeout_ms) {
     if (id) pgaPresentedNote(id);
@@ -5341,7 +5422,7 @@ static bool pgaSurfWait(uint32_t id, uint32_t timeout_ms) {
         unsigned i = 0;
         while (i < 32 && gPgaSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gPgaSurfPend[i].id = 0; ready = false; break; }
+        if (mach_absolute_time() >= deadline) { gPgaSurfPend[i].id = 0; gPgaSurfPend[i].refs = 0; ready = false; break; }
         IOLockSleepDeadline(l, gPgaSurfPend, deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
@@ -5447,7 +5528,7 @@ bool PascalGPU::start(IOService *provider) {
     }
     // 0.14.0: la VBIOS resta in memoria per pascalctl reset (liberata in stop)
     registerService();
-    (void)pgaTryPcie3(fPci, this);
+    (void)pgaTryPcie3(fPci, this, fMmio, fBar0Len);
     return true;    // resta caricato, così le proprietà si leggono con ioreg
 }
 
