@@ -1,0 +1,35 @@
+--- /Users/answers/Desktop/mx350-reverse/backups/v63-20261219/NVMTLDevice.m.pre-v63	2026-12-19 00:20:12
++++ NVMTLDevice.m	2026-12-19 18:32:07
+@@ -397,6 +397,7 @@
+         char dir[1024], path[1200];
+         strlcpy(dir, di.dli_fname, sizeof dir);
+         snprintf(path, sizeof path, "%s/%s", dirname(dir), nvmtl_video_is_blackwell() ? "libnvdec_h264.dylib" : "libnvdec_h264_t2d.dylib");
++        if (access(path, R_OK) != 0) return;
+         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+         if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
+         void *fac = dlsym(h, "NVDecH264_CreateInstance");
+@@ -565,6 +566,7 @@
+         char dir[1024], path[1200];
+         strlcpy(dir, di.dli_fname, sizeof dir);
+         snprintf(path, sizeof path, "%s/libnvdec_hevc.dylib", dirname(dir));
++        if (access(path, R_OK) != 0) return;
+         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+         if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
+         void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
+--- /Users/answers/Desktop/mx350-reverse/backups/v63-20261219/NVMTLEventSync.m.pre-v63	2026-12-19 12:36:16
++++ NVMTLEventSync.m	2026-12-19 18:32:07
+@@ -670,10 +670,12 @@
+ - (BOOL)nvmtlSubmitAhead {
+     // a commit still putting its kernel marks in (nvmtlSubmitWithEvents) must not reach the GPU before them
+     if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;
++    NSArray *parts = _parts;
++    if (!parts) return NO;
+     if (_nextSubmit < _nextPart) _nextSubmit = _nextPart;
+-    while (_nextSubmit < _parts.count) {
++    while (_nextSubmit < parts.count) {
+         if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
+-        NVMTLSubmissionPart *part = _parts[_nextSubmit];
++        NVMTLSubmissionPart *part = parts[_nextSubmit];
+         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
+         if (part->claimed) return NO;
+         if (part->waitEvent) {

@@ -1,2 +1,29 @@
-# Allow all processes to use MX350 Metal (NVMTLDriver)
-*
+# Safe explicit MX350 Metal allowlist (prevents loginwindow/boot daemons from faulting PascalGPU)
+listmetal
+listmetal2
+default_metal
+default_compute
+metal_compute_test
+metal_render_test
+metal_window_test
+mtlprobe
+WindowServer
+Dock
+Finder
+SystemUIServer
+iconservicesagent
+AEMonitor
+Google Chrome
+Google Chrome Helper (GPU)
+Safari
+com.apple.WebKit.GPU
+Terminal
+Activity Monitor
+Preview
+QuickTime Player
+VLC
+IINA
+WallpaperAgent
+WallpaperAerialsExtension
+WallpaperImageExtension
+WallpaperVideoExtension

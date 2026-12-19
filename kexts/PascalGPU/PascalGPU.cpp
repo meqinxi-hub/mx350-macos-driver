@@ -500,7 +500,10 @@ private:
     struct NvMap { uint64_t va, size, off; uint32_t bo, cid; bool used; };
     // 0.42.0: per-client address space = the PD0 tables behind PD1 entries [kNvPd1Lo, kNvPd1Hi). Only the
     // current context (fNvCur) is written into kGdPd1; switching waits for the GPU to be idle.
-    struct NvCtx { bool used; uint32_t gen; uint32_t pd0[kNvPd1Hi - kNvPd1Lo]; };   // gen: fOpenGen of its last submit
+    enum NvCtxState : uint8_t { kNvCtxFree = 0, kNvCtxActive = 1, kNvCtxFaulted = 2, kNvCtxClosing = 3 };
+    struct NvCtx { bool used; uint8_t state; uint16_t faultCount; uint32_t gen; uint32_t pd0[kNvPd1Hi - kNvPd1Lo]; };   // gen: fOpenGen of its last submit
+    uint32_t fNvFaultCount = 0, fNvTempTick = 0;
+    int fNvLastTempC = -999;
     NvBo *fNvBo = nullptr;
     NvMap *fNvMap = nullptr;
     NvCtx fNvCtx[kNvClients + 1] = {};
@@ -4364,7 +4367,13 @@ void PascalGPU::nvFail(const char *why) {
     char t[400]; t[0] = 0;
     jobErrors(t, sizeof t);
     strK("nv", "errors", t); strK("nv", "result", why);
-    putK("nv", "fault-ctx", fNvCur);                       // 0.42.0: only the current context was running
+    if (fNvCur && fNvCur <= kNvClients) {
+        fNvCtx[fNvCur].state = kNvCtxFaulted;
+        fNvCtx[fNvCur].faultCount++;
+    }
+    fNvFaultCount++;
+    putK("nv", "fault-ctx", fNvCur);                       // 0.44.0: isolate faulting context state
+    putK("nv", "fault-count", fNvFaultCount);
     bool st = chanStop();
     strK("nv", "stopped", st ? "Yes" : "No");
     fSession = 2; fCodeValid = false;
@@ -4569,7 +4578,7 @@ uint32_t PascalGPU::nvOpenCtx() {
     IOLockLock(fCmdLock);
     uint32_t cid = 0;
     for (uint32_t c = 1; c <= kNvClients && !cid; c++)
-        if (!fNvCtx[c].used) { cid = c; fNvCtx[c].used = true; bzero(fNvCtx[c].pd0, sizeof fNvCtx[c].pd0); }
+        if (!fNvCtx[c].used) { cid = c; fNvCtx[c].used = true; fNvCtx[c].state = kNvCtxActive; fNvCtx[c].faultCount = 0; bzero(fNvCtx[c].pd0, sizeof fNvCtx[c].pd0); }
     IOLockUnlock(fCmdLock);
     return cid;
 }
@@ -4798,7 +4807,8 @@ IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uin
     if (!fCmdLock) return kIOReturnNotReady;
     IOLockLock(fCmdLock);
     IOReturn r = kIOReturnSuccess;
-    if (!fNvMap || !nvVram()) r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen;
+    if (fNvCtx[cid].state != kNvCtxActive) r = kIOReturnNotReady;
+    else if (!fNvMap || !nvVram()) r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen;
     else {
         nvSync();
         for (uint32_t i = 0; r == kIOReturnSuccess && i < n; i++) {   // each segment inside one of cid's live bindings
@@ -4873,6 +4883,10 @@ IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uin
         OSSynchronizeIO();
         (void)vR(kGcUserd + 0x8c);
         out[0] = seq;
+        if (((++fNvTempTick) & 0xffu) == 1u) {
+            const int tc = gpuTemp();
+            if (tc >= 0 && tc != fNvLastTempC) { fNvLastTempC = tc; put32("PS-temp-c", (uint32_t)tc); }
+        }
     }
     fV = nullptr;
     IOLockUnlock(fCmdLock);
@@ -4891,7 +4905,8 @@ IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t 
     for (uint32_t i = 0;; i++) {
         IOLockLock(fCmdLock);
         bool stop = false;
-        if (!fNvMap || !nvVram()) { r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen; stop = true; }
+        if (fNvCtx[cid].state != kNvCtxActive) { out[0] = 2; stop = true; }
+        else if (!fNvMap || !nvVram()) { r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen; stop = true; }
         else {
             nvSync();
             if (i == 0) gen0 = fNvCtx[cid].gen;            // generation of cid's last submit
@@ -4913,8 +4928,10 @@ IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t 
 void PascalGPU::nvClientClosed(uint32_t cid) {
     if (!cid || cid > kNvClients || !fCmdLock) return;
     IOLockLock(fCmdLock);
+    fNvCtx[cid].state = kNvCtxClosing;
+    bool safe = true;                                       // its translations provably unreachable
     if (fNvBo && fNvMap) {
-        bool safe = false;                                  // its translations provably unreachable
+        safe = false;
         if (fNvGen == fOpenGen && fSession == 1 && nvVram()) {
             nvSync();
             if (fNvCur == cid) {
@@ -4941,8 +4958,14 @@ void PascalGPU::nvClientClosed(uint32_t cid) {
     if (fNvStateCtx == cid) fNvStateCtx = 0;               // a later client with this cid must restore
     if (fNvHold == cid) fNvHold = 0;
     if (fNvCur == cid) fNvCur = 0;
-    bzero(fNvCtx[cid].pd0, sizeof fNvCtx[cid].pd0);
-    fNvCtx[cid].used = false;
+    if (safe) {
+        bzero(fNvCtx[cid].pd0, sizeof fNvCtx[cid].pd0);
+        fNvCtx[cid].state = kNvCtxFree;
+        fNvCtx[cid].used = false;
+    } else {
+        // 0.44.0: quarantine slot & page tables if GPU could still walk them
+        fNvCtx[cid].state = kNvCtxFaulted;
+    }
     IOLockUnlock(fCmdLock);
 }
 
@@ -5452,7 +5475,9 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.43.0");
+    setProperty("PS-version", "0.44.0-v6.3");
+    put32("PS-ptop-nvdec", 0);
+    put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
     if (OSNumber *pm = OSNumber::withNumber((uint64_t)0, 64)) { setProperty("PS-presented-mask", pm); pm->release(); }
     { uint32_t on = 1; if (PE_parse_boot_argn("pga_surfwait", &on, sizeof on)) gPgaSurfOn = on ? 1 : 0;
