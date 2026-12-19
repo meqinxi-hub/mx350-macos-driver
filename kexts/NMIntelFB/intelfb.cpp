@@ -288,9 +288,9 @@ class NMIntelFB : public IOFramebuffer {
     // aperture view; only the GGTT entries change. sysctl debug.nmintelfb_ram=1 / 0.
     // intelfb-0019 (stage 4b): mode 2 adds a second buffer at its own GGTT offset; NVAccel writes the one the plane is
     // not showing and asks for a flip (PLANE_SURF, latched at the next vblank), so a frame is never shown half-written.
-    IOBufferMemoryDescriptor *fRam[2] = {};
-    unsigned long long *fRamPages[2] = {}, *fOldPte[2] = {};
-    uint32_t fRamGgtt[2] = {};
+    IOBufferMemoryDescriptor *fRam[3] = {};
+    unsigned long long *fRamPages[3] = {}, *fOldPte[3] = {};
+    uint32_t fRamGgtt[3] = {};
     unsigned fRamCount = 0;
     volatile int fRamMode = 0;        // 0 firmware pages, 1 one RAM buffer, 2 two RAM buffers flipped
     volatile unsigned fFront = 0;     // the buffer PLANE_SURF was last set to
@@ -1038,7 +1038,7 @@ void NMIntelFB::stop(IOService *provider)
     if (gIfbRamFB == this) ifb_ram_register(nullptr);
     curFree();
     ramSet(0);
-    for (unsigned b = 0; b < 2; b++) {
+    for (unsigned b = 0; b < 3; b++) {
         if (fRam[b]) { fRam[b]->complete(); OSSafeReleaseNULL(fRam[b]); }
         if (fRamPages[b]) IODelete(fRamPages[b], unsigned long long, fRamCount);
         if (fOldPte[b]) IODelete(fOldPte[b], unsigned long long, fRamCount);
@@ -1288,17 +1288,29 @@ IOReturn NMIntelFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1
         if (!r || r->version != NMINTELFB_RAM_VERSION) return kIOReturnBadArgument;
         const int mode = fRamMode;
         if (!mode) return kIOReturnNotReady;
-        // mode 2: the buffer not on screen, once the last flip has reached the panel (else it may still be scanned)
+        // mode 2: double-buffer (waits for previous flip latch); mode 3: zero-wait triple-buffer mailbox
         unsigned b = 0;
-        if (mode == 2) { b = fFront ^ 1u; flipLatched(20000); }
+        if (mode == 2) {
+            b = fFront ^ 1u;
+            flipLatched(20000);
+        } else if (mode == 3) {
+            const uint32_t live = rd(PLANE_SURF(fPipe) + 0x10) & ~0xFFFu;
+            b = (fFront + 1u) % 3u;
+            if (fRamGgtt[b] == live) b = (fFront + 2u) % 3u;
+        }
         r->pitch = fRowBytes; r->pages = fRamPages[b]; r->count = fRamCount; r->length = (unsigned long long)fRowBytes * fHeight;
         r->kva = fRam[b]->getBytesNoCopy();
         return kIOReturnSuccess;
     }
     // intelfb-0019: NVAccel wrote the buffer whose page list is p1; show it from the next vblank
     if (fn && fn->isEqualTo(NMINTELFB_FN_RAM_FLIP)) {
-        const unsigned b = fFront ^ 1u;
-        if (fRamMode != 2 || p1 != (void *)fRamPages[b]) return kIOReturnSuccess;
+        const int mode = fRamMode;
+        if (mode < 2) return kIOReturnSuccess;
+        unsigned b = (unsigned)mode;
+        for (unsigned i = 0; i < (unsigned)mode; i++) {
+            if (p1 == (void *)fRamPages[i]) { b = i; break; }
+        }
+        if (b >= (unsigned)mode) return kIOReturnSuccess;
         wr(PLANE_SURF(fPipe), fRamGgtt[b] | fSurfLow);
         fFront = b;
         OSIncrementAtomic64(&gIfbFlips);
@@ -1579,18 +1591,25 @@ int NMIntelFB::ramMap(unsigned b)
 // reached so far stays)
 int NMIntelFB::ramSet(int mode)
 {
-    if (mode < 0 || mode > 2) return -1;
+    if (mode < 0 || mode > 3) return -1;
     if (mode && (!fRegs || !fSurfMap || fVer < 9)) return -1;
     const unsigned long long len = (unsigned long long)fRowBytes * fHeight;
     if (mode && !fRamCount) {
         fRamCount = (unsigned)((len + 4095) >> 12);
         fRamGgtt[0] = fSurf;
-        // linear planes need 256 KiB alignment (i915 intel_linear_alignment); 2 MiB past buffer 0
+        // linear planes need 256 KiB alignment (i915 intel_linear_alignment); 2 MiB-aligned slots
         fRamGgtt[1] = (uint32_t)((fSurf + (unsigned long long)fRamCount * 4096 + 0x1FFFFF) & ~0x1FFFFFull);
+        fRamGgtt[2] = (uint32_t)((fRamGgtt[1] + (unsigned long long)fRamCount * 4096 + 0x1FFFFF) & ~0x1FFFFFull);
         fSurfLow = rd(PLANE_SURF(fPipe)) & 0xFFFu;
     }
     while (fRamMode > mode) {
-        if (fRamMode == 2) {
+        if (fRamMode == 3) {
+            fRamMode = 2;
+            wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow); fFront = 0;
+            flipLatched(50000);
+            ramPtes(2, false);
+            IFBLOG("ram scanout: triple-buffer off, two buffers"); ifb_trail("tbuf-off");
+        } else if (fRamMode == 2) {
             // back to buffer 0 at the firmware's offset before buffer 1's entries go
             fRamMode = 1;
             wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow); fFront = 0;
@@ -1607,7 +1626,8 @@ int NMIntelFB::ramSet(int mode)
         const unsigned b = (unsigned)fRamMode;
         if (int r = ramMap(b)) return r;
         if (b == 0) { fFront = 0; fRamMode = 1; ifb_trail("ram-on"); }
-        else { fFront = 0; fRamMode = 2; IFBLOG("ram scanout: flipping between GGTT 0x%x and 0x%x", fRamGgtt[0], fRamGgtt[1]); ifb_trail("flip-on"); }
+        else if (b == 1) { fFront = 0; fRamMode = 2; IFBLOG("ram scanout: flipping between GGTT 0x%x and 0x%x", fRamGgtt[0], fRamGgtt[1]); ifb_trail("flip-on"); }
+        else { fRamMode = 3; IFBLOG("ram scanout: triple-buffer mailbox GGTT 0x%x / 0x%x / 0x%x", fRamGgtt[0], fRamGgtt[1], fRamGgtt[2]); ifb_trail("tbuf-on"); }
     }
     return fRamMode;
 }
@@ -1618,7 +1638,7 @@ static int ifb_ram_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gIfbRamState, err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 2) return EINVAL;
+    if (v < 0 || v > 3) return EINVAL;
     NMIntelFB *fb = gIfbRamFB;
     if (!fb) return ENXIO;
     if (!OSCompareAndSwap(0, 1, &gIfbRamBusy)) return EBUSY;
@@ -1666,7 +1686,7 @@ static void ifb_ram_register(NMIntelFB *fb)
     sysctl_oid *o[] = { &sysctl__debug_nmintelfb_ram, &sysctl__debug_nmintelfb_regs, &sysctl__debug_nmintelfb_flips,
                         &sysctl__debug_nmintelfb_flip_waits, &sysctl__debug_nmintelfb_flip_wait_us, &sysctl__debug_nmintelfb_flip_late,
                         &sysctl__debug_nmintelfb_cur, &sysctl__debug_nmintelfb_curplane };
-    if (fb && !gIfbRamFB) { gIfbRamFB = fb; for (sysctl_oid *x : o) sysctl_register_oid(x); }
+    if (fb && !gIfbRamFB) { gIfbRamFB = fb; for (sysctl_oid *x : o) sysctl_register_oid(x); if (PE_parse_boot_argn("pga_panel", nullptr, 0)) { gIfbRamState = fb->ramSet(3); } }
     else if (!fb && gIfbRamFB) { for (sysctl_oid *x : o) sysctl_unregister_oid(x); gIfbRamFB = nullptr; }
 }
 
@@ -1757,7 +1777,8 @@ bool NMIntelFB::curInit()
     const unsigned long long fbLen = (unsigned long long)fRowBytes * fHeight;
     const unsigned long long fbPages = (fbLen + 4095ull) & ~4095ull;
     const unsigned long long ram1 = ((uint64_t)fSurf + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
-    const unsigned long long curBase = (ram1 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+    const unsigned long long ram2 = (ram1 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+    const unsigned long long curBase = (ram2 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
     if (curBase + 65536ull > fApertureLen || curBase > 0xFFFFFFFFull) {
         IFBLOG("hwcursor: ggtt 0x%llx past aperture 0x%llx", curBase, (unsigned long long)fApertureLen);
         return false;

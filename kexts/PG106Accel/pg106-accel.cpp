@@ -173,13 +173,14 @@ enum {
     kStFrames, kStFlips, kStCopiesCE, kStCopiesCPU, kStCpuFB, kStDropBusy, kStDropGeom, kStDropCopy, kStDropFlip,
     kStFlipLate, kStFlipAborted, kStFlipTimeout, kStStampsGPU, kStStampsCPU, kStStampTimeouts, kStVramAllocs,
     kStVramRefused, kStVaKif, kStVaPlaceholder, kStMapVram, kStMapSys, kStMapSysSkipped, kStMapBudget, kStKifLost, kStDropGpuOff,
-    kStFramesRam, kStCount
+    kStFramesRam, kStRamWaitUs, kStRamCopyUs, kStRamFlipUs, kStRamFmt, kStCount
 };
 static const char *const kStNames[kStCount] = {
     "frames", "flips", "copies_ce", "copies_cpu", "frames_cpu_fb", "dropped_busy", "dropped_geometry",
     "dropped_copy", "dropped_flip", "flip_busy", "flip_aborted", "flip_done_timeout", "stamps_gpu", "stamps_cpu",
     "stamp_timeouts", "vram_allocs", "vram_refused", "va_kif", "va_placeholder", "maps_vram", "maps_sysmem",
-    "maps_sysmem_unwired", "maps_over_budget", "kif_lost", "dropped_gpu_off", "frames_ramflip"
+    "maps_sysmem_unwired", "maps_over_budget", "kif_lost", "dropped_gpu_off", "frames_ramflip",
+    "ram_wait_us", "ram_copy_us", "ram_flip_us", "ram_fmt"
 };
 static SInt64 gSt[kStCount];
 #define PGA_COUNT(k) OSAddAtomic64(1, &gSt[k])
@@ -892,9 +893,9 @@ struct PgaWorker {
     IOMemoryMap *fbMap = nullptr; uint64_t fbMapPhys = 0, fbMapBytes = 0;   // PG106FB's scanout through BAR1
     enum pga_path lastPath = PGA_PATH_NONE;
     unsigned logs = 0, ringStuck = 0;
-    // NMIntelFB Gen9 panel: the two RAM buffers flipped at vblank and one row-hash table for each
-    const unsigned long long *ramPages[2] = {};
-    PgaRowHash ramHash[2] = {};
+    // NMIntelFB Gen9 panel: up to 3 RAM buffers (triple-buffer mailbox) and one row-hash table for each
+    const unsigned long long *ramPages[3] = {};
+    PgaRowHash ramHash[3] = {};
     unsigned ramLogs = 0;
     bool ramAnnounced = false;
     unsigned surfLogs = 0;
@@ -1339,10 +1340,10 @@ static void pgaPresent(IOSurface *s)
         return;
     }
     const uint64_t need = sh * sp;
+    const uint64_t tWait0 = pgaNowUs();
     pgaWaitSurface(s);
-    // NMIntelFB panel (pga_panel): prefer its Gen9 double-buffered RAM scanout. The back buffer is system RAM,
-    // so the CPU copy is a cached memcpy + clflush of changed rows, and the flip lands at the next vblank
-    // (tear-free). Falls back to the aperture copy below when the panel has not enabled RAM mode.
+    const uint64_t waitUs = pgaNowUs() - tWait0;
+    // NMIntelFB panel (pga_panel): prefer its Gen9 RAM scanout (mode 3 triple-buffer mailbox, or mode 2 double-buffer).
     static IOService *sBridgeFb = nullptr; static bool sIsBridge = false;
     if (fb != sBridgeFb) { sBridgeFb = fb; sIsBridge = (fb->getProperty("PascalBridgePanel") == kOSBooleanTrue); }
     if (path == PGA_PATH_CPU_FB && sIsBridge) {
@@ -1351,24 +1352,33 @@ static void pgaPresent(IOSurface *s)
         if (sRamPath) {
             struct PgaNmIntelRamPages rp;
             bzero(&rp, sizeof rp); rp.version = NMINTELFB_RAM_VERSION;
+            const uint64_t tFlip0 = pgaNowUs();
             const IOReturn rr = pgaKif(fb, kPgaNmIntelRamFn, &rp);
+            const uint64_t getUs = pgaNowUs() - tFlip0;
             if (rr == kIOReturnSuccess && rp.kva && rp.pages && rp.count &&
                 (uint64_t)rp.pitch >= (uint64_t)W * 4 && rp.length >= (uint64_t)rp.pitch * H) {
                 int slot = -1;
-                if (gW.ramPages[0] == rp.pages) slot = 0;
-                else if (gW.ramPages[1] == rp.pages) slot = 1;
-                else if (!gW.ramPages[0]) { gW.ramPages[0] = rp.pages; slot = 0; }
-                else if (!gW.ramPages[1]) { gW.ramPages[1] = rp.pages; slot = 1; }
+                for (int i = 0; i < 3; i++) if (gW.ramPages[i] == rp.pages) { slot = i; break; }
+                if (slot < 0) { for (int i = 0; i < 3; i++) if (!gW.ramPages[i]) { gW.ramPages[i] = rp.pages; slot = i; break; } }
                 if (slot >= 0) {
+                    const uint64_t tCopy0 = pgaNowUs();
                     const uint8_t *src = pgaSrcCpu(s, md, need);
+                    const uint32_t pixFmt = s->getPixelFormat();
                     bool done = false;
                     if (src && pgaCopyEnter()) {
                         done = pgaCpuCopy((volatile uint8_t *)(uintptr_t)rp.kva, rp.pitch, src, sp, W * 4, H,
-                                          s->getPixelFormat(), &gW.ramHash[slot], true);
+                                          pixFmt, &gW.ramHash[slot], true);
                         pgaCopyLeave();
                     }
+                    const uint64_t copyUs = pgaNowUs() - tCopy0;
                     if (done) {
+                        const uint64_t tFlip1 = pgaNowUs();
                         const IOReturn fr = pgaKif(fb, kPgaNmIntelRamFlipFn, (void *)(uintptr_t)rp.pages);
+                        const uint64_t flipUs = getUs + (pgaNowUs() - tFlip1);
+                        OSAddAtomic64((SInt64)waitUs, &gSt[kStRamWaitUs]);
+                        OSAddAtomic64((SInt64)copyUs, &gSt[kStRamCopyUs]);
+                        OSAddAtomic64((SInt64)flipUs, &gSt[kStRamFlipUs]);
+                        gSt[kStRamFmt] = (SInt64)pixFmt;
                         if (fr == kIOReturnSuccess) {
                             if (!gW.ramAnnounced) {
                                 gW.ramAnnounced = true;
