@@ -12,7 +12,17 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v5.1-blc-sleep`) / 最新进展
+## Latest Milestone (`v6.1-surfmark-fix`) / 最新进展
+
+- **Fix 100 ms Window-Drag Stalls (`PascalGPU` V6.1 — `pgaSurfMark` Protocol Alignment)**
+  - Fixed a reference-count mismatch between `NVMTLEventSync.m` (which counts overlapping WindowServer command-buffer holders in userspace via `NSCountedSet` and sends a single `pending=false` release when the last holder finishes) and `PascalGPU::pgaSurfMark()` (which previously incremented `refs++` on every `pending=true` and only decremented once on `pending=false`).
+  - Whenever two WindowServer command buffers overlapped on the same swapchain surface during window dragging, `refs` leaked `>= 1` and stalled `PG106Accel::pgaWaitSurface()` for a full **100 ms timeout** (~59.5 ms/frame avg across 582 frames, dropping drag smoothness to ~15 FPS). Switching `pgaSurfMark` to single-bit idempotent semantics eliminates the 100 ms stall completely.
+- **Zero-Wait Triple-Buffer Mailbox & Per-Stage Timing Telemetry (`NMIntelFB` + `PG106Accel` V6)**
+  - Upgraded `NMIntelFB` RAM scanout to **3-buffer zero-wait mailbox mode (`debug.nmintelfb_ram = 3`)** with 3 2 MiB-aligned GGTT buffers (`0x00000000` / `0x00800000` / `0x01000000`) and shifted the 128x128 hardware cursor GGTT cleanly to `0x01800000` (24 MiB), eliminating `flipLatched(20000)` waits (`+0` waits verified live across 791 consecutive flips).
+  - Updated `/usr/local/sbin/mx350-ram-scanout.sh` to preserve mode `3` on boot instead of downgrading back to mode `2`.
+  - Expanded `PG106Accel` to 3 RAM slots (`ramPages[3]` / `ramHash[3]`) and added microsecond-level telemetry (`ram_wait_us`, `ram_copy_us`, `ram_flip_us`, `ram_fmt`) to `PG106AccelStats`.
+
+### Earlier Milestones (`v5.1-blc-sleep` / `v5` / `v4` / `v2`)
 
 - **True Display Sleep Backlight Control (`NMIntelFB` V5.1)**
   - Added polarity-aware `blSetDisplayPower(bool on)` (`BXT_BLC_PWM_CTL1/FREQ1/DUTY1`, `0xC8250/54/58`, respecting bit 29 inverted polarity) hooked into both `setPowerState()` and `setAttribute(kIOPowerAttribute)`.
