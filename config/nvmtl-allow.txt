@@ -1,4 +1,38 @@
-# Safe explicit MX350 Metal allowlist (prevents loginwindow/boot daemons from faulting PascalGPU)
+# MX350 Metal process policy (V6.5.1: Path-aware allowlist, first-match-wins)
+# -name / -/path  explicitly deny (takes precedence over path rules below)
+# /Applications/  auto-allow all user apps & their Helper/Renderer/GPU sub-processes
+# /System & /usr  restricted to verified core macOS processes only (no boot daemon races)
+
+# 1) Explicit denylist
+-loginwindow
+-SecurityAgent
+-authd
+-authorizationhost
+-CoreLocationAgent
+-WindowManager
+-ControlCenter
+-NotificationCenter
+-Spotlight
+-QuickLookUIService
+-iconservicesagent
+-universalaccessd
+-photoanalysisd
+-mediaanalysisd
+
+# 2) Verified core macOS system processes & CLI test tools
+WindowServer
+Dock
+SystemUIServer
+AEMonitor
+Safari
+Terminal
+Activity Monitor
+Preview
+QuickTime Player
+WallpaperAgent
+WallpaperAerialsExtension
+WallpaperImageExtension
+WallpaperVideoExtension
 listmetal
 listmetal2
 default_metal
@@ -7,20 +41,7 @@ metal_compute_test
 metal_render_test
 metal_window_test
 mtlprobe
-WindowServer
-Dock
-SystemUIServer
-AEMonitor
-Google Chrome
-Google Chrome Helper (GPU)
-Safari
-Terminal
-Activity Monitor
-Preview
-QuickTime Player
-VLC
-IINA
-WallpaperAgent
-WallpaperAerialsExtension
-WallpaperImageExtension
-WallpaperVideoExtension
+
+# 3) Auto-allow all user applications (App Store, Flutter, Electron/Chromium, IDEs, browsers)
+/Applications/
+~/Applications/

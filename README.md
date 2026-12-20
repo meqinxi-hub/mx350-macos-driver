@@ -12,7 +12,21 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.4`) / 最新进展
+## Latest Milestone (`v6.5`) / 最新进展
+
+- **V6.5 (`v6.5`) — Sandbox-Safe `IOAccelPascalBridge`, Path-Aware Allowlist, GPU VRAM Zero-on-Alloc & Compositing Glitch Fixes**
+  - **`PascalGPU.kext` + `PG106Accel.kext` (Sandbox-Safe `IOAccelPascalBridge`)**:
+    - Added `IOAccelPascalBridge` (subclass of `PascalGPUUserClient`) vended via `PG106Accel` (`IOAccelerator`, platform function `org.helios300.pg106.kif.newuc`, magic `0x50470000`).
+    - Satisfies both Apple `system.sb` (`iokit-connection "IOAccelerator"`) for Mac App Store / macOS sandboxed apps (verified with unmodified App Store `iWANLink.app`) and Chromium/Electron/WebKit (`iokit-user-client-class-prefix "IOAccel"`), eliminating `iokit-open-user-client` sandbox denials without ad-hoc re-signing user apps.
+  - **`NVMTLDriver` (`patches/nvmtl-v6.5-pathpolicy-and-vram-zero.patch`, Release `-DNVMTL_RELEASE=1`)**:
+    - **Path-Aware Allowlist (`NVMTLDevice.m` + `config/nvmtl-allow.txt`)**: Replaced bare `*` wildcard with `_NSGetExecutablePath`-based prefix matching (`/Applications/`, `~/Applications/`, and `-/prefix` exclusions). User-installed apps automatically receive MX350 Metal offload while `/System/` and `/usr/` remain explicit-allowlist only, avoiding boot-time `WindowServer` and system daemon crashes.
+    - **GPU-Side VRAM Zero-on-Alloc (`nvmtl_vk.c`)**: Added `nvmtl_vk_zero_new_image()` via hardware `vkCmdClearColorImage(0)` (`UNDEFINED -> TRANSFER_DST_OPTIMAL -> TRANSFER_SRC_OPTIMAL`) on newly allocated uncompressed VRAM color textures. Eliminates cross-app stale frame bleed-through (closed App A pixels appearing inside newly opened App B) at sub-millisecond GPU cost with zero kernel changes (`NVMTL_NO_ZERO_VRAM_IMAGES=1` kill-switch available).
+  - **`libvulkan_nouveau.dylib` & `config/nvrm610.conf` Stability Fixes**:
+    - Fixed hardcoded build-tree `@rpath` entries in `/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib` (`libz.1.dylib`, `libSPIRV-Tools.dylib` -> `@loader_path/...`), resolving `errno=13` Permission Denied under `_windowserver` (uid 88) that caused boot-time `WindowServer` `SIGABRT` loops.
+    - Commented out `NVMTL_ASYNC_SURFACE_UPLOAD=1` and `NVMTL_GSUB_HOSTPTR_LIFT=1` in `config/nvrm610.conf`, restoring synchronous `WindowServer` surface uploads (preventing compositing glitches/corruption) and host-pointer hold protection for normal apps.
+  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `PS-pcie-link = 1027` (**Gen3 x4**), `debug.nmintelfb_ram = 3`, `frames_ramflip = 3441 / 3441` (**0 drops, 0 flip waits, 0 GPU faults**), copy **1.80 ms/frame**, flip **27.6 µs/frame**, GPU **43 °C** idle, cross-process Metal private VRAM readback **0 / 2,097,152 non-zero pixels**, **0** `iokit-open-user-client` sandbox denials.
+
+### Previous V6.4 / V6.3 / V6.2 Milestones
 
 - **V6.4 (`0.44.0-v6.4`) — Low-Spin `nvWait`, O(client) `fNvMap`, Zero-Deny Release Logging & Config Hygiene**
   - **`PascalGPU.kext` (`0.44.0-v6.4`)**:

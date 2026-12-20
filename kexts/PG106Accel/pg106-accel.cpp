@@ -145,6 +145,16 @@ struct PgaSurfWait {
     uint32_t abi, size;
     uint32_t surface_id, timeout_ms, result, pad0;
 };
+// V6.5: Sandbox-safe IOAccelPascalBridge vending via PG106Accel (IOAccelerator).
+static const char *const kPgaNewUcFn = "org.helios300.pg106.kif.newuc";
+static constexpr uint32_t kPgaBridgeUcMagic = 0x50470000u;
+struct PgaNewUc {
+    uint32_t abi, size;
+    task_t owningTask;
+    void *securityID;
+    uint32_t type, pad0;
+    IOUserClient *outClient;
+};
 // Row hashes for one copy destination. The panel's two RAM buffers alternate, so each keeps its own table:
 // a row is copied (and flushed) only when it differs from what that buffer already holds.
 static constexpr uint32_t kPgaMaxHashRows = 2160;
@@ -726,6 +736,22 @@ public:
             PGA_LOG_CAPPED(fUcLogged, 16, "user client type %u refused: GP106 rendering is for administrators "
                            "(pg106_render_users=0 / PG106RenderUsers)", (unsigned)type);
             return kIOReturnNotPrivileged;
+        }
+        if ((type & 0xFFFF0000u) == kPgaBridgeUcMagic) {
+            IOService *pg = copyPG106();
+            if (!pg) return kIOReturnNotAttached;
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy(kPgaNewUcFn);
+            if (!fn) { pg->release(); return kIOReturnNoMemory; }
+            PgaNewUc req = { 0x00010000u, (uint32_t)sizeof(req), owningTask, securityID, type & 0xFFFFu, 0u, nullptr };
+            IOReturn r = pg->callPlatformFunction(fn, false, &req, (void *)(uintptr_t)0x00010000u, nullptr, nullptr);
+            fn->release();
+            pg->release();
+            if (r != kIOReturnSuccess || !req.outClient) return r ? r : kIOReturnNoResources;
+            IOUserClient *uc = req.outClient;
+            if (!uc->attach(this)) { uc->release(); return kIOReturnInternalError; }
+            if (!uc->start(this))  { uc->detach(this); uc->release(); return kIOReturnNoResources; }
+            *handler = uc;
+            return kIOReturnSuccess;
         }
         return IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, handler);
     }

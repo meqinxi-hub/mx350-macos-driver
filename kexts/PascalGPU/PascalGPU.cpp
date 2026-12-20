@@ -5002,8 +5002,10 @@ void PascalGPU::nvClientClosed(uint32_t cid) {
 
 class PascalGPUUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PascalGPUUserClient)
+protected:
     PascalGPU *fOwner = nullptr;
     volatile UInt32 fClaimed = 0;                           // 0.42.0 review: CAS, so teardown runs once
+private:
     bool fAdmin = false;
     volatile UInt32 fCid = 0;                               // 0.42.0: native context, taken on first use
     // 0.42.0 review: calls in flight (externalMethod, clientMemoryForType) and the closing flag. Teardown
@@ -5028,6 +5030,34 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PascalGPUUserClient, IOUserClient)
+
+// V6.5: IOAccel-prefixed UserClient subclass vended through PG106Accel (IOAccelerator).
+// Satisfies both Apple system.sb (iokit-connection "IOAccelerator") for App Store / macOS
+// sandboxes and Chromium/Electron/WebKit (iokit-user-client-class-prefix "IOAccel").
+class IOAccelPascalBridge : public PascalGPUUserClient {
+    OSDeclareDefaultStructors(IOAccelPascalBridge)
+    bool fRetainedOwner = false;
+public:
+    void setBridgeOwner(PascalGPU *o) {
+        if (o) { o->retain(); fOwner = o; fRetainedOwner = true; }
+    }
+    bool start(IOService *provider) override {
+        if (!fOwner || !fOwner->claimClient()) return false;
+        fClaimed = 1;
+        if (!IOUserClient::start(provider)) { fOwner->releaseClient(); fClaimed = 0; return false; }
+        return true;
+    }
+    void free() override {
+        if (fRetainedOwner && fOwner) {
+            PascalGPU *o = fOwner;
+            fOwner = nullptr;
+            fRetainedOwner = false;
+            o->release();
+        }
+        PascalGPUUserClient::free();
+    }
+};
+OSDefineMetaClassAndStructors(IOAccelPascalBridge, PascalGPUUserClient)
 
 bool PascalGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
     // The legacy firmware/reset selectors remain administrator-only.  A local
@@ -5607,6 +5637,13 @@ struct PgkSurfWait {
     uint32_t abi, size;
     uint32_t surface_id, timeout_ms, result, pad0;
 };
+struct PgkNewUc {
+    uint32_t abi, size;
+    task_t owningTask;
+    void *securityID;
+    uint32_t type, pad0;
+    IOUserClient *outClient;
+};
 inline bool pgkAbiOk(uintptr_t theirs) {
     return ((theirs >> 16) == 1u) && ((theirs & 0xffffu) == 0u);
 }
@@ -5688,6 +5725,22 @@ IOReturn PascalGPU::callPlatformFunction(const OSSymbol *fn, bool waitForFunctio
         if (r->size < sizeof(PgkSurfWait) || !pgkAbiOk(r->abi)) return kIOReturnBadArgument;
         r->abi = kPgkAbi;
         r->result = pgaSurfWait(r->surface_id, r->timeout_ms) ? 0u : 1u;
+        return kIOReturnSuccess;
+    }
+
+    if (pgkStrEq(name, "org.helios300.pg106.kif.newuc")) {
+        auto *r = (PgkNewUc *)p1;
+        if (r->size < sizeof(PgkNewUc) || !pgkAbiOk(r->abi)) return kIOReturnBadArgument;
+        r->abi = kPgkAbi;
+        r->outClient = nullptr;
+        auto *uc = OSTypeAlloc(IOAccelPascalBridge);
+        if (!uc) return kIOReturnNoMemory;
+        uc->setBridgeOwner(this);
+        if (!uc->initWithTask(r->owningTask, r->securityID, r->type, nullptr)) {
+            uc->release();
+            return kIOReturnNotPrivileged;
+        }
+        r->outClient = uc;
         return kIOReturnSuccess;
     }
 

@@ -1,0 +1,117 @@
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -825,15 +825,34 @@
+     FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
+     if (!f) f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
+     if (!f) { nvlog("  no allow-list readable from this process: no device for %s (cannot read nvmtl-allow.txt)", me); return false; }
++    char exePath[1024] = "";
++    uint32_t exeSize = (uint32_t)sizeof(exePath);
++    if (_NSGetExecutablePath(exePath, &exeSize) != 0) exePath[0] = 0;
+     char line[256]; bool ok = false;
+     while (fgets(line, sizeof line, f)) {
+         char *nl = strpbrk(line, "\r\n"); if (nl) *nl = 0;
+         char *p = line; while (*p == ' ' || *p == '\t') p++;
+         if (!*p || *p == '#') continue;
+-        if (*p == '-') { p++; while (*p == ' ' || *p == '\t') p++; if (!strcmp(p, me)) { nvlog("  denied by list: no device for %s", me); fclose(f); return false; } continue; }
++        if (*p == '-') {
++            p++; while (*p == ' ' || *p == '\t') p++;
++            bool denied = (!strcmp(p, me));
++            if (!denied && *p == '/' && exePath[0] && !strncmp(exePath, p, strlen(p))) denied = true;
++            if (denied) { nvlog("  denied by list: no device for %s (%s)", me, exePath); fclose(f); return false; }
++            continue;
++        }
+         bool armedOnly = false;
+         if (*p == '!') { armedOnly = true; p++; while (*p == ' ' || *p == '\t') p++; }
+-        if (strcmp(p, "*") && strcmp(p, me)) continue;
++        bool matched = (!strcmp(p, "*") || !strcmp(p, me));
++        if (!matched && *p == '/' && exePath[0]) {
++            if (!strncmp(exePath, p, strlen(p))) matched = true;
++        } else if (!matched && !strncmp(p, "~/", 2) && exePath[0]) {
++            const char *sub = p + 1; /* e.g. "/Applications/" */
++            if (!strncmp(exePath, "/Users/", 7)) {
++                const char *slash = strchr(exePath + 7, '/');
++                if (slash && !strncmp(slash, sub, strlen(sub))) matched = true;
++            }
++        }
++        if (!matched) continue;
+         if (armedOnly && !nvmtl_accel_armed()) {
+             nvlog("  '%s' is armed-only and debug.nvaccelfb reads 0 -- no device (arm it with sysctl -w debug.nvaccelfb=1)", me);
+             break;
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2756,6 +2756,48 @@
+     const int r = nvmtl_vk_image_create_ms_full(w, h, vkfmt, bpp, samples, 4, 1, out);
+     t_ms_storage = 0;
+     return r;
++}
++static _Thread_local int t_skip_zero_new_image;
++static int nvmtl_zero_new_vram_images_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_NO_ZERO_VRAM_IMAGES");
++        on = !(e && e[0] == '1');
++    }
++    return on;
++}
++static void nvmtl_vk_zero_new_image(nvk_image *img)
++{
++    if (!img || !img->img || img->sysmem || img->bw > 1 || img->samples > 1) return;
++    if (t_skip_zero_new_image || g_state != 1) return;
++    if (!nvmtl_zero_new_vram_images_on()) return;
++    t_skip_zero_new_image = 1;
++    nvk_cmdbuf c;
++    if (!nvmtl_vk_cmd_begin(NULL, &c)) {
++        const uint32_t layer_cnt = img->mtl_type == 7 ? 1u : (img->layers ? img->layers : 1u);
++        const uint32_t mip_cnt = img->mips ? img->mips : 1u;
++        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, mip_cnt, 0, layer_cnt };
++        VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
++            0, VK_ACCESS_TRANSFER_WRITE_BIT,
++            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
++        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                              0, 0, NULL, 0, NULL, 1, &toDst);
++        VkClearColorValue zero;
++        memset(&zero, 0, sizeof zero);
++        pvkCmdClearColorImage(c.cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
++        VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
++            VK_ACCESS_TRANSFER_WRITE_BIT,
++            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
++        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                              0, 0, NULL, 0, NULL, 1, &toSrc);
++        if (!nvmtl_vk_submit_wait(&c))
++            img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    }
++    t_skip_zero_new_image = 0;
+ }
+ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+ int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+@@ -2763,7 +2805,7 @@
+     nvk_image pending = {0};
+     int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
+     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
+-    else { nvmtl_commit_image(&pending); *out = pending; }
++    else { nvmtl_commit_image(&pending); nvmtl_vk_zero_new_image(&pending); *out = pending; }
+     return result;
+ }
+ // The a8 flag of a pixel format selects a fixed swizzle of its view: 1 = A8Unorm (alpha in the red lane), 2 = Apple's private
+@@ -3436,7 +3478,8 @@
+     }
+     if (nvmtl_desc_pool_open()) return -1;
+     if (nvmtl_vk_buffer_create(256, 1, &g_dummyBuf)) return -1;
+-    if (nvmtl_vk_image_create_fmt(1, 1, 0, &g_dummyImg)) return -1;
++    t_skip_zero_new_image = 1;
++    if (nvmtl_vk_image_create_fmt(1, 1, 0, &g_dummyImg)) { t_skip_zero_new_image = 0; return -1; }
+     if (nvmtl_vk_image_create_ex2(1, 1, VK_FORMAT_R8G8B8A8_UNORM, 4, 0, 1, 1, &g_dummyStex) || !g_dummyStex.storage) {
+         nvlog("vk: NO storage dummy image (RGBA8 storage refused) — a declared-but-unbound storage texture stays unwritten");
+         g_dummyStex.view = NULL;
+@@ -3470,6 +3513,7 @@
+     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; sci.maxLod = 0.25f;
+     VKCK(nvmtl_sampler_acquire(&sci, &g_dummySampler), "sampler acquire (dummy)");
++    t_skip_zero_new_image = 0;
+     nvmtl_vk_zero_dummies();
+     if (g_bindless) {
+         VkDescriptorBindingFlags hf = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
