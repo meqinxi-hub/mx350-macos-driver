@@ -12,7 +12,25 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.3.1`) / 最新进展
+## Latest Milestone (`v6.4`) / 最新进展
+
+- **V6.4 (`0.44.0-v6.4`) — Low-Spin `nvWait`, O(client) `fNvMap`, Zero-Deny Release Logging & Config Hygiene**
+  - **`PascalGPU.kext` (`0.44.0-v6.4`)**:
+    - Reduced `nvWait()` CPU busy-spinning by **12x** (from up to **3.6 ms** via `60×10 µs + 100×30 µs` down to **300 µs** via `20×15 µs`), transitioning to `250 µs` `THREAD_INTERRUPTIBLE` micro-sleeps (`assert_wait_deadline` + `thread_block`, matching `NMIntelFB::flipLatched`) before `IOSleep(1)` — cutting active CPU heat/power draw without increasing frame latency.
+    - Replaced global `fNvMap[0..fNvMapHi]` linear scans under `fCmdLock` with a **per-client doubly-linked list** (`fNvCtx[cid].mapHead` + `NvMap::{prevCid, nextCid}`) across `nvSubmit()`, `nvBind()`, `nvUnbind()`, `nvBoFree()`, and `nvClientClosed()`, with automatic `fNvMapHi` high-water-mark compaction.
+  - **`NVMTLDriver` (`patches/nvmtl-v6.4-cleanlog-and-readhost-guard.patch`, Release `-DNVMTL_RELEASE=1`)**:
+    - Eliminated `/private/tmp/nvmtl.log` sandbox denials from non-allowlisted system daemons (`iconservicesagent`, `avconferenced`, `mediaanalysisd`) by returning `NULL` from `nvmtl_log_path()` and skipping `fopen()` in `nvmtl_log_begin()` unless `NVMTL_LOG_PATH` or `NVMTL_PROCESS_ENV=1` is explicitly set.
+    - Guarded `nvmtl_vk_image_read_host()` with `nvmtl_vk_host_import_align() > 0` so devices without host-pointer import skip the failing path immediately.
+    - Gated remaining diagnostic `NullMoth:` `syslog(LOG_ERR)` logs (`BIGALLOC`, `BIGNOCOPY`, `NOCOPY-COPIED`, `HOSTDEALLOC`, `READHOST-FAIL`) behind `NVMTL_DEBUG_STATS=1`.
+  - **Config & Docs Sync**:
+    - Added `NVMTL_NO_NVENC_HEVC=1` to `config/nvrm610.conf` to suppress the remaining HEVC encoder probe on 0-NVENC GP107M silicon.
+    - Removed sandbox-blocked `com.apple.WebKit.GPU` and `Finder` from `config/nvmtl-allow.txt`; synced `pga_pcie3=1` in `config/boot-args-and-opencore.md`.
+  - **Live Verified Metrics (macOS 26.7.3)**: `PS-pcie-link = 1027` (**Gen3 x4**), `debug.nmintelfb_ram = 3`, `frames_ramflip = 1571 / 1571` (**0 drops, 0 flip waits, 0 late flips, 0 GPU faults**), copy **1.24 ms/frame**, flip **11.0 µs/frame**, GPU **48 °C**, `WindowServer` CPU **0.2%**, **0** `nvmtl.log` sandbox denials, `metal_compute_test` & `metal_render_test` (`RENDER PASS=1`) verified.
+  - **Evaluated & Intentionally Not Enabled (Experimental V6.5 Findings)**:
+    - `VK_EXT_image_drm_format_modifier` (`DRM_FORMAT_MOD_LINEAR` on macOS): caused `WindowServer` `1920`-wide (`bytesPerRow = 7680`) linear buffer textures to hit NVK's `linear_tiled_shadow` path, re-introducing a right-side black border artifact.
+    - `VK_EXT_external_memory_host`: per-surface 2025-page wire/PTE-bind/unbind + TLB flush overhead regressed `ram_wait_us` to ~18.7 ms/frame vs V6.4's BO-pool path. Kept disabled in favor of V6.4.
+
+### Previous V6.3.x Milestone
 
 - **V6.3 / V6.3.1 (`0.44.0-v6.3`) — Fault Isolation, Safe Telemetry & Zero-Spam Video Fallback**
   - **`PascalGPU.kext` (`0.44.0-v6.3`)**:

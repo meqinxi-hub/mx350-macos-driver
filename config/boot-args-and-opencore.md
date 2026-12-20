@@ -2,7 +2,7 @@
 
 ## Working `boot-args`
 ```
-darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0
+darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0 pga_pcie3=1
 ```
 
 ## Critical OpenCore Fix (Eliminates 60s `AppleGPUWrangler` Boot Timeout)

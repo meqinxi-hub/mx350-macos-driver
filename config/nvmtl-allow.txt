@@ -9,13 +9,11 @@ metal_window_test
 mtlprobe
 WindowServer
 Dock
-Finder
 SystemUIServer
 AEMonitor
 Google Chrome
 Google Chrome Helper (GPU)
 Safari
-com.apple.WebKit.GPU
 Terminal
 Activity Monitor
 Preview

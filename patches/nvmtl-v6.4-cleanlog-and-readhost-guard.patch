@@ -1,0 +1,99 @@
+--- /Users/answers/Desktop/mx350-reverse/backups/v64-20261220/src-pre-v64/NVMTLDevice.m	2026-12-19 18:32:07
++++ /Users/answers/Desktop/mx350-reverse/nullmoth-mx350/plugin/NVMTLDevice.m	2026-12-20 17:57:39
+@@ -138,8 +138,10 @@
+ }
+ const char *nvmtl_log_path(void) {
+ #if NVMTL_RELEASE
+-    // A release plugin writes no log unless this process opted into its own knobs (NVMTL_PROCESS_ENV=1).
+-    if (!nvmtl_process_env_on()) return "/private/tmp/nvmtl-off.log";
++    // A release plugin writes no log file unless this process opted in via NVMTL_LOG_PATH or NVMTL_PROCESS_ENV=1.
++    const char *reqRel = getenv("NVMTL_LOG_PATH");
++    if (reqRel && *reqRel) return reqRel;
++    if (!nvmtl_process_env_on()) return NULL;
+ #endif
+     // A diagnostic probe needs its own file even when the system log is writable.
+     // Otherwise the per-run fault watcher reads an empty file and misses GPU faults.
+@@ -158,8 +160,10 @@
+ // stay together; a failed open leaves the lock free and returns NULL (callers stay silent, as they always did).
+ static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;   // not recursive: nothing may log through nvlog between begin and end
+ FILE *nvmtl_log_begin(void) {
++    const char *p = nvmtl_log_path();
++    if (!p || !*p) return NULL;
+     pthread_mutex_lock(&g_logf_lock);
+-    FILE *f = fopen(nvmtl_log_path(), "a");
++    FILE *f = fopen(p, "a");
+     if (!f) pthread_mutex_unlock(&g_logf_lock);
+     return f;
+ }
+--- /Users/answers/Desktop/mx350-reverse/backups/v64-20261220/src-pre-v64/NVMTLDevice_contract.m	2026-12-19 05:42:08
++++ /Users/answers/Desktop/mx350-reverse/nullmoth-mx350/plugin/NVMTLDevice_contract.m	2026-12-20 17:57:39
+@@ -8,6 +8,11 @@
+ #import "NVMTLObjects.h"
+ #import <IOSurface/IOSurfaceRef.h>
+ #include <sys/syslog.h>
++static inline bool nvmtl_contract_debug_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_DEBUG_STATS"); on = (e && *e && *e != '0') ? 1 : 0; }
++    return on != 0;
++}
+ @implementation NVMTLDevice (Contract)
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (NSUInteger)featureProfile { return 10002; }
+@@ -100,16 +105,16 @@
+     int bigHV = (sm == MTLStorageModeShared && a1 >= (8u << 20)) ? 2 : 1;
+     if (nvmtl_vk_buffer_create(a1, bigHV, &b->_b) || !b->_b.map) {
+         if (bigHV == 2 && nvmtl_vk_buffer_create(a1, 1, &b->_b) == 0 && b->_b.map) {
+-            syslog(LOG_ERR, "NullMoth: BIGALLOC len=%lu BAR1-REFUSED fallback-sysmem", (unsigned long)a1);
++            if (nvmtl_contract_debug_on()) syslog(LOG_ERR, "NullMoth: BIGALLOC len=%lu BAR1-REFUSED fallback-sysmem", (unsigned long)a1);
+         } else {
+             nvmtl_alloc_failed("newBufferWithBytesNoCopy");
+             nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
+             return nil;
+         }
+     } else if (bigHV == 2) {
+-        syslog(LOG_ERR, "NullMoth: BIGALLOC len=%lu placed-in-VRAM bar1=%d map=%p", (unsigned long)a1, (int)b->_b.bar1, b->_b.map);
++        if (nvmtl_contract_debug_on()) syslog(LOG_ERR, "NullMoth: BIGALLOC len=%lu placed-in-VRAM bar1=%d map=%p", (unsigned long)a1, (int)b->_b.bar1, b->_b.map);
+     }
+-    if (a1 > 1048576) {
++    if (nvmtl_contract_debug_on() && a1 > 1048576) {
+         static _Atomic int bigSaid;
+         if (atomic_fetch_add(&bigSaid, 1) < 2) {
+             NSArray *syms = [NSThread callStackSymbols];
+@@ -119,7 +124,7 @@
+     }
+     memcpy(b->_b.map, a0, a1);
+     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
+-    { static _Atomic unsigned ncLogs; if (atomic_fetch_add(&ncLogs, 1) < 32) syslog(LOG_ERR, "NullMoth: NOCOPY-COPIED b=%p host=%p len=%lu map=%p", (__bridge void *)b, a0, (unsigned long)a1, b->_b.map); }
++    { static _Atomic unsigned ncLogs; if (nvmtl_contract_debug_on() && atomic_fetch_add(&ncLogs, 1) < 32) syslog(LOG_ERR, "NullMoth: NOCOPY-COPIED b=%p host=%p len=%lu map=%p", (__bridge void *)b, a0, (unsigned long)a1, b->_b.map); }
+     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
+                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
+     return b;
+--- /Users/answers/Desktop/mx350-reverse/backups/v64-20261220/src-pre-v64/NVMTLObjects.m	2026-12-19 16:45:30
++++ /Users/answers/Desktop/mx350-reverse/nullmoth-mx350/plugin/NVMTLObjects.m	2026-12-20 17:57:39
+@@ -1166,7 +1166,7 @@
+                     [h nvmtlReleaseSubAllocation:c]; }
+     if (_hostDealloc) {
+         static _Atomic unsigned hdLogs;
+-        if (atomic_fetch_add(&hdLogs, 1) < 16)
++        if (nvmtl_debug_stats_on() && atomic_fetch_add(&hdLogs, 1) < 16)
+             syslog(LOG_ERR, "NullMoth: HOSTDEALLOC b=%p host=%p len=%zu map=%p", (__bridge void *)self, _hostPtr, (size_t)_hostLen, _b.map);
+         void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
+         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+@@ -1915,7 +1915,7 @@
+     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+     int rc = -1, usedHost = 0;
+     uint64_t tRead = 0, nRead = 0;
+-    if (base && row && nvmtl_surfout_import()) {
++    if (base && row && nvmtl_surfout_import() && nvmtl_vk_host_import_align() > 0) {
+         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+         tRead = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+@@ -1923,7 +1923,7 @@
+         nRead = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+         nvmtl_vk_host_pages_key(0, 0);
+         if (!rc) usedHost = 1;
+-        else { static _Atomic int sf; if (atomic_fetch_add(&sf, 1) < 4)
++        else { static _Atomic int sf; if (nvmtl_debug_stats_on() && atomic_fetch_add(&sf, 1) < 4)
+             syslog(LOG_ERR, "NullMoth: READHOST-FAIL base=%p off=%zu alloc=%zu row=%zu w=%u h=%u bpp=%u bw=%u bh=%u align=%zu",
+                    base, off, (size_t)IOSurfaceGetAllocSize(r->_surf), row, r->_i.w, r->_i.h, r->_i.bpp, r->_i.bw, r->_i.bh, nvmtl_vk_host_import_align()); }
+     }
