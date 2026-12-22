@@ -18,7 +18,7 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
   - **Early-Boot VBIOS Native P3 GDDR5 MCLK (`PascalGPU.kext` `0.44.0-v6.11f`)**:
     - Implemented full GP107 GDDR5 `REFMPLL` & `DRAMPLL` reclocking (`pmu580MclkControl`) with VBIOS shadow-bank / timing / MR0–MR8 programming, `mem_vref` GPIO control, `PATRAM` loading, and 3-stage training (`QUSE -> RD -> WR + TRK`) with automatic rollback.
     - Boots directly into VBIOS native **P3 `2502 MHz` DRAMPLL** (`boot_fbv = p3_fbv = 1`, zero FBVDDQ change required) with automatic fallback to native **P5 `810 MHz` (`823 MHz`)** if training fails (`-ppostnomclk` disables early-boot MCLK).
-    - Passes full ACR WPR-580-PMU verification (`PS-acr-acr-mbox0 = 0`, `PS-pmu580-ready = "Yes"`, `PS-nv-fault-count = 0`), lifting real Metal 32 MiB VRAM copy bandwidth from **4.87 GB/s** (`402 MHz` P8) → **6.31 GB/s** (`823 MHz` P5) → **10.41 GB/s** (`2502 MHz` P3, **2.14×**).
+    - Passes full ACR WPR-580-PMU verification (`PS-acr-acr-mbox0 = 0`, `PS-pmu580-ready = "Yes"`, `PS-nv-fault-count = 0`), lifting real Metal 32 MiB VRAM copy bandwidth from **4.87 GB/s** (`402 MHz` P8) → **6.31 GB/s** (`823 MHz` P5) → **29.34 GB/s** steady-state (**27.33 GiB/s**, **73.3%** of the **40.03 GB/s** P3 theoretical peak; **6.02×** vs P8; earlier post-boot contended run measured 10.41 GB/s).
   - **580.196 PMU LS RTOS + NAFLL Dynamic GPC2CLK Governor (`pmu580ctl`, `mx350-governor`, `PascalGPU.kext`)**:
     - Added 580.196 PMU ACR-v1 LS RTOS boot (`WPR-580-PMU`), `VOLT`/`CLK` board-object initialization (`nafll-init`), and `VF_CHANGE_INJECT` (`op=4`).
     - Fixed `op == 4u` Vcore safety gate (`reqUv = 0u` for `<= 1600 MHz` so boot `787.5 mV` no longer fails with `0xe00002e2` on non-L0-writable PWM silicon, while preserving `900/975/1025 mV` gates above `1600 MHz`).
@@ -26,7 +26,8 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
   - **Dual-Display & Compositing Stability (`NMIntelFB.kext` + `PG106Accel.kext` + `nvrm610.conf`)**:
     - Verified stable MX350 Metal rendering across both built-in 1080p eDP panel and external 1080p HDMI display (`PG106AccelState = "Metal offered, HDMI display attached"`).
     - Confirmed `NVMTL_FETCH_COPY=1` and `NVMTL_DONTCARE_CLEARS=1` must remain disabled in `nvrm610.conf` to prevent `WindowServer` high-CPU full-screen flicker loops.
-  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `PS-version = "0.44.0-v6.11f"`, `PS-mclk-mhz = 2502` (**10.41 GB/s** Metal VRAM copy), `GPC2CLK` dynamic **810–1594.7 MHz** (locked `1442.812 MHz` at boot), `PS-acr-acr-mbox0 = 0`, `PS-pcie-link = 1027` (**Gen3 x4**), `dropped_flip = 0`, `PS-nv-fault-count = 0`, GPU **47–49 °C**.
+    - **Frame-Latency & Import-Cache Tuning (`config/nvrm610.conf`)**: Enabled `NVMTL_SURF_IMPORT_CACHE=1`, `NVMTL_SURF_IMPORT_CACHE_MAX_MB=256`, `NVMTL_SURF_IMPORT_CACHE_IDLE_MS=3600000`, `NVMTL_HOST_PAGES_SHARE=1`, `NVMTL_FC_SPEC=1`, and `NVRM_EVENT_WAIT=1`. Active compositing `ram_wait` dropped from **20.65 ms/frame** (28.0 FPS cap) to **10.95–11.79 ms/frame** (**12.87–13.68 ms** total per frame, inside the 16.67 ms 60 Hz budget), reaching **48.8 FPS** during active web-video playback with `dropped_flip = 0`.
+  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `PS-version = "0.44.0-v6.11f"`, `PS-mclk-mhz = 2502` (**29.34 GB/s** steady-state Metal VRAM copy, 73.3% of 40.03 GB/s theoretical), `ram_wait` **10.95–11.79 ms/frame** (down from 20.65 ms), active web-video **48.8 FPS** (0 drops), `GPC2CLK` dynamic **810–1594.7 MHz** (locked `1442.812 MHz` at boot), `PS-acr-acr-mbox0 = 0`, `PS-pcie-link = 1027` (**Gen3 x4**), `dropped_flip = 0`, `PS-nv-fault-count = 0`, GPU **45–49 °C**.
 
 ### Previous V6.5 Milestone
 
