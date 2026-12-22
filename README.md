@@ -12,7 +12,30 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.11f`) / 最新进展
+## Latest Milestone (`v6.14`) / 最新进展
+
+- **V6.14 (`0.44.0-v6.14`) — Full S3 Sleep/Wake Recovery, `movntiq` Frame Copy (1.82 ms/frame), Gen9 Hardware Gamma LUT (Night Shift), HDMI 256B EDID/DDC, 2× HiDPI & Governor Overhaul**
+  - **S3 Sleep/Wake Full-Stack Recovery (`PascalGPU.kext` `0.44.0-v6.14` + `NMIntelFB.kext` + `mx350-governor`)**:
+    - `PascalGPU` now registers in the IOKit power management tree (`PMinit` / `registerPowerDriver` / `setPowerState`): cleanly detaches 580 PMU LS RTOS (`PMU580_INIT_DGPU_RPC_DETACH`) before sleep, and on wake restores PCI Memory/BusMaster, `DEVINIT`, PCIe Gen3 x4, early-boot P3 `2502 MHz` GDDR5 MCLK (with `810 MHz` fallback), and 580 PMU/NAFLL (`PS-s3-wake-count`).
+    - `NMIntelFB` saves/restores full `kBlcCtl / kBlcFreq / kBlcDuty` across S3 with a smooth **40 ms 10-step fade-in**, re-latches `PLANE_SURF` + GGTT PTEs, and automatically restores external HDMI on wake.
+    - `mx350-governor` detects S3 wake via `CLOCK_MONOTONIC_RAW` vs `CLOCK_UPTIME_RAW` divergence (zero sleep-blocking callbacks) and automatically resets/resumes dynamic NAFLL scaling.
+  - **Display Upgrades (`NMIntelFB.kext`)**:
+    - **Gen9 Hardware Gamma LUT**: Implemented 256-entry `LGC_PALETTE` (`0x4A000 + pipe*0x800`) in `setGammaTable()`, unlocking **Night Shift (夜览)** and ICC color profiles.
+    - **External HDMI 256B EDID + Native DDC**: Reads full 256-byte EDID (base + CEA-861 extension) over GMBUS and implements `hasDDCConnect()`, `getDDCBlock()`, and `kConnectionSupportsHLDDCSense` for real external monitor identification and MonitorControl / BetterDisplay DDC support.
+    - **Native 2× HiDPI Mode**: Exposes a safe 2× HiDPI Retina scaled mode (`960x540` on `1920x1080` panels) backed by native hardware scanout with zero mode-switch black-screen risk.
+    - Fixed `unregisterInterrupt()`/`vblThread` race, cursor DDB underflow (`ps >= 48`), 180× NVRAM flash wear in `ifb_beat()`, boot-guard trail key clobber, and `PW2` power-well leak on HDMI unplug.
+  - **Zero-CLFLUSH `movntiq` Frame Copy & Leak Fixes (`PG106Accel.kext`)**:
+    - Replaced `memcpy + ~130k clflushopt/frame` on BGRA flush rows with 64-bit scalar `movntiq` non-temporal stores + a single trailing `sfence`, dropping average frame copy time to **`1.82 ms/frame`** (`ram_flip_us = 11.5 µs/frame`, `0` drops).
+    - Cached `pgaKif()` `OSSymbol`s (zero per-frame heap allocs), made row counters atomic, recycled `ramPages[3]` slots on reallocation, and fixed Head 1 `fbTerminated()` & `NMIntelFB` notifier leaks.
+  - **Kernel Correctness, Live Thermal Telemetry & Governor Overhaul (`PascalGPU.kext`, `mx350-governor`, `pmu580ctl`, `config/`)**:
+    - Fixed GP107 GPC0/GPC1 TPC topology (`2/3 TPCs` + ZCULL `0x503914/0x50b914`), fail-closed `op=4` Vcore safety gate when `curUv == 0`, `resetGpu()` state & quarantined `fNvCtx[]` cleanup, and `pmu580_build_slot()` const-correctness.
+    - Expanded 80-entry NAFLL LUT ceiling from `450..943.75 mV` to **`550..1043.75 mV`** and documented verified `580.196.11` `UNIT_VOLT` L2 RPC structs in `pmu_580_protocol.h` (keeping `op=6` safely fail-closed when PLM locks L0 until full `UNIT_PERF` VFE is implemented).
+    - Added live idle BAR0 `NV_THERM_TEMP` (`0x020460`) refresh in `pmu580ReadTelemetry()` (`op=0`), polled every 2 s by `mx350-governor` so `PS-temp-c` never goes stale.
+    - Removed `pmu580ctl mclk 810` downclock race from `mx350-pmu580-nafll.sh`; rewrote `mx350-governor` (1000 ms poll, true elapsed `dt` across 2000 ms `PG106AccelStats` updates eliminating 4× FPS inflation/ping-pong, smooth 3-tier thermal hysteresis `>=80C/75-79C/<74C`, `KeepAlive: SuccessfulExit=false`); added `com.apple.WebKit.GPU` (Safari WebGL/video) to `config/nvmtl-allow.txt`; added strict input validation to `pmu580ctl`.
+  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `PS-version = "0.44.0-v6.14"`, `PS-mclk-mhz = 2502` (`dram=1 ok=1 pll=1 train=1`), `PS-pcie-link = 1027` (**Gen3 x4**), `PS-pmu580-ready = "Yes"`, `PS-nafll-lut-ready = "Yes"`, `IOPowerManagement = {MaxPowerState=1, CurrentPowerState=1}`, `PG106AccelStats`: `2069` flips / **0 drops**, **`1.82 ms/frame`** `movntiq` copy, **`11.5 µs/flip`**, `mx350-governor` **0.0% CPU**, GPU **51 °C**, **0** kernel errors/faults.
+  - See [docs/v6.14-architecture-and-changelog.md](docs/v6.14-architecture-and-changelog.md) for the complete architecture notes and Phase 1–4 audit breakdown.
+
+### Previous V6.11f Milestone
 
 - **V6.11f (`0.44.0-v6.11f`) — Early-Boot VBIOS Native P3 2502 MHz GDDR5 DRAMPLL (2.14× VRAM Bandwidth), 580.196 PMU LS RTOS + NAFLL Dynamic Core Scaling (`810–1594.7 MHz`), Dual-Display Stability**
   - **Early-Boot VBIOS Native P3 GDDR5 MCLK (`PascalGPU.kext` `0.44.0-v6.11f`)**:
@@ -115,17 +138,13 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 
 ## Known Limitations — Help Wanted / 当前限制与待优化方向
 
-1. **Pascal GP107 P-State / Boost Reclocking**
-   - `PascalGPU` runs VBIOS `DEVINIT` (`56 ms`) and keeps the GPU at stable VBIOS boot clocks. Full Windows-level P0 GPU Boost 3.0 reclocking requires NVIDIA-signed PMU Falcon HS firmware + undocumented RM/PMU RPC & GDDR5 MCLK retraining tables.
-2. **External HDMI Output (Single-Pipe Only)**
-   - `NMIntelFB` currently drives only the built-in eDP panel (`getConnectionCount() == 1`, `mode == 1`, reusing BIOS/GOP Pipe A).
-   - Native HDMI output via Intel Gen9 DDI-B/C requires GMBUS EDID reading, HPD detection, DPLL clock programming, dual-pipe DDB partitioning, and a second `IOFramebuffer` instance. (Workaround: USB DisplayLink dock.)
-3. **S3 Deep Sleep / Resume**
-   - `PascalGPU` does not yet implement full S3 suspend/resume (PCIe Gen3 retrain + VRAM/context restore). For daily use, keep display sleep enabled (`displaysleep 15`) and disable S3 sleep (`sudo pmset -a sleep 0 standby 0 autopoweroff 0`).
-4. **Hardware Video Decode / Encode (VideoToolbox)**
-   - Hardware `PS-ptop` inspection on this MX350 (`10de:1c94`) confirms **0 physical NVDEC and 0 physical NVENC** (fused off on silicon), and Intel iGPU runs scanout-only `NMIntelFB` without Apple's VDA stack. Browser/player H.264/HEVC playback cleanly falls back to CPU decoding with `NVMTL_NO_NVDEC=1` / `NVMTL_NO_NVENC=1`. Static wallpapers are recommended over dynamic aerial video wallpapers.
-5. **256x256 Cursor / HiDPI Scaling**
-   - `128x128` hardware cursor natively covers up to ~2.0x Accessibility pointer scaling; larger sizes or scaled HiDPI modes would need Gen9 Pipe Scaler / `256x256` (`0x23`) DDB watermark tuning.
+1. **Pascal GP107 Core Voltage Above 787.5 mV (`GPCCLK > 800 MHz`)**
+   - GDDR5 MCLK already runs at full VBIOS native **P3 `2502 MHz`** (`29.34 GB/s` Metal copy), and 580 PMU NAFLL dynamically scales `GPC2CLK` between **810–1594.7 MHz** at boot Vcore (`787.5 mV`, with the 80-entry NAFLL LUT expanded to `550–1043.75 mV`).
+   - Raising hardware Vcore above `787.5 mV` (`PLM = 0x000000cf` locks CPU L0 writes) via PMU L2 `UNIT_VOLT` `SET_VOLTAGE` (`func=0x02`) requires porting the full `UNIT_PERF` VFE subsystem (9 variables + 150 VBIOS equations) so the PMU's internal voltage-ceiling check passes.
+2. **Hardware Video Decode / Encode (VideoToolbox)**
+   - Hardware `PS-ptop` inspection on this MX350 (`10de:1c94`) confirms **0 physical NVDEC and 0 physical NVENC** (fused off on silicon), and Intel iGPU runs scanout-only `NMIntelFB` without Apple's VDA stack. Browser/player H.264/HEVC playback cleanly falls back to CPU decoding with `NVMTL_NO_NVDEC=1` / `NVMTL_NO_NVENC=1`.
+3. **Native Framebuffer Fetch (macOS Liquid Glass / Blur)**
+   - Pascal GP107 lacks native hardware Framebuffer Fetch; keep `NVMTL_FETCH_COPY=1` disabled in `WindowServer` (or enable macOS "Reduce Transparency") to avoid high `WindowServer` CPU.
 
 ## Recommended Boot Args & Daily Settings / 推荐引导与电源配置
 
@@ -134,7 +153,7 @@ boot-args: darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 
 ```
 
 - OpenCore: `Kernel -> Quirks -> SetApfsTrimTimeout = 0`
-- Power (avoid S3 until PascalGPU S3 resume is implemented): `sudo pmset -a sleep 0 standby 0 autopoweroff 0 displaysleep 15`
+- Display & Power: `v6.14` supports S3 sleep/wake (`PascalGPU` + `NMIntelFB` + `mx350-governor`), Night Shift (Gen9 hardware Gamma LUT), external HDMI 256B EDID/DDC, and 2× HiDPI mode. If you prefer keeping S3 off on older hardware setups, `sudo pmset -a sleep 0 standby 0 autopoweroff 0 displaysleep 15` remains supported.
 
 > Always back up your existing kexts, `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver`, `EFI/OC/config.plist`, and Preboot `AuxiliaryKernelExtensions.kc` before testing.
 
