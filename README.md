@@ -12,7 +12,24 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.5`) / 最新进展
+## Latest Milestone (`v6.11f`) / 最新进展
+
+- **V6.11f (`0.44.0-v6.11f`) — Early-Boot VBIOS Native P3 2502 MHz GDDR5 DRAMPLL (2.14× VRAM Bandwidth), 580.196 PMU LS RTOS + NAFLL Dynamic Core Scaling (`810–1594.7 MHz`), Dual-Display Stability**
+  - **Early-Boot VBIOS Native P3 GDDR5 MCLK (`PascalGPU.kext` `0.44.0-v6.11f`)**:
+    - Implemented full GP107 GDDR5 `REFMPLL` & `DRAMPLL` reclocking (`pmu580MclkControl`) with VBIOS shadow-bank / timing / MR0–MR8 programming, `mem_vref` GPIO control, `PATRAM` loading, and 3-stage training (`QUSE -> RD -> WR + TRK`) with automatic rollback.
+    - Boots directly into VBIOS native **P3 `2502 MHz` DRAMPLL** (`boot_fbv = p3_fbv = 1`, zero FBVDDQ change required) with automatic fallback to native **P5 `810 MHz` (`823 MHz`)** if training fails (`-ppostnomclk` disables early-boot MCLK).
+    - Passes full ACR WPR-580-PMU verification (`PS-acr-acr-mbox0 = 0`, `PS-pmu580-ready = "Yes"`, `PS-nv-fault-count = 0`), lifting real Metal 32 MiB VRAM copy bandwidth from **4.87 GB/s** (`402 MHz` P8) → **6.31 GB/s** (`823 MHz` P5) → **10.41 GB/s** (`2502 MHz` P3, **2.14×**).
+  - **580.196 PMU LS RTOS + NAFLL Dynamic GPC2CLK Governor (`pmu580ctl`, `mx350-governor`, `PascalGPU.kext`)**:
+    - Added 580.196 PMU ACR-v1 LS RTOS boot (`WPR-580-PMU`), `VOLT`/`CLK` board-object initialization (`nafll-init`), and `VF_CHANGE_INJECT` (`op=4`).
+    - Fixed `op == 4u` Vcore safety gate (`reqUv = 0u` for `<= 1600 MHz` so boot `787.5 mV` no longer fails with `0xe00002e2` on non-L0-writable PWM silicon, while preserving `900/975/1025 mV` gates above `1600 MHz`).
+    - Persistent boot-time NAFLL init (`org.mx350.pmu580-nafll.plist`) + lightweight 500 ms dynamic core governor (`com.nullmoth.mx350-governor.plist`: **810 / 1190 / 1594.7 MHz** GPC2CLK with thermal guard at 74/78 °C).
+  - **Dual-Display & Compositing Stability (`NMIntelFB.kext` + `PG106Accel.kext` + `nvrm610.conf`)**:
+    - Verified stable MX350 Metal rendering across both built-in 1080p eDP panel and external 1080p HDMI display (`PG106AccelState = "Metal offered, HDMI display attached"`).
+    - Confirmed `NVMTL_FETCH_COPY=1` and `NVMTL_DONTCARE_CLEARS=1` must remain disabled in `nvrm610.conf` to prevent `WindowServer` high-CPU full-screen flicker loops.
+  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `PS-version = "0.44.0-v6.11f"`, `PS-mclk-mhz = 2502` (**10.41 GB/s** Metal VRAM copy), `GPC2CLK` dynamic **810–1594.7 MHz** (locked `1442.812 MHz` at boot), `PS-acr-acr-mbox0 = 0`, `PS-pcie-link = 1027` (**Gen3 x4**), `dropped_flip = 0`, `PS-nv-fault-count = 0`, GPU **47–49 °C**.
+
+### Previous V6.5 Milestone
+
 
 - **V6.5 (`v6.5`) — Sandbox-Safe `IOAccelPascalBridge`, Path-Aware Allowlist, GPU VRAM Zero-on-Alloc & Compositing Glitch Fixes**
   - **`PascalGPU.kext` + `PG106Accel.kext` (Sandbox-Safe `IOAccelPascalBridge`)**:

@@ -18,6 +18,7 @@
 -universalaccessd
 -photoanalysisd
 -mediaanalysisd
+-/Applications/Antigravity.app/
 
 # 2) Verified core macOS system processes & CLI test tools
 WindowServer

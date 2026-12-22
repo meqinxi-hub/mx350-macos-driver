@@ -1,0 +1,42 @@
+#!/bin/sh
+# Boot-time firmware staging for MX350 PascalGPU (V6.6d: one-shot guarded PMU-580 ACR-v1).
+LOG=/var/log/mx350-vulkan-prepare.log
+exec >>"$LOG" 2>&1
+echo "=== $(date "+%F %T") prepare start (V6.6d) ==="
+i=0
+while [ $i -lt 90 ]; do
+    if /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q PascalGPU; then break; fi
+    sleep 2; i=$((i+1))
+done
+if ! /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q PascalGPU; then
+    echo "PascalGPU not present; nothing staged"; exit 0
+fi
+/usr/local/sbin/pascalgpuctl fw-tutti || exit 1
+FW580=/usr/local/share/pascalgpu/fw580
+TRY_PMU=0
+if [ -f "$FW580/.enable_pmu580" ]; then
+    TRY_PMU=1
+elif [ -f "$FW580/.try_pmu580_once" ]; then
+    rm -f "$FW580/.try_pmu580_once"
+    TRY_PMU=1
+    echo "One-shot PMU-580 ACR-v1 test triggered (marker consumed)"
+fi
+if [ "$TRY_PMU" = "1" ] && [ -x /usr/local/bin/pmu580ctl ] && [ -f "$FW580/wpr_580_pmu.bin" ] && [ -f "$FW580/ucode_load-1.bin" ]; then
+    ok=1
+    for f in ucode_load-1.bin \
+             pmu-gp102-desc-580.196.bin pmu-gp102-image-580.196.bin pmu-gp102-sig-580.196.bin \
+             sec2-gp102-desc-580.196.bin sec2-gp102-image-580.196.bin sec2-gp102-sig-580.196.bin; do
+        /usr/local/bin/pmu580ctl fw-upload "$FW580/$f" || ok=0
+    done
+    if [ "$ok" = "1" ] && /usr/local/bin/pmu580ctl wpr-upload "$FW580/wpr_580_pmu.bin"; then
+        echo "WPR-580-PMU + ucode_load-1 staged OK"
+    else
+        echo "WPR-580-PMU staging failed, falling back to legacy WPR"
+        /usr/local/sbin/pascalgpuctl wpr || exit 1
+    fi
+else
+    echo "Staging legacy WPR (safe default)"
+    /usr/local/sbin/pascalgpuctl wpr || exit 1
+fi
+/usr/local/sbin/pascalgpuctl acr-cfg 0x1f8 || exit 1
+echo "=== $(date "+%F %T") firmware/WPR ready ==="

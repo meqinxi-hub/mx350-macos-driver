@@ -318,6 +318,41 @@ class NMIntelFB : public IOFramebuffer {
     void curFree();
     void curApplyStateToHw();
     void curApplyPlane(bool on);
+    // Gen9 Pipe B HDMI mirror / extended desktop support (Comet Lake-U / SKL/KBL/CFL DDI-B/C/D + DPLL1 + GMBUS EDID)
+public:
+    struct HdmiTiming {
+        uint32_t pclkKhz;
+        uint32_t hActive, hSyncStart, hSyncEnd, hTotal;
+        uint32_t vActive, vSyncStart, vSyncEnd, vTotal;
+        bool hSyncPos, vSyncPos;
+    };
+private:
+    int fHeadIdx = 0;             // 0 = built-in eDP (Pipe A), 1 = external HDMI (Pipe B)
+    bool fIsHdmi = false;         // true for the second NMIntelFB instance driving Pipe B independently
+    int fHdmiPipe = 1;            // Pipe B (0=A, 1=B, 2=C)
+    int fHdmiPort = -1;           // 1=DDI-B, 2=DDI-C, 3=DDI-D
+    int fHdmiGmbusPin = -1;       // GMBUS pin pair that responded to EDID
+    bool fHdmiOn = false;
+    bool fHdmiEdidValid = false;
+    bool fHdmiDdbSplit = false;
+    volatile bool fHdmiPollRunning = false;
+    uint8_t fHdmiEdid[128] = {};
+    char fHdmiName[16] = {};
+    uint32_t fHdmiEdidW = 0, fHdmiEdidH = 0, fHdmiEdidPclkKhz = 0;
+    HdmiTiming fHdmiTim = {};
+    uint32_t fSavedPipeADdb = 0, fSavedPipeACurDdb = 0;
+    uint32_t fSavedPipeAWm[8] = {}, fSavedPipeAWmTrans = 0;
+    uint32_t fSavedCurDdbStart = 0, fSavedCurDdbEnd = 0;
+    char fHdmiLastErr[96] = "not probed";
+    bool hdmiPowerWell(int port, bool on);
+    bool hdmiGmbusReadEdid(int pin, uint8_t out[128]);
+    bool hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim);
+    bool hdmiCalcWrpll(uint32_t pclkKhz, uint32_t *cfgcr1, uint32_t *cfgcr2) const;
+    bool hdmiProgramDpll1(int port, uint32_t pclkKhz);
+    void hdmiDisableDpll1(int port);
+    void hdmiSplitDdb(bool split);
+    void hdmiWriteAviInfoframe(const HdmiTiming &t);
+    void hdmiCurSync();
     void ramPtes(unsigned b, bool ours);
     int ramMap(unsigned b);
     bool flipLatched(unsigned wantUs);
@@ -364,6 +399,12 @@ public:
     }
     IOReturn getAppleSense(IOIndex connectIndex, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override;
     int ramSet(int mode);
+    int hdmiSet(int mode);
+    bool hdmiEnabled() const { return fHdmiOn; }
+    void hdmiInfoInto(char *b, size_t n);
+    void hdmiNotifyHead1(bool connected);
+    void hdmiStartHotplugPoll();
+    static void hdmiHotplugThread(void *p0, wait_result_t);
     bool curPlaneEnabled() const { return fCurPlaneOn; }
     void setCurPlane(bool on) { curApplyPlane(on); }
     void curRegsInto(char *b, size_t n) {
@@ -520,10 +561,10 @@ public:
     // NULL (the RTX-2..7 freezes). NVAccel took its head number from the same property at publish time, which is over by
     // now, so the panel becomes index 0 of its own controller here.
     IOReturn open() override {
-        if (fOwnGroup) { setProperty("IOFBDependentIndex", 0ull, 32); IFB_ONCE("open-idx0"); }
+        if (fOwnGroup && !fIsHdmi) { setProperty("IOFBDependentIndex", 0ull, 32); IFB_ONCE("open-idx0"); }
         return IOFramebuffer::open();
     }
-    bool isConsoleDevice() override { IFB_ONCE("con"); return true; }
+    bool isConsoleDevice() override { IFB_ONCE("con"); return !fIsHdmi; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
     IOItemCount getDisplayModeCount() override { IFB_ONCE("dmc"); return 1; }
@@ -575,12 +616,18 @@ public:
     // NVRMFB acknowledges at once and answers the power attributes itself. With NMIntelFB under NVRM the
     // first WindowServer restart froze every display.
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+        if (fIsHdmi) {
+            for (unsigned b = 0; ordinal && b < (unsigned)fRamMode; b++) ramPtes(b, true);
+            if (ordinal && fCurReady) { curPtes(true); if (fCurPlaneOn) curApplyPlane(true); else setCursorState(fCurX, fCurY, fCurVisible); }
+            handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
+            return kIOPMAckImplied;
+        }
         ifb_trail(ordinal ? "sp1" : "sp0");
         { char r[200]; regsInto(r, sizeof r); IFBLOG("power %lu: %s", ordinal, r); }
-        if (!ordinal) blSetDisplayPower(false);
+        if (!ordinal) { blSetDisplayPower(false); if (fHdmiOn) hdmiSet(0); }
         for (unsigned b = 0; ordinal && b < (unsigned)fRamMode; b++) ramPtes(b, true);   // intelfb-0017: in case the GGTT was rewritten while asleep
         if (ordinal && fCurReady) { curPtes(true); if (fCurPlaneOn) curApplyPlane(true); else setCursorState(fCurX, fCurY, fCurVisible); }
-        if (ordinal) blSetDisplayPower(true);
+        if (ordinal) { blSetDisplayPower(true); }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         ifb_trail("sp-done");
         return kIOPMAckImplied;
@@ -759,8 +806,16 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_sample, CTLTYPE_STRING | CTLFLAG_RD | CT
 
 // intelfb-0013: the Intel GPU whose panel this driver shows, kept by NMIntelFBClaim when the framebuffer sits under NVRM
 static IOPCIDevice *gIfbPCI = nullptr;
-static IOService *gIfbNubFB = nullptr;   // intelfb-0014: the framebuffer on the nub, which the AGDC reports
-static uint32_t gIfbK5[NVK5_TIMING_WORDS];   // intelfb-0015: the panel's timing in NVRMFB's NVRMTiming layout
+static IOService *gIfbNubFB = nullptr;   // intelfb-0014: head 0 framebuffer on the nub
+static IOService *gIfbNubFBs[2] = {};    // dual-head: [0]=eDP Pipe A, [1]=HDMI Pipe B
+static uint32_t gIfbK5[NVK5_TIMING_WORDS];   // intelfb-0015: head 0 timing
+static uint32_t gIfbK5s[2][NVK5_TIMING_WORDS];
+static NMIntelFB::HdmiTiming gIfbHdmiTim = {};
+static int gIfbHdmiPipeShared = 1;
+static volatile bool gIfbHdmiOwnedByHead1 = false;
+static volatile bool gIfbHdmiNubPublished = false;
+static volatile bool gIfbHdmiLive = false;
+static void ifb_publish_hdmi_nub(IOService *head0);
 static void ifb_agdc_register(bool on);
 static void ifb_agdc_up(void *, wait_result_t);
 static void ifb_agdc_auto(void *, wait_result_t);
@@ -896,6 +951,10 @@ bool NMIntelFB::start(IOService *provider)
     IFBLOG("virtual panel published (1920x1080 at phys 0x%llx)", (unsigned long long)fApertureBase);
     return true;
 #endif
+    const bool isHdmiNub = (provider && provider->getProperty("nm-intel-hdmi") == kOSBooleanTrue);
+    if (isHdmiNub) {
+        return startReal(provider);
+    }
     gIfbTrail[0] = 0;
     ifb_nv_set("nullmoth-intelfb-attaching", "1");
     ifb_trail("start");
@@ -923,18 +982,42 @@ bool NMIntelFB::start(IOService *provider)
 
 bool NMIntelFB::startReal(IOService *provider)
 {
+    fIsHdmi = (provider && provider->getProperty("nm-intel-hdmi") == kOSBooleanTrue);
+    fHeadIdx = fIsHdmi ? 1 : 0;
     fPCI = OSDynamicCast(IOPCIDevice, provider);
-    if (!fPCI) { fPCI = gIfbPCI; gIfbNubFB = this; }   // intelfb-0013: under NVRM, the Intel GPU the claim holds
+    if (!fPCI) {
+        fPCI = gIfbPCI;
+        if (!fIsHdmi) { gIfbNubFB = this; gIfbNubFBs[0] = this; }
+        else { gIfbNubFBs[1] = this; }
+    }
     if (!fPCI) return false;
     fPCI->setMemoryEnable(true);
     fMMIO = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     IODeviceMemory *ap = fPCI->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     if (!fMMIO || !ap) { IFBLOG("BAR0 or BAR2 is not mapped - leaving the firmware screen"); OSSafeReleaseNULL(fMMIO); return false; }
     fRegs = (volatile uint8_t *)fMMIO->getVirtualAddress();
-    ifb_trail("mmio");
+    if (!fIsHdmi) ifb_trail("mmio");
     fApertureBase = ap->getPhysicalAddress(); fApertureLen = ap->getLength();
-    if (!adoptFirmwareMode()) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
-    { char t[64]; snprintf(t, sizeof t, "mode-%c-%ux%u-s%x", 'A' + fPipe, fWidth, fHeight, fSurf); ifb_trail(t); }
+    if (fIsHdmi) {
+        fPipe = gIfbHdmiPipeShared;
+        fWidth = gIfbHdmiTim.hActive ? gIfbHdmiTim.hActive : 1920u;
+        fHeight = gIfbHdmiTim.vActive ? gIfbHdmiTim.vActive : 1080u;
+        fRowBytes = (fWidth * 4u + 63u) & ~63u;
+        fSurf = 0x02000000u;   // 32 MiB offset in GGTT (completely separate from head 0's 0..24 MiB)
+        fHT = gIfbHdmiTim.hTotal ? gIfbHdmiTim.hTotal : 2200u;
+        fVT = gIfbHdmiTim.vTotal ? gIfbHdmiTim.vTotal : 1125u;
+        fHSS = gIfbHdmiTim.hSyncStart ? gIfbHdmiTim.hSyncStart : 2008u;
+        fHSE = gIfbHdmiTim.hSyncEnd ? gIfbHdmiTim.hSyncEnd : 2052u;
+        fVSS = gIfbHdmiTim.vSyncStart ? gIfbHdmiTim.vSyncStart : 1084u;
+        fVSE = gIfbHdmiTim.vSyncEnd ? gIfbHdmiTim.vSyncEnd : 1089u;
+        fPclk = gIfbHdmiTim.pclkKhz ? ((uint64_t)gIfbHdmiTim.pclkKhz * 1000ull) : 148500000ull;
+        fFrameNs = (fHT && fVT && fPclk) ? ((uint64_t)fHT * fVT * 1000000000ull / fPclk) : 16666667ull;
+        fRefresh16 = (uint32_t)(((1000000000ull << 16) + fFrameNs / 2) / fFrameNs);
+        IFBLOG("hdmi-head1: Pipe %c %ux%u stride %u GGTT base 0x%x pclk %llu", 'A' + fPipe, fWidth, fHeight, fRowBytes, fSurf, (unsigned long long)fPclk);
+    } else {
+        if (!adoptFirmwareMode()) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
+        { char t[64]; snprintf(t, sizeof t, "mode-%c-%ux%u-s%x", 'A' + fPipe, fWidth, fHeight, fSurf); ifb_trail(t); }
+    }
     // Head 4 of the NVIDIA accelerator (NVAccel): WindowServer composites this panel on the NVIDIA card and the
     // display pipe copies each frame into fSurfMap. Without NVAccel the panel stays a plain framebuffer.
     if (IODeviceMemory *sm = IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight)) {
@@ -954,18 +1037,18 @@ bool NMIntelFB::startReal(IOService *provider)
     // intelfb-0009: on a laptop with nothing on the NVIDIA ports no NVRMFB head ever starts (NVRM "heads 0x0"), so in
     // NVRM's group this panel sat alone at index 4 with fFbs[0] NULL. Default (dep=1): a controller of its own (see
     // open()); dep=2 keeps NVRM's group as before. Index 4 at publish is what makes NVAccel treat it as head 4.
-    publishBacklight();   // intelfb-0020: before IOFramebuffer::start(), whose open() looks for "backlight"
+    if (!fIsHdmi) publishBacklight();   // intelfb-0020: before IOFramebuffer::start(), whose open() looks for "backlight"
     uint32_t dep = fSurfMap ? ifb_knob("nullmoth-intelfb-dep", 1) : 0;
     if (dep) {
         fOwnGroup = dep != 2;
         setProperty("IOFBDependentID", fOwnGroup ? 0x4E4D494E00000001ull : 0x4E56524D00000001ull, 64);
-        // intelfb-0010: NVAccel makes only head 0 its primary framebuffer (fFB), and registers pipes (debug.nvaccelfb)
-        // only once fFB is set; NVRMFB head 0 never starts here, so as head 4 the panel was never registered and the
-        // 60 s headless check gave WindowServer up (RTX-8). In its own group the panel publishes as head 0
-        // (nullmoth-intelfb-head=4: head 4, as in RTX-8).
-        uint32_t head = fOwnGroup ? ifb_knob("nullmoth-intelfb-head", 0) : 4;
-        setProperty("IOFBDependentIndex", head == 4 ? 4ull : 0ull, 32);
-        ifb_trail(!fOwnGroup ? "dep-nvrm" : head == 4 ? "dep-own-h4" : "dep-own-h0");
+        if (fIsHdmi) {
+            setProperty("IOFBDependentIndex", 1ull, 32);
+        } else {
+            uint32_t head = fOwnGroup ? ifb_knob("nullmoth-intelfb-head", 0) : 4;
+            setProperty("IOFBDependentIndex", head == 4 ? 4ull : 0ull, 32);
+            ifb_trail(!fOwnGroup ? "dep-nvrm" : head == 4 ? "dep-own-h4" : "dep-own-h0");
+        }
     } else IFBLOG("the surface would not map write-combined, or nullmoth-intelfb-dep=0: NVIDIA rendering stays off for this panel");
     if (PE_parse_boot_argn("pga_panel", nullptr, 0)) {
         setProperty("PG106FBKifABI", (unsigned long long)PG106_KIF_ABI, 32);
@@ -977,28 +1060,51 @@ bool NMIntelFB::startReal(IOService *provider)
     } else {
         setProperty("NMIntelFBHwCursor", kOSBooleanFalse);
     }
-    if (!IOFramebuffer::start(provider)) { curFree(); ifb_trail("fb-start-failed"); if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); } OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
-    ifb_trail("fb-started");
+    if (!IOFramebuffer::start(provider)) { curFree(); if (!fIsHdmi) ifb_trail("fb-start-failed"); if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); } OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr; if (fIsHdmi && gIfbNubFBs[1] == this) gIfbNubFBs[1] = nullptr; return false; }
+    if (!fIsHdmi) ifb_trail("fb-started");
     curLogState("after-fb-start");
     setProperty("NMIntelFBPipe", fPipe, 32);
     setProperty("NMIntelFBDisplayVersion", fVer, 32);
-    setProperty("built-in", kOSBooleanTrue);   // the panel is the laptop's own (kConnectionFlags says so too)
+    setProperty("NMIntelFBHead", (unsigned long long)fHeadIdx, 32);
+    if (!fIsHdmi) setProperty("built-in", kOSBooleanTrue);   // only head 0 is the laptop's built-in panel
     fVblAlways = ifb_knob("nullmoth-intelfb-vbl", 1) != 0;
     armVbl();
-    ifb_trail(fVblAlways ? "vbl-always" : "vbl");
-    if (fOwnGroup && ifb_knob("nullmoth-intelfb-head", 0) != 4 &&
+    if (!fIsHdmi) ifb_trail(fVblAlways ? "vbl-always" : "vbl");
+    if (!fIsHdmi && fOwnGroup && ifb_knob("nullmoth-intelfb-head", 0) != 4 &&
         !PE_parse_boot_argn("pga_panel", nullptr, 0)) kapiInit();
     // nmx-intel: nullmoth-intelfb-pm=0 leaves power management out (RTX-2 hung inside this call)
     if (ifb_knob("nullmoth-intelfb-pm", 1)) {
-        ifb_trail("pm");
+        if (!fIsHdmi) ifb_trail("pm");
         registerPowerDriver(this, kPowerStates, 2);
-        ifb_trail("power");
-    } else ifb_trail("no-pm");
+        if (!fIsHdmi) ifb_trail("power");
+    } else if (!fIsHdmi) ifb_trail("no-pm");
+    if (fIsHdmi) {
+        const uint32_t k5[NVK5_TIMING_WORDS] = { NVK5_TIMING_TAG, (uint32_t)fPclk, fWidth, fHSS, fHSE, fHT, fHeight, fVSS, fVSE, fVT,
+                                                 (uint32_t)(((uint64_t)fRefresh16 * 1000) >> 16), 1, 1 };
+        memcpy(gIfbK5s[1], k5, sizeof k5);
+        if (OSData *d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", d); d->release(); }
+        if (PE_parse_boot_argn("pga_panel", nullptr, 0)) {
+            int rm = ramSet(3);
+            if (rm >= 1) {
+                gIfbHdmiOwnedByHead1 = true;
+                if (gIfbHdmiLive) {
+                    wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow);
+                    fFront = 0;
+                    if (fCurReady) curApplyPlane(true);
+                }
+            }
+            setProperty("NMIntelFBAGDCUp", gIfbAgdcState == 1 ? kOSBooleanTrue : kOSBooleanFalse);
+            IFBLOG("hdmi-head1: external HDMI display published (%ux%u, ramMode=%d, live=%d, owned=%d)",
+                   fWidth, fHeight, rm, gIfbHdmiLive ? 1 : 0, gIfbHdmiOwnedByHead1 ? 1 : 0);
+        }
+        return true;
+    }
     if (gIfbNubFB == this) {
         // intelfb-0015: the timing NVRMFB publishes as NVRMTiming (refresh in mHz, positive syncs as eDP panels use)
         const uint32_t k5[NVK5_TIMING_WORDS] = { NVK5_TIMING_TAG, (uint32_t)fPclk, fWidth, fHSS, fHSE, fHT, fHeight, fVSS, fVSE, fVT,
                                                  (uint32_t)(((uint64_t)fRefresh16 * 1000) >> 16), 1, 1 };
         memcpy(gIfbK5, k5, sizeof k5);
+        memcpy(gIfbK5s[0], k5, sizeof k5);
         if (OSData *d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", d); d->release(); }
         int bad = nvk5_timing_bad(gIfbK5, sizeof gIfbK5);
         IFBLOG("K5 timing: pclk %u %ux%u h %u-%u/%u v %u-%u/%u %u mHz%s", k5[1], fWidth, fHeight, fHSS, fHSE, fHT, fVSS, fVSE, fVT,
@@ -1034,8 +1140,11 @@ void NMIntelFB::stop(IOService *provider)
     fVblOn = false;
     thread_wakeup((event_t)&fVblNext);
     while (fVblRunning) IOSleep(5);
-    if (gIfbNubFB == this) { ifb_agdc_register(false); gIfbNubFB = nullptr; }
+    while (fHdmiPollRunning) IOSleep(10);
+    if (gIfbNubFB == this) { ifb_agdc_register(false); gIfbNubFB = nullptr; gIfbNubFBs[0] = nullptr; }
+    if (fIsHdmi && gIfbNubFBs[1] == this) { gIfbHdmiOwnedByHead1 = false; gIfbNubFBs[1] = nullptr; }
     if (gIfbRamFB == this) ifb_ram_register(nullptr);
+    if (!fIsHdmi) hdmiSet(0);
     curFree();
     ramSet(0);
     for (unsigned b = 0; b < 3; b++) {
@@ -1205,9 +1314,9 @@ IOReturn NMIntelFB::getAttributeForConnection(IOIndex idx, IOSelect attr, uintpt
     ifb_attr("gc", (uint32_t)attr);
     if (idx != 0 || !value) return kIOReturnBadArgument;
     switch (attr) {
-    case kConnectionEnable: *value = 1; return kIOReturnSuccess;
-    case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-    case kConnectionFlags: *value = kIOConnectionBuiltIn; return kIOReturnSuccess;
+    case kConnectionEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
+    case kConnectionCheckEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
+    case kConnectionFlags: *value = fIsHdmi ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
     // the colour answers NVRMFB gives (RGB, 8 bits per component), which WindowServer asks before compositing
     case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
@@ -1225,7 +1334,7 @@ IOReturn NMIntelFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1
         auto *info = static_cast<struct pg106fb_kif_info *>(p1);
         if (!info || info->size < sizeof(*info)) return kIOReturnBadArgument;
         info->abi = PG106_KIF_ABI;
-        info->head = 0;
+        info->head = (uint32_t)fHeadIdx;
         info->online = 1;
         info->width = fWidth;
         info->height = fHeight;
@@ -1311,7 +1420,9 @@ IOReturn NMIntelFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1
             if (p1 == (void *)fRamPages[i]) { b = i; break; }
         }
         if (b >= (unsigned)mode) return kIOReturnSuccess;
+        if (fIsHdmi && !gIfbHdmiLive) return kIOReturnSuccess;
         wr(PLANE_SURF(fPipe), fRamGgtt[b] | fSurfLow);
+        if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) wr(PLANE_SURF(fHdmiPipe), fRamGgtt[b] | fSurfLow);
         fFront = b;
         OSIncrementAtomic64(&gIfbFlips);
         return kIOReturnSuccess;
@@ -1417,7 +1528,9 @@ static_assert(sizeof(IfbAgdcGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc
 class NMIntelFBAGDC : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(NMIntelFBAGDC)
 public:
-    IOService *fPci = nullptr, *fFB = nullptr;
+    IOService *fPci = nullptr;
+    IOService *fFBs[2] = {};
+    unsigned fNumFBs = 0;
     using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
     IOReturn vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize, unsigned long *out,
                                       unsigned long *outSize, IOExternalMethodArguments *args) override;
@@ -1438,22 +1551,28 @@ IOReturn NMIntelFBAGDC::vendor_doDeviceAttribute(unsigned int cmd, unsigned long
     if (cmd == 0x980) {
         if (!out || !outSize || *outSize != sizeof(IfbAgdcGPUCapability)) return kIOReturnBadArgument;
         IfbAgdcGPUCapability *c = (IfbAgdcGPUCapability *)out; bzero(c, sizeof *c);
-        c->portMask = 1ull << 1;
-        c->countA = c->countB = c->countC = c->countD = 1;
-        c->maxFramebuffers = 1; c->pciDevice = fPci; c->framebuffer[0] = fFB;
+        const unsigned nh = fNumFBs >= 2 ? 2u : 1u;
+        c->portMask = (nh >= 2u) ? ((1ull << 1) | (1ull << 2)) : (1ull << 1);
+        c->countA = c->countB = c->countC = c->countD = nh;
+        c->maxFramebuffers = nh; c->pciDevice = fPci;
+        for (unsigned i = 0; i < nh; i++) c->framebuffer[i] = fFBs[i];
         IFB_ONCE("agdc-980");
         return kIOReturnSuccess;
     }
-    // intelfb-0015: kAGDCLinkConfig (0x921) and the plane-scaler capability (0x711), which NVRMAGDC answers once NVRM's
-    // auto-go sets debug.nvrmfb_agdc_k5; unanswered, CoreDisplay logged "Attempting to get capabilities ... with no
-    // devices" and "No plane indices", and WindowServer sent no frame (RTX-13)
+    // intelfb-0015: kAGDCLinkConfig (0x921) and the plane-scaler capability (0x711)
     if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
         int why = 0;
-        int r = nvk5_answer(cmd, in, inSize, out, outSize ? *outSize : 0, gIfbK5, sizeof gIfbK5, &why);
+        int32_t idxOut = -1;
+        const unsigned nh = fNumFBs >= 2 ? 2u : 1u;
+        struct nvk5_head hs[2] = {
+            { gIfbK5s[0], sizeof gIfbK5s[0] },
+            { gIfbK5s[1], sizeof gIfbK5s[1] }
+        };
+        int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, hs, nh, &why, &idxOut);
         if (r == NVK5_R_LINK) { IFB_ONCE("k5-link"); return kIOReturnSuccess; }
         if (r == NVK5_R_CAPS) { IFB_ONCE("k5-caps"); return kIOReturnSuccess; }
         if (r != NVK5_R_UNSUPPORTED) {
-            if (gIfbAgdcLogged < 20) { gIfbAgdcLogged++; IFBLOG("AGDC K5: command %#x not answered (why %#x)", cmd, why); }
+            if (gIfbAgdcLogged < 20) { gIfbAgdcLogged++; IFBLOG("AGDC K5: command %#x (idx %d) not answered (why %#x)", cmd, (int)idxOut, why); }
             return r == NVK5_R_BADARG ? kIOReturnBadArgument : kIOReturnNotFound;
         }
     }
@@ -1463,31 +1582,43 @@ IOReturn NMIntelFBAGDC::vendor_doDeviceAttribute(unsigned int cmd, unsigned long
 
 static void ifb_agdc_auto(void *, wait_result_t)
 {
-    // Short settle before publishing AGDC so PG106Accel pairs quickly.
+    // Wait briefly for head 0's hdmiSet(1) + optional head 1 PascalDisplayHDMI nub to start before publishing AGDC.
     IOSleep(500);
+    if (gIfbHdmiNubPublished) {
+        for (int i = 0; i < 30 && !gIfbNubFBs[1]; i++) IOSleep(100);
+    }
     ifb_agdc_up(nullptr, 0);
 }
 
 static void ifb_agdc_up(void *, wait_result_t)
 {
-    IOService *fb = gIfbNubFB, *pci = fb ? fb->getProvider() : nullptr;
+    IOService *fb0 = gIfbNubFBs[0] ? gIfbNubFBs[0] : gIfbNubFB;
+    IOService *fb1 = gIfbNubFBs[1];
+    IOService *pci = fb0 ? fb0->getProvider() : nullptr;
     for (int hops = 0; pci && !OSDynamicCast(IOPCIDevice, pci) && hops < 8; hops++) pci = pci->getProvider();
-    NMIntelFBAGDC *d = (fb && OSDynamicCast(IOPCIDevice, pci)) ? OSTypeAlloc(NMIntelFBAGDC) : nullptr;
+    NMIntelFBAGDC *d = (fb0 && OSDynamicCast(IOPCIDevice, pci)) ? OSTypeAlloc(NMIntelFBAGDC) : nullptr;
     int st = !d ? -1 : !d->init(nullptr) ? -2 : 0;
     if (!st) {
-        d->fPci = pci; d->fFB = fb;
+        d->fPci = pci;
+        d->fFBs[0] = fb0;
+        d->fFBs[1] = fb1;
+        d->fNumFBs = fb1 ? 2u : 1u;
         if (!d->attach(pci)) st = -3;
         else if (!d->start(pci)) { d->detach(pci); st = -4; }
         else st = 1;
     }
     if (st != 1) OSSafeReleaseNULL(d);   // an AGDC that came up stays until the next boot
     gIfbAgdcState = st;
-    if (gIfbNubFB) {
-        gIfbNubFB->setProperty("NMIntelFBAGDCUp", st == 1 ? kOSBooleanTrue : kOSBooleanFalse);
-        gIfbNubFB->setProperty("NMIntelFBAGDCState", st, 32);
+    if (fb0) {
+        fb0->setProperty("NMIntelFBAGDCUp", st == 1 ? kOSBooleanTrue : kOSBooleanFalse);
+        fb0->setProperty("NMIntelFBAGDCState", st, 32);
+    }
+    if (fb1) {
+        fb1->setProperty("NMIntelFBAGDCUp", st == 1 ? kOSBooleanTrue : kOSBooleanFalse);
+        fb1->setProperty("NMIntelFBAGDCState", st, 32);
     }
     ifb_trail(st == 1 ? "agdc" : "agdc-fail");
-    IFBLOG("AGDC: %s (state %d) on %s", st == 1 ? "UP" : "not started", st, pci ? pci->getName() : "no NVIDIA PCI device");
+    IFBLOG("AGDC: %s (state %d, heads %u) on %s", st == 1 ? "UP" : "not started", st, fb1 ? 2u : 1u, pci ? pci->getName() : "no NVIDIA PCI device");
     thread_terminate(current_thread());
 }
 
@@ -1572,8 +1703,10 @@ int NMIntelFB::ramMap(unsigned b)
     }
     volatile uint64_t *g = (volatile uint64_t *)(fRegs + 0x800000) + (fRamGgtt[b] >> 12);
     for (unsigned i = 0; i < n; i++) fOldPte[b][i] = g[i];
-    // the picture on the panel first, so the switch shows no black frame (buffer 0 reads the aperture: slow, once)
-    memcpy(fRam[b]->getBytesNoCopy(), b ? fRam[0]->getBytesNoCopy() : (const void *)fSurfMap->getVirtualAddress(), (size_t)len);
+    // Head 1 (HDMI) starts with a clean black buffer (GGTT 0x02000000+ is unmapped until ramPtes);
+    // Head 0 copies the firmware picture so the switch shows no black frame.
+    if (fIsHdmi) bzero(fRam[b]->getBytesNoCopy(), (size_t)len);
+    else memcpy(fRam[b]->getBytesNoCopy(), b ? fRam[0]->getBytesNoCopy() : (const void *)fSurfMap->getVirtualAddress(), (size_t)len);
     // the display does not snoop CPU caches: push the copy out to RAM (the copy engine's writes reach RAM themselves)
     ifbFlushRange(fRam[b]->getBytesNoCopy(), len);
     __asm__ volatile("mfence" ::: "memory");
@@ -1606,6 +1739,7 @@ int NMIntelFB::ramSet(int mode)
         if (fRamMode == 3) {
             fRamMode = 2;
             wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow); fFront = 0;
+            if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) wr(PLANE_SURF(fHdmiPipe), fRamGgtt[0] | fSurfLow);
             flipLatched(50000);
             ramPtes(2, false);
             IFBLOG("ram scanout: triple-buffer off, two buffers"); ifb_trail("tbuf-off");
@@ -1613,6 +1747,7 @@ int NMIntelFB::ramSet(int mode)
             // back to buffer 0 at the firmware's offset before buffer 1's entries go
             fRamMode = 1;
             wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow); fFront = 0;
+            if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) wr(PLANE_SURF(fHdmiPipe), fRamGgtt[0] | fSurfLow);
             flipLatched(50000);
             ramPtes(1, false);
             IFBLOG("ram scanout: flipping off, one buffer"); ifb_trail("flip-off");
@@ -1681,12 +1816,82 @@ static int ifb_curplane_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_curplane, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,
             ifb_curplane_sysctl, "I", "1 = program the Gen9 cursor plane (WM/DDB/CUR_CTL/POS/BASE), 0 = protocol only, plane off");
+static volatile SInt32 gIfbHdmiBusy;
+static int ifb_hdmi_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    if (NMIntelFB *fb0 = gIfbRamFB) v = fb0->hdmiEnabled() ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 2) return EINVAL;
+    NMIntelFB *fb = gIfbRamFB;
+    if (!fb) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gIfbHdmiBusy)) return EBUSY;
+    int r = fb->hdmiSet(v);
+    if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) {
+        h1->hdmiNotifyHead1(fb->hdmiEnabled());
+    } else {
+        gIfbHdmiLive = fb->hdmiEnabled();
+    }
+    gIfbHdmiBusy = 0;
+    return r < 0 ? EIO : 0;
+}
+static int ifb_hdmi_info_sysctl SYSCTL_HANDLER_ARGS
+{
+    char b[512] = "no panel";
+    if (NMIntelFB *fb = gIfbRamFB) fb->hdmiInfoInto(b, sizeof b);
+    return sysctl_handle_string(oidp, b, sizeof b, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,
+            ifb_hdmi_sysctl, "I", "0 = off, 1 = enable Gen9 Pipe B HDMI mirror, 2 = force reprobe/relight");
+SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_hdmi_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            ifb_hdmi_info_sysctl, "A", "Gen9 Pipe B HDMI status, EDID, DPLL1, HPD and register telemetry");
+static void ifb_publish_hdmi_nub(IOService *head0)
+{
+    if (gIfbHdmiNubPublished || !head0) return;
+    IOService *pci = head0->getProvider();
+    for (int hops = 0; pci && !OSDynamicCast(IOPCIDevice, pci) && hops < 8; hops++) pci = pci->getProvider();
+    if (!OSDynamicCast(IOPCIDevice, pci)) { IFBLOG("hdmi-ext: no MX350 PCI parent for head 1 nub"); return; }
+    IOService *nub = OSTypeAlloc(IOService);
+    bool ok = nub && nub->init();
+    if (ok) {
+        nub->setName("PascalDisplayHDMI");
+        nub->setProperty("PascalDisplayPanel", kOSBooleanTrue);
+        nub->setProperty("nm-intel-panel", kOSBooleanTrue);
+        nub->setProperty("nm-intel-hdmi", kOSBooleanTrue);
+        nub->setProperty("fb-index", 1ull, 32);
+        ok = nub->attach(pci);
+        if (ok) { gIfbHdmiNubPublished = true; nub->registerService(); }
+    }
+    IFBLOG("hdmi-ext: PascalDisplayHDMI nub %s under %s", ok ? "published" : "FAILED", pci->getName());
+    OSSafeReleaseNULL(nub);
+}
+
 static void ifb_ram_register(NMIntelFB *fb)
 {
     sysctl_oid *o[] = { &sysctl__debug_nmintelfb_ram, &sysctl__debug_nmintelfb_regs, &sysctl__debug_nmintelfb_flips,
                         &sysctl__debug_nmintelfb_flip_waits, &sysctl__debug_nmintelfb_flip_wait_us, &sysctl__debug_nmintelfb_flip_late,
-                        &sysctl__debug_nmintelfb_cur, &sysctl__debug_nmintelfb_curplane };
-    if (fb && !gIfbRamFB) { gIfbRamFB = fb; for (sysctl_oid *x : o) sysctl_register_oid(x); if (PE_parse_boot_argn("pga_panel", nullptr, 0)) { gIfbRamState = fb->ramSet(3); } }
+                        &sysctl__debug_nmintelfb_cur, &sysctl__debug_nmintelfb_curplane,
+                        &sysctl__debug_nmintelfb_hdmi, &sysctl__debug_nmintelfb_hdmi_info };
+    if (fb && !gIfbRamFB) {
+        gIfbRamFB = fb;
+        for (sysctl_oid *x : o) sysctl_register_oid(x);
+        if (PE_parse_boot_argn("pga_panel", nullptr, 0)) {
+            gIfbRamState = fb->ramSet(3);
+            uint32_t hdmiDefault = 1;
+            PE_parse_boot_argn("ifb_hdmi", &hdmiDefault, sizeof hdmiDefault);
+            if (hdmiDefault) {
+                int hr = fb->hdmiSet(1);
+                gIfbHdmiLive = (hr > 0 && fb->hdmiEnabled());
+                uint32_t hdmiExt = 1;
+                PE_parse_boot_argn("ifb_hdmi_ext", &hdmiExt, sizeof hdmiExt);
+                // Always publish Head 1 nub when extended mode is enabled so AGDC & PG106Accel
+                // pre-pair Pipe B for instant post-boot hotplug (kConnectionEnable reports 0 when unplugged).
+                if (hdmiExt) ifb_publish_hdmi_nub(fb);
+                fb->hdmiStartHotplugPoll();
+            }
+        }
+    }
     else if (!fb && gIfbRamFB) { for (sysctl_oid *x : o) sysctl_unregister_oid(x); gIfbRamFB = nullptr; }
 }
 
@@ -1842,7 +2047,9 @@ bool NMIntelFB::curInit()
     const uint32_t pcfg = rd(0x7027Cu + (uint32_t)fPipe * 0x1000u);
     const uint32_t ps = pcfg & 0x1FFFu, pr = (pcfg >> 16) & 0x1FFFu;
     const uint32_t pe = pr ? pr + 1u : 0u;
-    if (pe && pe + 40u <= kDdbUsable) {
+    if (fIsHdmi) {
+        fCurDdbStart = 470u; fCurDdbEnd = 508u; fCurDdbOk = true;
+    } else if (pe && pe + 40u <= kDdbUsable) {
         uint32_t want = pe + 64u;
         if (want > kDdbUsable) want = kDdbUsable;
         fCurDdbStart = pe; fCurDdbEnd = want; fCurDdbOk = true;
@@ -1852,15 +2059,19 @@ bool NMIntelFB::curInit()
 
     fCurReady = true;
     fCurVisible = false;
-    wr(CUR_CTL(fPipe), 0u);
-    wr(CUR_POS(fPipe), 0u);
-    wr(CUR_BASE(fPipe), fCurGgtt);
+    if (!fIsHdmi || gIfbHdmiLive) {
+        wr(CUR_CTL(fPipe), 0u);
+        wr(CUR_POS(fPipe), 0u);
+        wr(CUR_BASE(fPipe), fCurGgtt);
+    }
     IFBLOG("hwcursor: Gen%d pipe %c 128x128 ARGB ready at GGTT 0x%x (phys 0x%llx), aperture 0x%llx mmio 0x%llx pcfg=0x%08x prim %u..%u curDdb %u..%u ok=%d",
            fVer, 'A' + fPipe, fCurGgtt, fCurPages[0], (unsigned long long)fApertureLen, (unsigned long long)fMMIO->getLength(),
            pcfg, ps, pe, fCurDdbStart, fCurDdbEnd, fCurDdbOk ? 1 : 0);
 
     // Default ON: the hardware cursor protocol is verified working (IOFBCursorInfo populated, WindowServer calling
     // setCursorImage(frame)/setCursorState, CURSURFLIVE following CURBASE). ifb_curplane=0 remains a safe off switch.
+    // Only touch Pipe B cursor hardware on Head 1 when HDMI is actually live
+    if (fIsHdmi && !gIfbHdmiLive) return true;
     uint32_t planeDefault = 1;
     PE_parse_boot_argn("ifb_curplane", &planeDefault, sizeof planeDefault);
     if (planeDefault) curApplyPlane(true);
@@ -1916,7 +2127,7 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
         static unsigned sCurFail = 0;
         (void)OSIncrementAtomic64(&fCurFailCnt);
         if (++sCurFail <= 8) IFBLOG("hwcursor: convertCursorImage declined #%u frame %lu", sCurFail, (unsigned long)(uintptr_t)cursorImage);
-        if (fCurPlaneOn && fCurVisible) { wr(CUR_CTL(fPipe), 0u); wr(CUR_BASE(fPipe), 0u); fCurVisible = false; }
+        if (fCurPlaneOn && fCurVisible && (!fIsHdmi || gIfbHdmiLive)) { wr(CUR_CTL(fPipe), 0u); wr(CUR_BASE(fPipe), 0u); fCurVisible = false; }
         return kIOReturnUnsupported;
     }
 
@@ -1925,7 +2136,7 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
         static unsigned sDimFail = 0;
         if (++sDimFail <= 4) IFBLOG("hwcursor: image %ux%u does not fit 128x128 plane", cw, ch);
         if (OSNumber *num = OSNumber::withNumber((uint64_t)(uintptr_t)cw * 1000u + ch, 64)) { setProperty("NMIntelFBCursorImgTooBig", num); num->release(); }
-        if (fCurPlaneOn && fCurVisible) { wr(CUR_CTL(fPipe), 0u); wr(CUR_BASE(fPipe), 0u); fCurVisible = false; }
+        if (fCurPlaneOn && fCurVisible && (!fIsHdmi || gIfbHdmiLive)) { wr(CUR_CTL(fPipe), 0u); wr(CUR_BASE(fPipe), 0u); fCurVisible = false; }
         return kIOReturnUnsupported;
     }
     uint32_t *dst = (uint32_t *)fCurBuf->getBytesNoCopy();
@@ -1958,7 +2169,7 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
         IFBLOG("hwcursor: image %u call %lld frame %lu %ux%u hot %u,%u plane=%d", sCurImgs, (long long)n,
                (unsigned long)(uintptr_t)cursorImage, cw, ch, (unsigned)info.cursorHotSpotX, (unsigned)info.cursorHotSpotY, fCurPlaneOn ? 1 : 0);
 
-    if (fCurPlaneOn && fCurVisible) {
+    if (fCurPlaneOn && fCurVisible && (!fIsHdmi || gIfbHdmiLive)) {
         SInt32 px = fCurX, py = fCurY;
         uint32_t pos = 0;
         if (px < 0) { pos |= (1u << 15); px = -px; }
@@ -1968,6 +2179,11 @@ IOReturn NMIntelFB::setCursorImage(void *cursorImage)
         wr(CUR_CTL(fPipe), 0x22u);
         wr(CUR_POS(fPipe), pos);
         wr(CUR_BASE(fPipe), fCurGgtt);
+        if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) {
+            wr(CUR_CTL(fHdmiPipe), 0x22u);
+            wr(CUR_POS(fHdmiPipe), pos);
+            wr(CUR_BASE(fHdmiPipe), fCurGgtt);
+        }
     }
     return kIOReturnSuccess;
 }
@@ -1991,9 +2207,11 @@ IOReturn NMIntelFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 void NMIntelFB::curApplyStateToHw()
 {
     if (!fCurReady || !fRegs || fPipe < 0) return;
+    if (fIsHdmi && !gIfbHdmiLive) return;
     if (!fCurPlaneOn || !fCurVisible) {
         wr(CUR_CTL(fPipe), 0u);
         wr(CUR_BASE(fPipe), 0u);
+        if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) { wr(CUR_CTL(fHdmiPipe), 0u); wr(CUR_BASE(fHdmiPipe), 0u); }
         return;
     }
     SInt32 px = fCurX, py = fCurY;
@@ -2007,6 +2225,11 @@ void NMIntelFB::curApplyStateToHw()
     wr(CUR_CTL(fPipe), 0x22u);   // MCURSOR_MODE_128_ARGB_AX (128x128 32bpp premultiplied ARGB)
     wr(CUR_POS(fPipe), pos);
     wr(CUR_BASE(fPipe), fCurGgtt);
+    if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) {
+        wr(CUR_CTL(fHdmiPipe), 0x22u);
+        wr(CUR_POS(fHdmiPipe), pos);
+        wr(CUR_BASE(fHdmiPipe), fCurGgtt);
+    }
 }
 
 void NMIntelFB::curApplyPlane(bool on)
@@ -2015,6 +2238,7 @@ void NMIntelFB::curApplyPlane(bool on)
     if (!on) {
         wr(CUR_CTL(fPipe), 0u);
         wr(CUR_BASE(fPipe), 0u);
+        if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) { wr(CUR_CTL(fHdmiPipe), 0u); wr(CUR_BASE(fHdmiPipe), 0u); }
         fCurPlaneOn = false;
         IFBLOG("hwcursor: plane OFF");
         return;
@@ -2026,12 +2250,14 @@ void NMIntelFB::curApplyPlane(bool on)
     // lines: 31 (hardware clamps/masks a 64-lines value to 0 on this pipe; 31 is a non-zero prefetch), blocks: 32.
     const uint32_t wm = (1u << 31) | (31u << 14) | 32u;   // CUR_WM_EN | CUR_WM_LINES(31) | CUR_WM_BLOCKS(32)
     const uint32_t wbase = 0x70140u + (uint32_t)fPipe * 0x1000u;
-    for (unsigned l = 0; l < 8; l++) wr(wbase + l * 4u, wm);
+    wr(wbase, wm);
+    for (unsigned l = 1; l < 8; l++) wr(wbase + l * 4u, 0u);   // disable LP cursor WMs to prevent dual-pipe FIFO underrun
     wr(wbase + 0x28u, wm);   // CUR_WM_TRANS(pipe)
     wr(wbase + 0x3Cu, ((fCurDdbEnd - 1u) << 16) | (fCurDdbStart & 0x1FFFu));   // CUR_BUF_CFG(pipe)
     fCurPlaneOn = true;
     IFBLOG("hwcursor: plane ON ddb %u..%u wm=0x%08x", fCurDdbStart, fCurDdbEnd, wm);
     curApplyStateToHw();
+    if (!fIsHdmi && fHdmiOn && !gIfbHdmiOwnedByHead1) hdmiCurSync();
 }
 
 void NMIntelFB::curLogState(const char *tag)
@@ -2074,4 +2300,736 @@ void NMIntelFB::flushCursor()
     static unsigned sCurFlushes = 0;
     if (++sCurFlushes <= 8) IFBLOG("hwcursor: flushCursor %u (call %lld)", sCurFlushes, (long long)n);
     IOFramebuffer::flushCursor();
+}
+
+// ============================================================================
+// Intel Gen9 (SKL/KBL/CFL/CML-U) Pipe B HDMI Mirror Implementation
+// ============================================================================
+namespace {
+constexpr uint32_t kPwrWellCtl2     = 0x45404u;
+constexpr uint32_t kLcpll2Ctl       = 0x46014u;   // DPLL1 enable (bit 31)
+constexpr uint32_t kTransClkSelB    = 0x46144u;   // Pipe B transcoder clock select
+constexpr uint32_t kDdiBufCtlBase   = 0x64000u;   // + port * 0x100
+constexpr uint32_t kDdiBufTransBase = 0x64E00u;   // + port * 0x60 + entry * 8
+constexpr uint32_t kDispioTxBmuCr0  = 0x6C00Cu;
+constexpr uint32_t kDpll1CfgCr1     = 0x6C040u;
+constexpr uint32_t kDpll1CfgCr2     = 0x6C044u;
+constexpr uint32_t kDpllCtrl1       = 0x6C058u;
+constexpr uint32_t kDpllCtrl2       = 0x6C05Cu;
+constexpr uint32_t kDpllStatus      = 0x6C060u;
+constexpr uint32_t kSfuseStrap      = 0xC2014u;
+constexpr uint32_t kSdeIsr          = 0xC4000u;
+constexpr uint32_t kGmbus0          = 0xC5100u;
+constexpr uint32_t kGmbus1          = 0xC5104u;
+constexpr uint32_t kGmbus2          = 0xC5108u;
+constexpr uint32_t kGmbus3          = 0xC510Cu;
+constexpr uint32_t kGmbus4          = 0xC5110u;
+constexpr uint32_t kGmbus5          = 0xC5120u;
+constexpr uint32_t kPipeSrc(int p)         { return 0x6001Cu + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kTransDdiFuncCtl(int p) { return 0x60400u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kTvideoDipCtl(int p)    { return 0x60200u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kTvideoDipAvi(int p)    { return 0x60220u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kPlanePos(int p)        { return 0x7018Cu + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kPlaneOffset(int p)     { return 0x701A4u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kPlaneWm(int p, int l)  { return 0x70240u + (uint32_t)p * 0x1000u + (uint32_t)l * 4u; }
+constexpr uint32_t kPlaneWmTrans(int p)    { return 0x70268u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kPlaneBufCfg(int p)     { return 0x7027Cu + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kCurWm(int p, int l)    { return 0x70140u + (uint32_t)p * 0x1000u + (uint32_t)l * 4u; }
+constexpr uint32_t kCurWmTrans(int p)      { return 0x70168u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t kCurBufCfg(int p)       { return 0x7017Cu + (uint32_t)p * 0x1000u; }
+
+constexpr uint32_t kGmbusSwClrInt   = 1u << 31;
+constexpr uint32_t kGmbusSwRdy      = 1u << 30;
+constexpr uint32_t kGmbusCycleStop  = 1u << 27;
+constexpr uint32_t kGmbusCycleIndex = 1u << 26;
+constexpr uint32_t kGmbusCycleWait  = 1u << 25;
+constexpr uint32_t kGmbusInUse      = 1u << 15;
+constexpr uint32_t kGmbusHwWait     = 1u << 14;
+constexpr uint32_t kGmbusHwRdy      = 1u << 11;
+constexpr uint32_t kGmbusSatoer     = 1u << 10;
+constexpr uint32_t kGmbusActive     = 1u << 9;
+
+static bool sklFactorDivider(uint32_t d, uint32_t *pOut, uint32_t *qOut, uint32_t *kOut)
+{
+    static const uint32_t kP[] = {1, 2, 3, 7};
+    static const uint32_t kK[] = {1, 2, 3, 5};
+    // Prefer Q == 1, then small Q, matching Linux skl_wrpll_get_multipliers
+    for (uint32_t q = 1; q <= 255; q++) {
+        if (d % q != 0) continue;
+        uint32_t rem = d / q;
+        for (uint32_t pi = 0; pi < 4; pi++) {
+            for (uint32_t ki = 0; ki < 4; ki++) {
+                if (kP[pi] * kK[ki] == rem) {
+                    // Gen9 hardware rule: Qdiv > 1 only valid with P=2 (or even dividers)
+                    if (q > 1 && kP[pi] != 2 && kK[ki] != 2) continue;
+                    *pOut = kP[pi]; *qOut = q; *kOut = kK[ki];
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+}
+
+bool NMIntelFB::hdmiPowerWell(int port, bool on)
+{
+    if (!fRegs || port < 1 || port > 3) return false;
+    // Gen9 SKL/KBL/CFL/CML HSW_PWR_WELL_CTL2:
+    //   PW_2:  idx 15 -> req bit 31, state bit 30
+    //   DDI_B: idx  2 -> req bit  5, state bit  4
+    //   DDI_C: idx  3 -> req bit  7, state bit  6
+    //   DDI_D: idx  4 -> req bit  9, state bit  8
+    const uint32_t ddiIdx = (uint32_t)(port + 1);
+    const uint32_t ddiReq = 1u << (ddiIdx * 2u + 1u);
+    const uint32_t ddiSt  = 1u << (ddiIdx * 2u);
+    if (!on) {
+        uint32_t v = rd(kPwrWellCtl2);
+        wr(kPwrWellCtl2, v & ~ddiReq);
+        (void)rd(kPwrWellCtl2);
+        return true;
+    }
+    const uint32_t pw2Req = 1u << 31;
+    const uint32_t pw2St  = 1u << 30;
+    uint32_t v = rd(kPwrWellCtl2);
+    if (!(v & pw2St)) {
+        wr(kPwrWellCtl2, v | pw2Req);
+        (void)rd(kPwrWellCtl2);
+        bool ok = false;
+        for (int i = 0; i < 50; i++) {
+            if (rd(kPwrWellCtl2) & pw2St) { ok = true; break; }
+            IOSleep(1);
+        }
+        if (!ok) {
+            snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "PW2 timeout (ctl2=0x%08x)", rd(kPwrWellCtl2));
+            return false;
+        }
+    }
+    v = rd(kPwrWellCtl2);
+    if (!(v & ddiSt)) {
+        wr(kPwrWellCtl2, v | ddiReq);
+        (void)rd(kPwrWellCtl2);
+        bool ok = false;
+        for (int i = 0; i < 30; i++) {
+            if (rd(kPwrWellCtl2) & ddiSt) { ok = true; break; }
+            IOSleep(1);
+        }
+        if (!ok) {
+            snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "DDI-%c IO power timeout (ctl2=0x%08x)", 'A' + port, rd(kPwrWellCtl2));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NMIntelFB::hdmiGmbusReadEdid(int pin, uint8_t out[128])
+{
+    if (!fRegs || pin < 1 || pin > 15) return false;
+    // Acquire GMBUS_INUSE semaphore if held, and reset controller cleanly
+    wr(kGmbus1, kGmbusSwClrInt);
+    (void)rd(kGmbus1);
+    wr(kGmbus1, 0u);
+    wr(kGmbus0, 0u);
+    wr(kGmbus4, 0u);
+    wr(kGmbus5, 0u);
+    (void)rd(kGmbus2);
+    IODelay(100);
+
+    // Select pin pair at 100 kHz standard rate (bits [3:0] on CNP/CMP)
+    wr(kGmbus0, (uint32_t)(pin & 0xFu));
+    (void)rd(kGmbus0);
+
+    // Single-transaction indexed EDID read (matches Linux i915 gmbus_xfer_read_chunk):
+    //   START + write 0x50 + index byte 0x00 + REPEATED START + read 128 bytes + STOP
+    wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
+                (128u << 16) | (0x00u << 8) | (0x50u << 1) | 1u);
+    for (unsigned off = 0; off < 128; off += 4) {
+        bool ok = false;
+        uint32_t st = 0;
+        for (int i = 0; i < 100; i++) {
+            st = rd(kGmbus2);
+            if (st & kGmbusSatoer) { ok = false; break; }
+            if (st & kGmbusHwRdy) { ok = true; break; }
+            IODelay(200);
+        }
+        if (!ok) {
+            if (pin == 1) IFBLOG("hdmi: GMBUS pin 1 fail at off=%u st=0x%08x", off, st);
+            wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
+            wr(kGmbus1, 0u); wr(kGmbus0, 0u);
+            wr(kGmbus2, kGmbusInUse);
+            return false;
+        }
+        uint32_t w = rd(kGmbus3);
+        out[off + 0] = (uint8_t)(w & 0xFFu);
+        out[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
+        out[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
+        out[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
+    }
+    for (int i = 0; i < 50; i++) {
+        if (!(rd(kGmbus2) & kGmbusActive)) break;
+        IODelay(100);
+    }
+    wr(kGmbus0, 0u);
+    wr(kGmbus2, kGmbusInUse);
+
+    // Validate EDID 1.x header & checksum
+    static const uint8_t kHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    if (memcmp(out, kHdr, 8) != 0) return false;
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 128; i++) sum += out[i];
+    return sum == 0;
+}
+
+bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
+{
+    // Comet Lake PCH-LP (0x0284, CNP/CMP) GMBUS pin mapping:
+    //   pin 1 = DDI-B, pin 2 = DDI-C, pin 4 = DDI-D; pin 5 = DDI-B (SPT/KBP fallback)
+    struct Cand { int port; int pin; };
+    static const Cand kCands[] = { {1, 1}, {2, 2}, {3, 4}, {1, 5} };
+
+    fHdmiEdidValid = false;
+    bzero(fHdmiName, sizeof fHdmiName);
+    fHdmiEdidW = fHdmiEdidH = fHdmiEdidPclkKhz = 0;
+
+    int foundPort = -1, foundPin = -1;
+    uint8_t edid[128] = {};
+    for (const Cand &c : kCands) {
+        if (hdmiGmbusReadEdid(c.pin, edid)) {
+            foundPort = c.port;
+            foundPin = c.pin;
+            memcpy(fHdmiEdid, edid, 128);
+            fHdmiEdidValid = true;
+            break;
+        }
+    }
+
+    // Standard CEA-861 1920x1080 @ 60Hz (148.5 MHz) default mirror timing
+    HdmiTiming cea1080p = { 148500u, 1920u, 2008u, 2052u, 2200u, 1080u, 1084u, 1089u, 1125u, true, true };
+    *outTim = cea1080p;
+
+    if (foundPort < 0) {
+        // Check live HPD in SDEISR (SPT/CNP: bit 21=DDI-B, bit 22=DDI-C, bit 23=DDI-D)
+        const uint32_t isr = rd(kSdeIsr);
+        int hpdPort = -1;
+        if (isr & (1u << 21)) hpdPort = 1;
+        else if (isr & (1u << 22)) hpdPort = 2;
+        else if (isr & (1u << 23)) hpdPort = 3;
+        if (hpdPort > 0) {
+            *outPort = hpdPort;
+            *outPin = -1;
+            snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "HPD DDI-%c (no EDID, CEA-1080p60)", 'A' + hpdPort);
+            IFBLOG("hdmi: HPD live on DDI-%c (sdeisr=0x%08x), GMBUS EDID unavailable -> using CEA-1080p60", 'A' + hpdPort, isr);
+            return true;
+        }
+        uint32_t forcePort = 0;
+        PE_parse_boot_argn("ifb_hdmi_force", &forcePort, sizeof forcePort);
+        if (forcePort >= 1 && forcePort <= 3) {
+            *outPort = (int)forcePort;
+            *outPin = -1;
+            snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "no EDID (forced DDI-%c 1080p60)", 'A' + forcePort);
+            return true;
+        }
+        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "no EDID/HPD (sdeisr=0x%08x)", isr);
+        return false;
+    }
+
+    // Parse EDID descriptors (4x 18-byte blocks starting at byte 54)
+    bool have1080Dtd = false;
+    for (unsigned i = 0; i < 4; i++) {
+        const uint8_t *d = edid + 54 + i * 18;
+        const uint16_t pclk10k = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
+        if (pclk10k == 0) {
+            // Monitor name descriptor (tag 0xFC)
+            if (d[3] == 0xFC && !fHdmiName[0]) {
+                unsigned k = 0;
+                for (; k < 13 && d[5 + k] != 0x0A && d[5 + k] != 0; k++) fHdmiName[k] = (char)d[5 + k];
+                while (k > 0 && fHdmiName[k - 1] == ' ') k--;
+                fHdmiName[k] = 0;
+            }
+            continue;
+        }
+        const uint32_t hAct = (uint32_t)d[2] | (((uint32_t)d[4] & 0xF0u) << 4);
+        const uint32_t hBlk = (uint32_t)d[3] | (((uint32_t)d[4] & 0x0Fu) << 8);
+        const uint32_t vAct = (uint32_t)d[5] | (((uint32_t)d[7] & 0xF0u) << 4);
+        const uint32_t vBlk = (uint32_t)d[6] | (((uint32_t)d[7] & 0x0Fu) << 8);
+        const uint32_t hOff = (uint32_t)d[8] | (((uint32_t)d[11] & 0xC0u) << 2);
+        const uint32_t hSw  = (uint32_t)d[9] | (((uint32_t)d[11] & 0x30u) << 4);
+        const uint32_t vOff = ((uint32_t)d[10] >> 4) | (((uint32_t)d[11] & 0x0Cu) << 2);
+        const uint32_t vSw  = ((uint32_t)d[10] & 0x0Fu) | (((uint32_t)d[11] & 0x03u) << 4);
+        const uint32_t pclkKhz = (uint32_t)pclk10k * 10u;
+        const bool hPos = (d[17] & 0x02u) != 0;
+        const bool vPos = (d[17] & 0x04u) != 0;
+        if (i == 0) {
+            fHdmiEdidW = hAct; fHdmiEdidH = vAct; fHdmiEdidPclkKhz = pclkKhz;
+        }
+        // For mirror mode of our fWidth x fHeight panel, adopt exact EDID DTD if it matches our panel dimensions
+        if (!have1080Dtd && hAct == fWidth && vAct == fHeight && pclkKhz >= 100000u && pclkKhz <= 200000u &&
+            hBlk > hOff + hSw && vBlk > vOff + vSw) {
+            outTim->pclkKhz    = pclkKhz;
+            outTim->hActive    = hAct;
+            outTim->hSyncStart = hAct + hOff;
+            outTim->hSyncEnd   = hAct + hOff + hSw;
+            outTim->hTotal     = hAct + hBlk;
+            outTim->vActive    = vAct;
+            outTim->vSyncStart = vAct + vOff;
+            outTim->vSyncEnd   = vAct + vOff + vSw;
+            outTim->vTotal     = vAct + vBlk;
+            outTim->hSyncPos   = hPos;
+            outTim->vSyncPos   = vPos;
+            have1080Dtd = true;
+        }
+    }
+    *outPort = foundPort;
+    *outPin = foundPin;
+    IFBLOG("hdmi: EDID on DDI-%c (GMBUS pin %d) name='%s' native=%ux%u@%ukHz -> driving %ux%u@%ukHz (%s)",
+           'A' + foundPort, foundPin, fHdmiName[0] ? fHdmiName : "?",
+           fHdmiEdidW, fHdmiEdidH, fHdmiEdidPclkKhz,
+           outTim->hActive, outTim->vActive, outTim->pclkKhz,
+           have1080Dtd ? "EDID-DTD" : "CEA-1080p60");
+    return true;
+}
+
+bool NMIntelFB::hdmiCalcWrpll(uint32_t pclkKhz, uint32_t *cfgcr1, uint32_t *cfgcr2) const
+{
+    static const uint32_t kEvenDivs[] = {
+        4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40,
+        42, 44, 48, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80,
+        84, 88, 90, 92, 96, 98
+    };
+    static const uint32_t kOddDivs[] = { 3, 5, 7, 9, 15, 21, 35 };
+    static const uint32_t kCentrals[] = { 8400000u, 9000000u, 9600000u };
+
+    const uint64_t afeKhz = (uint64_t)pclkKhz * 5ull;
+    uint64_t bestErr = ~0ull;
+    uint32_t bestDiv = 0, bestCentral = 0;
+    uint64_t bestDco = 0;
+
+    auto tryList = [&](const uint32_t *divs, unsigned count) {
+        for (unsigned ci = 0; ci < 3; ci++) {
+            const uint64_t c = kCentrals[ci];
+            const uint64_t lo = (c * 94ull) / 100ull;   // -6%
+            const uint64_t hi = (c * 101ull) / 100ull;  // +1%
+            for (unsigned di = 0; di < count; di++) {
+                const uint64_t dco = afeKhz * (uint64_t)divs[di];
+                if (dco < lo || dco > hi || dco < 7998000ull || dco > 10000000ull) continue;
+                const uint64_t diff = dco > c ? (dco - c) : (c - dco);
+                const uint64_t rel = (diff * 1000000ull) / c;
+                if (rel < bestErr) {
+                    bestErr = rel;
+                    bestDiv = divs[di];
+                    bestCentral = (uint32_t)c;
+                    bestDco = dco;
+                }
+            }
+        }
+    };
+    tryList(kEvenDivs, (unsigned)(sizeof(kEvenDivs) / sizeof(kEvenDivs[0])));
+    if (!bestDiv) tryList(kOddDivs, (unsigned)(sizeof(kOddDivs) / sizeof(kOddDivs[0])));
+    if (!bestDiv) return false;
+
+    uint32_t p = 0, q = 0, k = 0;
+    if (!sklFactorDivider(bestDiv, &p, &q, &k)) return false;
+
+    uint32_t pBits = 0, kBits = 0, cBits = 0;
+    if (p == 1) pBits = 0; else if (p == 2) pBits = 1; else if (p == 3) pBits = 2; else if (p == 7) pBits = 4; else return false;
+    if (k == 5) kBits = 0; else if (k == 2) kBits = 1; else if (k == 3) kBits = 2; else if (k == 1) kBits = 3; else return false;
+    if (bestCentral == 9600000u) cBits = 0; else if (bestCentral == 9000000u) cBits = 1; else cBits = 3;
+
+    // 24 MHz reference clock on SKL/KBL/CFL/CML
+    const uint32_t dcoInt = (uint32_t)(bestDco / 24000ull);
+    const uint32_t dcoFrac = (uint32_t)((((bestDco % 24000ull) * 32768ull) + 12000ull) / 24000ull);
+    *cfgcr1 = (1u << 31) | ((dcoFrac & 0x7FFFu) << 9) | (dcoInt & 0x1FFu);
+    *cfgcr2 = ((q & 0xFFu) << 8) | (q > 1 ? (1u << 7) : 0u) | (kBits << 5) | (pBits << 2) | cBits;
+    IFBLOG("hdmi: WRPLL pclk=%ukHz dco=%llukHz div=%u (P=%u Q=%u K=%u) cfg1=0x%08x cfg2=0x%08x",
+           pclkKhz, (unsigned long long)bestDco, bestDiv, p, q, k, *cfgcr1, *cfgcr2);
+    return true;
+}
+
+bool NMIntelFB::hdmiProgramDpll1(int port, uint32_t pclkKhz)
+{
+    uint32_t cr1 = 0, cr2 = 0;
+    if (!hdmiCalcWrpll(pclkKhz, &cr1, &cr2)) {
+        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "WRPLL calc failed for %u kHz", pclkKhz);
+        return false;
+    }
+    // Disable DPLL1 before reprogramming
+    wr(kLcpll2Ctl, rd(kLcpll2Ctl) & ~(1u << 31));
+    (void)rd(kLcpll2Ctl);
+    IODelay(500);
+
+    // Program DPLL_CTRL1 for DPLL1: OVERRIDE(1) | HDMI_MODE(1), preserving DPLL0 [5:0]
+    uint32_t c1 = rd(kDpllCtrl1);
+    c1 &= ~(0x3Fu << 6);
+    c1 |= (1u << 6) | (1u << 11);
+    wr(kDpllCtrl1, c1);
+    wr(kDpll1CfgCr1, cr1);
+    wr(kDpll1CfgCr2, cr2);
+    (void)rd(kDpll1CfgCr2);
+
+    // Enable DPLL1 and wait for lock (DPLL_STATUS bit 8)
+    wr(kLcpll2Ctl, rd(kLcpll2Ctl) | (1u << 31));
+    (void)rd(kLcpll2Ctl);
+    bool locked = false;
+    for (int i = 0; i < 50; i++) {
+        if (rd(kDpllStatus) & (1u << 8)) { locked = true; break; }
+        IODelay(200);
+    }
+    if (!locked) {
+        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "DPLL1 lock timeout (status=0x%08x)", rd(kDpllStatus));
+        return false;
+    }
+
+    // Route DPLL1 to DDI port and ungate clock (DPLL_CTRL2)
+    uint32_t c2 = rd(kDpllCtrl2);
+    c2 &= ~(0x7u << (3 * port));
+    c2 |= (1u << (3 * port + 1)) | (1u << (3 * port));   // DDI_CLK_SEL=DPLL1(1) | OVERRIDE
+    c2 &= ~(1u << (15 + port));                          // clear DDI_CLK_OFF(port)
+    wr(kDpllCtrl2, c2);
+    (void)rd(kDpllCtrl2);
+    return true;
+}
+
+void NMIntelFB::hdmiDisableDpll1(int port)
+{
+    if (!fRegs) return;
+    if (port >= 1 && port <= 3) {
+        uint32_t c2 = rd(kDpllCtrl2);
+        c2 |= (1u << (15 + port));   // gate DDI clock
+        wr(kDpllCtrl2, c2);
+        (void)rd(kDpllCtrl2);
+    }
+    wr(kLcpll2Ctl, rd(kLcpll2Ctl) & ~(1u << 31));
+    (void)rd(kLcpll2Ctl);
+}
+
+void NMIntelFB::hdmiSplitDdb(bool split)
+{
+    if (!fRegs || fPipe < 0) return;
+    if (split && !fHdmiDdbSplit) {
+        // Save Pipe A's original DDB & WMs
+        fSavedPipeADdb = rd(kPlaneBufCfg(fPipe));
+        fSavedPipeACurDdb = rd(kCurBufCfg(fPipe));
+        for (int l = 0; l < 8; l++) fSavedPipeAWm[l] = rd(kPlaneWm(fPipe, l));
+        fSavedPipeAWmTrans = rd(kPlaneWmTrans(fPipe));
+        fSavedCurDdbStart = fCurDdbStart;
+        fSavedCurDdbEnd = fCurDdbEnd;
+
+        // Partition 508 usable blocks (0..507):
+        //   Pipe A: primary 0..215 (216 blks), cursor 216..253 (38 blks, WM0=32 < 38)
+        //   Pipe B: primary 254..469 (216 blks), cursor 470..507 (38 blks, WM0=32 < 38)
+        // Critical for Gen9 LP dual-pipe stability: disable Pipe A LP watermarks WM1..WM7
+        // (and FBC/PSR if BIOS left them on) so Pipe A never hits FIFO underrun / flicker
+        // when the CPU enters deep C-states with a 216-block DDB slice.
+        if (rd(0x43208u) & (1u << 31)) wr(0x43208u, rd(0x43208u) & ~(1u << 31));   // disable FBC
+        if (rd(0x6F800u) & (1u << 31)) wr(0x6F800u, rd(0x6F800u) & ~(1u << 31));   // disable eDP PSR
+        // Deeper WM0 (96 blocks = ~6 scanlines, safely < 216) for rock-solid dual-pipe DRAM contention margin
+        const uint32_t safeWm0 = (1u << 31) | (6u << 14) | 96u;
+        wr(kPlaneWm(fPipe, 0), safeWm0);
+        for (int l = 1; l < 8; l++) wr(kPlaneWm(fPipe, l), 0u);
+        wr(kPlaneWmTrans(fPipe), safeWm0);
+        wr(kPlaneBufCfg(fPipe), (215u << 16) | 0u);
+        wr(kCurWm(fPipe, 0), (1u << 31) | (31u << 14) | 32u);
+        for (int l = 1; l < 8; l++) wr(kCurWm(fPipe, l), 0u);
+        wr(kCurWmTrans(fPipe), (1u << 31) | (31u << 14) | 32u);
+        wr(kCurBufCfg(fPipe), (253u << 16) | 216u);
+        fCurDdbStart = 216u;
+        fCurDdbEnd = 254u;
+        // Clear any stale Pipe A FIFO underrun status bit (GEN8_DE_PIPE_IIR(0) bit 31)
+        wr(0x44408u, 1u << 31);
+
+        // Arm Pipe A and wait 1 vblank so Pipe A's shrunk DDB latches before Pipe B uses 254..507
+        const uint32_t fc0 = rd(FRMCOUNT(fPipe));
+        wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
+        if (fCurPlaneOn) wr(CUR_BASE(fPipe), fCurVisible ? fCurGgtt : 0u);
+        for (int i = 0; i < 40; i++) {
+            if (rd(FRMCOUNT(fPipe)) != fc0) break;
+            IOSleep(1);
+        }
+        fHdmiDdbSplit = true;
+    } else if (!split && fHdmiDdbSplit) {
+        // Clear Pipe B DDB first (Pipe B planes are already disabled)
+        wr(kPlaneBufCfg(fHdmiPipe), 0u);
+        wr(kCurBufCfg(fHdmiPipe), 0u);
+        // Restore Pipe A's original DDB & WMs
+        for (int l = 0; l < 8; l++) wr(kPlaneWm(fPipe, l), fSavedPipeAWm[l]);
+        wr(kPlaneWmTrans(fPipe), fSavedPipeAWmTrans);
+        wr(kPlaneBufCfg(fPipe), fSavedPipeADdb);
+        wr(kCurBufCfg(fPipe), fSavedPipeACurDdb);
+        fCurDdbStart = fSavedCurDdbStart;
+        fCurDdbEnd = fSavedCurDdbEnd;
+        wr(PLANE_SURF(fPipe), rd(PLANE_SURF(fPipe)));
+        if (fCurPlaneOn) wr(CUR_BASE(fPipe), fCurVisible ? fCurGgtt : 0u);
+        fHdmiDdbSplit = false;
+    }
+}
+
+void NMIntelFB::hdmiWriteAviInfoframe(const HdmiTiming &t)
+{
+    // Standard 17-byte HDMI AVI InfoFrame (Version 2, RGB Full Range, 16:9)
+    uint8_t pkt[20] = {};
+    pkt[0] = 0x82;   // Type = AVI
+    pkt[1] = 0x02;   // Version = 2
+    pkt[2] = 0x0D;   // Length = 13
+    // pkt[3] = checksum
+    pkt[4] = 0x00;   // RGB, no active info, no bar, no scan
+    pkt[5] = 0x28;   // 16:9 picture aspect, same as coded
+    pkt[6] = 0x08;   // Full range RGB (Q=2)
+    pkt[7] = (t.hActive == 1920u && t.vActive == 1080u) ? 16u : 0u;   // VIC 16 = 1080p60
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 17; i++) if (i != 3) sum += pkt[i];
+    pkt[3] = (uint8_t)(256u - sum);
+
+    const uint32_t ctlReg = kTvideoDipCtl(fHdmiPipe);
+    const uint32_t aviBase = kTvideoDipAvi(fHdmiPipe);
+    wr(ctlReg, rd(ctlReg) & ~(1u << 12));   // disable AVI while writing
+    for (unsigned i = 0; i < 5; i++) {
+        uint32_t w = (uint32_t)pkt[i * 4 + 0] | ((uint32_t)pkt[i * 4 + 1] << 8) |
+                     ((uint32_t)pkt[i * 4 + 2] << 16) | ((uint32_t)pkt[i * 4 + 3] << 24);
+        wr(aviBase + i * 4u, w);
+    }
+    wr(ctlReg, (1u << 12));   // VIDEO_DIP_ENABLE_AVI_HSW
+}
+
+void NMIntelFB::hdmiCurSync()
+{
+    if (!fHdmiOn || !fCurReady || !fRegs) return;
+    // Program Pipe B cursor watermarks & DDB (470..507, 38 blocks, WM0=32 < 38, LP WMs off)
+    const uint32_t wm = (1u << 31) | (31u << 14) | 32u;
+    wr(kCurWm(fHdmiPipe, 0), wm);
+    for (int l = 1; l < 8; l++) wr(kCurWm(fHdmiPipe, l), 0u);
+    wr(kCurWmTrans(fHdmiPipe), wm);
+    wr(kCurBufCfg(fHdmiPipe), (507u << 16) | 470u);
+    curApplyStateToHw();
+}
+
+int NMIntelFB::hdmiSet(int mode)
+{
+    if (!fRegs || fPipe < 0 || fVer < 9 || fVer >= 11) {
+        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "unsupported display ver %u", fVer);
+        return -1;
+    }
+    // Pick Pipe B when internal panel is Pipe A (else Pipe A)
+    fHdmiPipe = (fPipe == 0) ? 1 : 0;
+
+    if (mode == 0 || (mode == 2 && fHdmiOn)) {
+        if (fHdmiOn) {
+            const int port = fHdmiPort;
+            fHdmiOn = false;
+            // 1. Disable Pipe B cursor and primary plane
+            wr(CUR_CTL(fHdmiPipe), 0u);
+            wr(CUR_BASE(fHdmiPipe), 0u);
+            wr(PLANE_CTL(fHdmiPipe), 0u);
+            wr(PLANE_SURF(fHdmiPipe), 0u);
+            IOSleep(25);
+            // 2. Disable DDI buffer and wait for idle
+            if (port >= 1 && port <= 3) {
+                const uint32_t ddiReg = kDdiBufCtlBase + (uint32_t)port * 0x100u;
+                wr(ddiReg, rd(ddiReg) & ~(1u << 31));
+                for (int i = 0; i < 20; i++) {
+                    if (rd(ddiReg) & (1u << 7)) break;
+                    IODelay(200);
+                }
+            }
+            // 3. Disable Transcoder B & AVI InfoFrame
+            wr(kTvideoDipCtl(fHdmiPipe), 0u);
+            wr(TRANSCONF(fHdmiPipe), rd(TRANSCONF(fHdmiPipe)) & ~(1u << 31));
+            for (int i = 0; i < 50; i++) {
+                if (!(rd(TRANSCONF(fHdmiPipe)) & (1u << 30))) break;
+                IOSleep(1);
+            }
+            wr(kTransDdiFuncCtl(fHdmiPipe), 0u);
+            wr(kTransClkSelB, 0u);
+            // 4. Disable DPLL1 and DDI IO power
+            hdmiDisableDpll1(port);
+            if (port >= 1 && port <= 3) hdmiPowerWell(port, false);
+            // 5. Restore Pipe A full DDB
+            hdmiSplitDdb(false);
+            fHdmiPort = -1;
+            snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "disabled");
+            IFBLOG("hdmi: Pipe %c disabled", 'A' + fHdmiPipe);
+        }
+        if (mode == 0) return 0;
+    }
+
+    if (fHdmiOn && mode == 1) return 1;
+
+    // Probe connected HDMI monitor via GMBUS EDID
+    int port = -1, pin = -1;
+    HdmiTiming tim = {};
+    if (!hdmiProbePort(&port, &pin, &tim)) {
+        IFBLOG("hdmi: probe: %s", fHdmiLastErr);
+        return 0;   // not an error if no monitor is attached
+    }
+
+    // 1. Enable Power Well 2 + DDI-port IO power
+    if (!hdmiPowerWell(port, true)) {
+        IFBLOG("hdmi: power well failed: %s", fHdmiLastErr);
+        return -2;
+    }
+
+    // 2. Partition DDB cleanly between Pipe A and Pipe B
+    hdmiSplitDdb(true);
+
+    // 3. Program DPLL1 for the HDMI pixel clock and route to DDI port
+    if (!hdmiProgramDpll1(port, tim.pclkKhz)) {
+        IFBLOG("hdmi: DPLL1 failed: %s", fHdmiLastErr);
+        hdmiSplitDdb(false);
+        hdmiPowerWell(port, false);
+        return -3;
+    }
+
+    // 4. Select DDI port clock for Transcoder B
+    wr(kTransClkSelB, (uint32_t)(port + 1) << 29);
+
+    // 5. Program Transcoder B timings & Pipe B source size
+    wr(HTOTAL(fHdmiPipe), ((tim.hTotal - 1u) << 16) | (tim.hActive - 1u));
+    wr(HBLANK(fHdmiPipe), ((tim.hTotal - 1u) << 16) | (tim.hActive - 1u));
+    wr(HSYNC(fHdmiPipe),  ((tim.hSyncEnd - 1u) << 16) | (tim.hSyncStart - 1u));
+    wr(VTOTAL(fHdmiPipe), ((tim.vTotal - 1u) << 16) | (tim.vActive - 1u));
+    wr(VBLANK(fHdmiPipe), ((tim.vTotal - 1u) << 16) | (tim.vActive - 1u));
+    wr(VSYNC(fHdmiPipe),  ((tim.vSyncEnd - 1u) << 16) | (tim.vSyncStart - 1u));
+    wr(kPipeSrc(fHdmiPipe), ((fWidth - 1u) << 16) | (fHeight - 1u));
+
+    // 6. Program TRANS_DDI_FUNC_CTL_B (Enable | Port | HDMI | 8bpc | Sync Polarity)
+    uint32_t ddiFunc = (1u << 31) | ((uint32_t)port << 28) | (0u << 24) | (0u << 20);
+    if (tim.hSyncPos) ddiFunc |= (1u << 16);
+    if (tim.vSyncPos) ddiFunc |= (1u << 17);
+    wr(kTransDdiFuncCtl(fHdmiPipe), ddiFunc);
+
+    // 7. Program Pipe B Primary Plane watermarks (96 blocks = ~6 scanlines, safely < 216), DDB (254..469), geometry & current surface
+    const uint32_t pWm0 = (1u << 31) | (6u << 14) | 96u;
+    wr(kPlaneWm(fHdmiPipe, 0), pWm0);
+    for (int l = 1; l < 8; l++) wr(kPlaneWm(fHdmiPipe, l), 0u);
+    wr(kPlaneWmTrans(fHdmiPipe), pWm0);
+    wr(kPlaneBufCfg(fHdmiPipe), (469u << 16) | 254u);
+    wr(PLANE_STRIDE(fHdmiPipe), (fRowBytes / 64u) & 0x7FFu);
+    wr(kPlanePos(fHdmiPipe), 0u);
+    wr(PLANE_SIZE(fHdmiPipe), ((fHeight - 1u) << 16) | (fWidth - 1u));
+    wr(kPlaneOffset(fHdmiPipe), 0u);
+    wr(PLANE_CTL(fHdmiPipe), (1u << 31) | (4u << 24));   // Enable, Gen9 XRGB8888, linear
+    const uint32_t curSurf = (fRamMode > 0) ? (fRamGgtt[fFront] | fSurfLow) : (fSurf | fSurfLow);
+    wr(PLANE_SURF(fHdmiPipe), curSurf);
+
+    // 8. Enable Transcoder B
+    wr(TRANSCONF(fHdmiPipe), 1u << 31);
+    (void)rd(TRANSCONF(fHdmiPipe));
+    bool transUp = false;
+    for (int i = 0; i < 50; i++) {
+        if (rd(TRANSCONF(fHdmiPipe)) & (1u << 30)) { transUp = true; break; }
+        IOSleep(1);
+    }
+
+    // 9. Program AVI InfoFrame (RGB Full Range)
+    hdmiWriteAviInfoframe(tim);
+
+    // 10. Program Gen9 SKL/KBL/CFL-U HDMI DDI buffer translation (entry 9: 800mV / 0dB) & enable DDI
+    const uint32_t btBase = kDdiBufTransBase + (uint32_t)port * 0x60u + 9u * 8u;
+    wr(btBase + 0u, 0x80005012u);
+    wr(btBase + 4u, 0x0000009Bu);
+    uint32_t bmu = rd(kDispioTxBmuCr0);
+    bmu &= ~(0x7u << (8 + 3 * port));
+    bmu |= (1u << (8 + 3 * port));
+    wr(kDispioTxBmuCr0, bmu);
+    const uint32_t ddiReg = kDdiBufCtlBase + (uint32_t)port * 0x100u;
+    wr(ddiReg, 1u << 31);
+    (void)rd(ddiReg);
+
+    fHdmiPort = port;
+    fHdmiGmbusPin = pin;
+    fHdmiTim = tim;
+    fHdmiOn = true;
+    gIfbHdmiTim = tim;
+    gIfbHdmiPipeShared = fHdmiPipe;
+
+    // 11. Mirror hardware cursor plane on Pipe B (only in mirror mode; in extended mode Head 1 owns Pipe B cursor)
+    if (!gIfbHdmiOwnedByHead1) hdmiCurSync();
+
+    // 12. Check Pipe B vblank counter ticks
+    const uint32_t fc0 = rd(FRMCOUNT(fHdmiPipe));
+    IOSleep(40);
+    const uint32_t fc1 = rd(FRMCOUNT(fHdmiPipe));
+    snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "OK (transUp=%d fc_delta=%u)", transUp ? 1 : 0, fc1 - fc0);
+    IFBLOG("hdmi: Pipe %c -> DDI-%c ON %ux%u@%ukHz trans=%08x ddi=%08x plane=%08x surf=%08x fc_delta=%u",
+           'A' + fHdmiPipe, 'A' + port, tim.hActive, tim.vActive, tim.pclkKhz,
+           rd(TRANSCONF(fHdmiPipe)), rd(ddiReg), rd(PLANE_CTL(fHdmiPipe)), rd(PLANE_SURF(fHdmiPipe)), fc1 - fc0);
+    return 1;
+}
+
+void NMIntelFB::hdmiInfoInto(char *b, size_t n)
+{
+    if (!fRegs) { snprintf(b, n, "no regs"); return; }
+    const uint32_t ddiReg = (fHdmiPort >= 1 && fHdmiPort <= 3) ? (kDdiBufCtlBase + (uint32_t)fHdmiPort * 0x100u) : (kDdiBufCtlBase + 0x100u);
+    snprintf(b, n,
+             "on=%d pipe=%c port=DDI-%c pin=%d edid=%d(%s %ux%u@%ukHz) mode=%ux%u@%ukHz "
+             "sdeisr=%08x sfuse=%08x pwr2=%08x dpll=%08x transB=%08x ddi=%08x planeB=%08x surfB=%08x frmB=%u wmA=%08x/%08x iirA=%08x err=[%s]",
+             fHdmiOn ? 1 : 0, 'A' + fHdmiPipe, fHdmiPort >= 0 ? ('A' + fHdmiPort) : '?', fHdmiGmbusPin,
+             fHdmiEdidValid ? 1 : 0, fHdmiName[0] ? fHdmiName : "-", fHdmiEdidW, fHdmiEdidH, fHdmiEdidPclkKhz,
+             fHdmiTim.hActive, fHdmiTim.vActive, fHdmiTim.pclkKhz,
+             rd(kSdeIsr), rd(kSfuseStrap), rd(kPwrWellCtl2), rd(kDpllStatus),
+             rd(TRANSCONF(fHdmiPipe)), rd(ddiReg), rd(PLANE_CTL(fHdmiPipe)), rd(PLANE_SURF(fHdmiPipe)),
+             rd(FRMCOUNT(fHdmiPipe)), rd(kPlaneWm(fPipe, 0)), rd(kPlaneWm(fPipe, 1)), rd(0x44408u), fHdmiLastErr);
+}
+
+void NMIntelFB::hdmiNotifyHead1(bool connected)
+{
+    if (!fIsHdmi) return;
+    gIfbHdmiLive = connected;
+    if (connected && fRegs && fPipe >= 0) {
+        for (unsigned b = 0; b < (unsigned)fRamMode; b++) ramPtes(b, true);
+        if (fRamMode > 0) wr(PLANE_SURF(fPipe), fRamGgtt[fFront] | fSurfLow);
+        if (fCurReady) {
+            curPtes(true);
+            curApplyPlane(true);
+        }
+    }
+    if (fConnect.proc) {
+        IFBLOG("hdmi-head1: firing kIOFBConnectInterrupt (connected=%d)", connected ? 1 : 0);
+        fConnect.proc(fConnect.target, fConnect.ref);
+    }
+}
+
+void NMIntelFB::hdmiHotplugThread(void *p0, wait_result_t)
+{
+    NMIntelFB *me = (NMIntelFB *)p0;
+    while (!me->fStopping) {
+        for (int i = 0; i < 20 && !me->fStopping; i++) IOSleep(100);
+        if (me->fStopping || !me->fRegs) break;
+        const uint32_t isr = me->rd(kSdeIsr);
+        const bool hpdNow = (isr & ((1u << 21) | (1u << 22) | (1u << 23))) != 0;
+        if (hpdNow && !me->fHdmiOn) {
+            if (OSCompareAndSwap(0, 1, &gIfbHdmiBusy)) {
+                IFBLOG("hdmi-hotplug: HPD asserted (sdeisr=0x%08x), enabling Pipe B", isr);
+                int r = me->hdmiSet(1);
+                if (r > 0 && me->fHdmiOn) {
+                    if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) h1->hdmiNotifyHead1(true);
+                    else gIfbHdmiLive = true;
+                }
+                gIfbHdmiBusy = 0;
+            }
+        } else if (!hpdNow && me->fHdmiOn) {
+            if (OSCompareAndSwap(0, 1, &gIfbHdmiBusy)) {
+                IFBLOG("hdmi-hotplug: HPD dropped (sdeisr=0x%08x), disabling Pipe B", isr);
+                if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) h1->hdmiNotifyHead1(false);
+                else gIfbHdmiLive = false;
+                IOSleep(100);
+                me->hdmiSet(0);
+                gIfbHdmiBusy = 0;
+            }
+        }
+    }
+    me->fHdmiPollRunning = false;
+    thread_terminate(current_thread());
+}
+
+void NMIntelFB::hdmiStartHotplugPoll()
+{
+    if (fIsHdmi || fHdmiPollRunning) return;
+    fHdmiPollRunning = true;
+    thread_t t = nullptr;
+    if (kernel_thread_start(hdmiHotplugThread, this, &t) == KERN_SUCCESS) {
+        thread_deallocate(t);
+        IFBLOG("hdmi-hotplug: 2s HPD poll thread started");
+    } else {
+        fHdmiPollRunning = false;
+    }
 }
