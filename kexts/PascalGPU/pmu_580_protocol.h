@@ -260,7 +260,12 @@ typedef struct pmu580_rpc_hdr {
 #define PMU580_CLK_CLASS_FLL_DEVICE        0x04u
 #define PMU580_CLK_CLASS_VF_POINT          0x05u
 
+#define PMU580_VOLT_RPC_SET_VOLTAGE        0x02u
 #define PMU580_VOLT_RPC_LOAD               0x03u
+#define PMU580_VOLT_RPC_RAIL_GET_VOLTAGE   0x04u
+#define PMU580_VOLT_RPC_SANITY_CHECK       0x05u
+#define PMU580_VOLT_POLICY_CLIENT_VF_SEQ   0x01u
+#define PMU580_VOLT_DOMAIN_LOGIC           0x01u
 #define PMU580_VOLT_CLASS_RAIL             0x12u
 #define PMU580_VOLT_CLASS_DEVICE           0x13u
 #define PMU580_VOLT_CLASS_POLICY           0x14u
@@ -318,6 +323,31 @@ typedef struct pmu580_clk_vf_change_inject {
     uint8_t body[352];
 } pmu580_clk_vf_change_inject;
 
+/*
+ * VOLT SET_VOLTAGE (func 0x02) / SANITY_CHECK (func 0x05):
+ * 16-byte rpc header + 200-byte body = 216 bytes (0xd8), verified against
+ * 580.196.11 nv-kernel.o_binary (_nv060985rm / _nv060984rm):
+ *   +0x10: uint8_t  client_id (1 = PERF_CORE_VF_SEQ), 3B pad
+ *   +0x14: uint32_t num_rails (1)
+ *   +0x18: rails[8], each 24 bytes:
+ *            +0: uint8_t  volt_domain (1 = LOGIC), 3B pad
+ *            +4: uint32_t voltage_uv
+ *            +8: uint32_t voltage_min_noise_unaware_uv
+ *            +12..23: int32_t volt_offset_uv[3]
+ */
+typedef struct pmu580_volt_set_voltage_rpc {
+    pmu580_rpc_hdr hdr;
+    uint8_t body[200];
+} pmu580_volt_set_voltage_rpc;
+
+/* VOLT RAIL_GET_VOLTAGE (func 0x04): 16-byte hdr + 8-byte body = 24 bytes (0x18). */
+typedef struct pmu580_volt_rail_get_voltage_rpc {
+    pmu580_rpc_hdr hdr;
+    uint32_t voltage_uv;
+    uint8_t  rail_idx;
+    uint8_t  rsvd[3];
+} pmu580_volt_rail_get_voltage_rpc;
+
 /* ------------------------------------------------------------------ */
 /* Compile-time size checks                                            */
 /* ------------------------------------------------------------------ */
@@ -333,6 +363,8 @@ PMU580_STATIC_ASSERT(sizeof(pmu580_rpc_hdr) == 16, "rpc_hdr");
 PMU580_STATIC_ASSERT(sizeof(pmu580_rpc_msg) == 12, "rpc_msg");
 PMU580_STATIC_ASSERT(sizeof(pmu580_vfe_var_cmd) == 500, "vfe_var_cmd");
 PMU580_STATIC_ASSERT(sizeof(pmu580_clk_vf_change_inject) == 16 + 352, "vf_change_inject");
+PMU580_STATIC_ASSERT(sizeof(pmu580_volt_set_voltage_rpc) == 0xd8, "volt_set_voltage");
+PMU580_STATIC_ASSERT(sizeof(pmu580_volt_rail_get_voltage_rpc) == 0x18, "volt_rail_get_voltage");
 PMU580_STATIC_ASSERT(PMU580_SS_OFF_CMDQ(0) == 0x200u, "cmdq0 offset");
 PMU580_STATIC_ASSERT(PMU580_SS_OFF_CMDQ(1) == 0x8200u, "cmdq1 offset");
 PMU580_STATIC_ASSERT(PMU580_SS_OFF_MSGQ == 0x10200u, "msgq offset");
@@ -453,6 +485,20 @@ static inline void pmu580_clk_load_body_init(uint8_t body[32],
     pmu580_zero(body, 32);
     body[0] = feature;
     pmu580_put_le32(body + 4, action);
+}
+
+/* VOLT SET_VOLTAGE (func=0x02) / SANITY_CHECK (func=0x05) single-rail builder. */
+static inline void pmu580_volt_set_voltage_init(pmu580_volt_set_voltage_rpc *rpc,
+                                                uint8_t func, uint8_t client_id,
+                                                uint8_t volt_domain, uint32_t target_uv)
+{
+    pmu580_zero(rpc, sizeof(*rpc));
+    pmu580_rpc_hdr_init(&rpc->hdr, PMU580_UNIT_VOLT, func, 0x1bu);
+    rpc->body[0] = client_id;
+    pmu580_put_le32(rpc->body + 4, 1u);          /* num_rails = 1 */
+    rpc->body[8] = volt_domain;                  /* rails[0].volt_domain */
+    pmu580_put_le32(rpc->body + 12, target_uv);  /* rails[0].voltage_uv */
+    pmu580_put_le32(rpc->body + 16, target_uv);  /* rails[0].voltage_min_noise_unaware_uv */
 }
 
 /* CLK VF_CHANGE_INJECT: inject GPC2CLK into the FFR regime. */

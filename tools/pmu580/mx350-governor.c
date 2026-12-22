@@ -34,6 +34,10 @@ static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 }
 
+static uint64_t uptime_sec(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull;
+}
+
 static bool cf_num_u64(CFTypeRef ref, uint64_t *out) {
     if (!ref || CFGetTypeID(ref) != CFNumberGetTypeID()) return false;
     int64_t v = 0;
@@ -124,10 +128,30 @@ int main(int argc, char **argv) {
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait);
     int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0;
     double lastFps = 0.0, lastBusyPct = 0.0;
+    uint64_t prevMonoSec = now_ns() / 1000000000ull, prevUpSec = uptime_sec();
 
     while (!g_stop && !kill_switch_active()) {
         sleep(1); // 1000 ms poll (matches PG106Accel 2000 ms publishStats cleanly)
         if (g_stop || kill_switch_active()) break;
+
+        // Detect S3 sleep/wake via MONOTONIC_RAW vs UPTIME_RAW divergence (> 5s sleep gap)
+        uint64_t curMonoSec = now_ns() / 1000000000ull, curUpSec = uptime_sec();
+        if (curMonoSec > prevMonoSec && curUpSec >= prevUpSec) {
+            uint64_t dMono = curMonoSec - prevMonoSec;
+            uint64_t dUp   = curUpSec - prevUpSec;
+            if (dMono > dUp + 5) {
+                fprintf(stderr, "mx350-governor: S3 wake detected (slept ~%llus), resetting state\n",
+                        (unsigned long long)(dMono - dUp));
+                fflush(stderr);
+                curTier = -1;
+                errBackoff = 0;
+                highTicks = 0;
+                idleTicks = 0;
+                havePrev = false;
+            }
+        }
+        prevMonoSec = curMonoSec;
+        prevUpSec = curUpSec;
 
         // Re-try attaching PG106Accel if it appeared late after boot
         if (!accel && ++retryAccelTicks >= 5) {

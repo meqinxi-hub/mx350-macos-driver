@@ -259,6 +259,8 @@ constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 }
 
 static volatile bool gIfbHdmiLive = false;
+static uint8_t  gIfbHdmiEdid[256] = {};
+static uint32_t gIfbHdmiEdidBlocks = 0;
 
 class NMIntelFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NMIntelFB)
@@ -365,26 +367,54 @@ private:
     bool flipLatched(unsigned wantUs);
     void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(fRegs + off) = v; }
     class NMIntelFBBacklight *fBacklight = nullptr;   // intelfb-0020: the panel's brightness control
+    uint32_t fSavedBlcCtl = 0;
+    uint32_t fSavedBlcFreq = 0;
     uint32_t fSavedBlcDuty = 0;
     bool     fBlcAsleep = false;
+    bool     fHdmiWasOnSleep = false;
+    IODisplayModeID fCurMode = 1;
     void publishBacklight();
     void blSetDisplayPower(bool on) {
         if (!fRegs) return;
-        const uint32_t ctl = rd(kBlcCtl), f = rd(kBlcFreq);
-        if (!f || !(ctl & (1u << 31))) return;
-        const uint32_t offDuty = (ctl & (1u << 29)) ? f : 0u;
+        uint32_t ctl = rd(kBlcCtl), f = rd(kBlcFreq);
         if (!on) {
-            if (!fBlcAsleep) {
-                fSavedBlcDuty = rd(kBlcDuty);
-                fBlcAsleep = true;
+            if (f && (ctl & (1u << 31))) {
+                const uint32_t offDuty = (ctl & (1u << 29)) ? f : 0u;
+                if (!fBlcAsleep) {
+                    fSavedBlcCtl  = ctl;
+                    fSavedBlcFreq = f;
+                    fSavedBlcDuty = rd(kBlcDuty);
+                    fBlcAsleep = true;
+                }
+                wr(kBlcDuty, offDuty);
+                (void)rd(kBlcDuty);
             }
-            wr(kBlcDuty, offDuty);
-            (void)rd(kBlcDuty);
         } else if (fBlcAsleep) {
             fBlcAsleep = false;
-            if (rd(kBlcDuty) == offDuty && fSavedBlcDuty != offDuty) {
-                wr(kBlcDuty, fSavedBlcDuty);
-                (void)rd(kBlcDuty);
+            // S3 wake: if firmware reset PWM registers, restore FREQ and CTL first
+            if ((!f || !(ctl & (1u << 31))) && fSavedBlcFreq && (fSavedBlcCtl & (1u << 31))) {
+                wr(kBlcFreq, fSavedBlcFreq);
+                wr(kBlcCtl,  fSavedBlcCtl);
+                (void)rd(kBlcCtl);
+                ctl = rd(kBlcCtl);
+                f   = rd(kBlcFreq);
+            }
+            if (!f || !(ctl & (1u << 31))) return;
+            const uint32_t offDuty = (ctl & (1u << 29)) ? f : 0u;
+            const uint32_t targetDuty = (fSavedBlcDuty <= f && fSavedBlcDuty != offDuty)
+                ? fSavedBlcDuty
+                : ((ctl & (1u << 29)) ? (f / 4u) : ((f * 3u) / 4u));
+            // Smooth 10-step (~40 ms) fade-in to avoid blinding post-S3 flash
+            const uint32_t curDuty = rd(kBlcDuty);
+            if (curDuty == offDuty || curDuty != targetDuty) {
+                for (uint32_t step = 1; step <= 10; step++) {
+                    uint32_t d;
+                    if (targetDuty >= offDuty) d = offDuty + ((targetDuty - offDuty) * step) / 10u;
+                    else                       d = offDuty - ((offDuty - targetDuty) * step) / 10u;
+                    wr(kBlcDuty, d);
+                    (void)rd(kBlcDuty);
+                    IODelay(4000);
+                }
             }
         }
     }
@@ -577,17 +607,30 @@ public:
     bool isConsoleDevice() override { IFB_ONCE("con"); return !fIsHdmi; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { IFB_ONCE("dmc"); return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { IFB_ONCE("dms"); modes[0] = 1; return kIOReturnSuccess; }
+    bool hasHiDpiMode() const { return fWidth >= 1920u && fHeight >= 1080u; }
+    IOItemCount getDisplayModeCount() override { IFB_ONCE("dmc"); return hasHiDpiMode() ? 2 : 1; }
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        IFB_ONCE("dms");
+        if (!modes) return kIOReturnBadArgument;
+        modes[0] = 1;
+        if (hasHiDpiMode()) modes[1] = 2;
+        return kIOReturnSuccess;
+    }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override;
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { IFB_ONCE("cdm"); *mode = 1; *depth = 0; return kIOReturnSuccess; }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        IFB_ONCE("cdm");
+        if (!mode || !depth) return kIOReturnBadArgument;
+        *mode = (fCurMode == 2 && hasHiDpiMode()) ? 2 : 1;
+        *depth = 0;
+        return kIOReturnSuccess;
+    }
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { IFB_ONCE("sdm"); return getCurrentDisplayMode(mode, depth); }
     // WindowServer showed the panel at 0.00 Hz without this (virtual panel)
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
         IFB_ONCE("tim");
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        if ((mode != 1 && !(mode == 2 && hasHiDpiMode())) || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         if (!fPclk || fHT <= fWidth || fVT <= fHeight) return kIOReturnSuccess;
@@ -600,7 +643,26 @@ public:
         info->flags = kIODetailedTimingValid;
         return kIOReturnSuccess;
     }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { IFB_ONCE("setdm"); return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        IFB_ONCE("setdm");
+        if (depth != 0 || (mode != 1 && !(mode == 2 && hasHiDpiMode()))) return kIOReturnUnsupported;
+        fCurMode = mode;
+        return kIOReturnSuccess;
+    }
+    bool hasDDCConnect(IOIndex connectIndex) override {
+        if (connectIndex != 0) return false;
+        return fIsHdmi && gIfbHdmiLive && gIfbHdmiEdidBlocks > 0;
+    }
+    IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options, UInt8 *data, IOByteCount *length) override {
+        (void)blockType; (void)options;
+        if (connectIndex != 0 || !data || !length) return kIOReturnBadArgument;
+        if (!fIsHdmi || !gIfbHdmiLive || gIfbHdmiEdidBlocks == 0) return kIOReturnUnsupported;
+        if (blockNumber < 1 || blockNumber > gIfbHdmiEdidBlocks) return kIOReturnBadArgument;
+        const IOByteCount copyLen = (*length < 128u) ? *length : 128u;
+        memcpy(data, gIfbHdmiEdid + (blockNumber - 1u) * 128u, copyLen);
+        *length = copyLen;
+        return kIOReturnSuccess;
+    }
     IOItemCount getConnectionCount() override { IFB_ONCE("cc"); return 1; }
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
@@ -663,10 +725,22 @@ public:
         }
         ifb_trail(ordinal ? "sp1" : "sp0");
         { char r[200]; regsInto(r, sizeof r); IFBLOG("power %lu: %s", ordinal, r); }
-        if (!ordinal) { blSetDisplayPower(false); if (fHdmiOn) hdmiSet(0); }
+        if (!ordinal) {
+            fHdmiWasOnSleep = fHdmiOn;
+            blSetDisplayPower(false);
+            if (fHdmiOn) hdmiSet(0);
+        }
         for (unsigned b = 0; ordinal && b < (unsigned)fRamMode; b++) ramPtes(b, true);   // intelfb-0017: in case the GGTT was rewritten while asleep
+        if (ordinal && fRegs) {
+            const uint32_t surf = (fRamMode > 0 && fFront < (unsigned)fRamMode) ? fRamGgtt[fFront] : fSurf;
+            wr(PLANE_SURF(fPipe), surf | fSurfLow);
+            (void)rd(PLANE_SURF(fPipe));
+        }
         if (ordinal && fCurReady) { curPtes(true); if (fCurPlaneOn) curApplyPlane(true); else setCursorState(fCurX, fCurY, fCurVisible); }
-        if (ordinal) { blSetDisplayPower(true); }
+        if (ordinal) {
+            blSetDisplayPower(true);
+            if (fHdmiWasOnSleep) { fHdmiWasOnSleep = false; (void)hdmiSet(1); }
+        }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         ifb_trail("sp-done");
         return kIOPMAckImplied;
@@ -1327,17 +1401,26 @@ IODeviceMemory *NMIntelFB::getApertureRange(IOPixelAperture aperture)
 IOReturn NMIntelFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
     IFB_ONCE("info");
-    if (mode != 1 || !info) return kIOReturnBadArgument;
+    if ((mode != 1 && !(mode == 2 && hasHiDpiMode())) || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
-    info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
-    info->refreshRate = fRefresh16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    info->maxDepthIndex = 0;
+    if (mode == 2) {
+        info->nominalWidth  = fWidth / 2u;
+        info->nominalHeight = fHeight / 2u;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeStretchedFlag;
+    } else {
+        info->nominalWidth  = fWidth;
+        info->nominalHeight = fHeight;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    }
+    info->refreshRate = fRefresh16;
     return kIOReturnSuccess;
 }
 
 IOReturn NMIntelFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
     IFB_ONCE("pix");
-    if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    if ((mode != 1 && !(mode == 2 && hasHiDpiMode())) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
     bzero(pi, sizeof(*pi));
     pi->bytesPerRow = fRowBytes; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
     pi->componentCount = 3; pi->bitsPerComponent = 8;
@@ -1355,6 +1438,7 @@ IOReturn NMIntelFB::getAttributeForConnection(IOIndex idx, IOSelect attr, uintpt
     case kConnectionEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
     case kConnectionCheckEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
     case kConnectionFlags: *value = fIsHdmi ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
+    case kConnectionSupportsHLDDCSense: return fIsHdmi ? kIOReturnSuccess : kIOReturnUnsupported;
     // the colour answers NVRMFB gives (RGB, 8 bits per component), which WindowServer asks before compositing
     case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
@@ -2534,12 +2618,48 @@ bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
 
     int foundPort = -1, foundPin = -1;
     uint8_t edid[128] = {};
+    gIfbHdmiEdidBlocks = 0;
     for (const Cand &c : kCands) {
         if (hdmiGmbusReadEdid(c.pin, edid)) {
             foundPort = c.port;
             foundPin = c.pin;
             memcpy(fHdmiEdid, edid, 128);
+            memcpy(gIfbHdmiEdid, edid, 128);
+            gIfbHdmiEdidBlocks = 1;
             fHdmiEdidValid = true;
+            // Read optional CEA-861 block 1 (offset 0x80) for full 256B EDID via DDC
+            if (edid[126] > 0) {
+                uint8_t ext[128] = {};
+                wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
+                wr(kGmbus1, 0u); wr(kGmbus0, (uint32_t)(c.pin & 0xFu)); (void)rd(kGmbus0);
+                wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
+                            (128u << 16) | (0x80u << 8) | (0x50u << 1) | 1u);
+                bool extOk = true;
+                for (unsigned off = 0; off < 128; off += 4) {
+                    bool ok = false;
+                    for (int i = 0; i < 100; i++) {
+                        uint32_t st = rd(kGmbus2);
+                        if (st & kGmbusSatoer) { ok = false; break; }
+                        if (st & kGmbusHwRdy)  { ok = true; break; }
+                        IODelay(200);
+                    }
+                    if (!ok) { extOk = false; break; }
+                    uint32_t w = rd(kGmbus3);
+                    ext[off + 0] = (uint8_t)(w & 0xFFu);
+                    ext[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
+                    ext[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
+                    ext[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
+                }
+                wr(kGmbus0, 0u); wr(kGmbus2, kGmbusInUse);
+                if (extOk) {
+                    uint8_t s = 0;
+                    for (unsigned i = 0; i < 128; i++) s += ext[i];
+                    if (s == 0) {
+                        memcpy(gIfbHdmiEdid + 128, ext, 128);
+                        gIfbHdmiEdidBlocks = 2;
+                    }
+                }
+            }
             break;
         }
     }

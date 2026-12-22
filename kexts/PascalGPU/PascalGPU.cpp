@@ -474,6 +474,8 @@ private:
     uint32_t fMclkHigh200 = 0;
     void    *fMclkBootSaved = nullptr;
     void    *fMclkBootCfg = nullptr;
+    bool     fSleeping = false;
+    uint32_t fS3WakeCount = 0;
     IOReturn pmu580RestorePreOs();
     void acrLtcInit();
     void cpMem();                                           // 0.22.0 (ANALISI_29)
@@ -615,6 +617,7 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long ordinal, IOService *whatDevice) override;
 };
 
 OSDefineMetaClassAndStructors(PascalGPU, IOService)
@@ -5661,7 +5664,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.12b");
+    setProperty("PS-version", "0.44.0-v6.14");
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
@@ -5741,9 +5744,83 @@ bool PascalGPU::start(IOService *provider) {
         setProperty("PG106KifABI", (uint64_t)0x00010000ull, 32);
     }
     // 0.14.0: la VBIOS resta in memoria per pascalctl reset (liberata in stop)
+    PMinit();
+    provider->joinPMtree(this);
+    static IOPMPowerState kPsPowerStates[2] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    registerPowerDriver(this, kPsPowerStates, 2);
+    put32("PS-s3-wake-count", 0);
     registerService();
     (void)pgaTryPcie3(fPci, this, fMmio, fBar0Len);
     return true;    // resta caricato, così le proprietà si leggono con ioreg
+}
+
+IOReturn PascalGPU::setPowerState(unsigned long ordinal, IOService *whatDevice) {
+    (void)whatDevice;
+    if (!fCmdLock || !fPci || !fMmio) return kIOPMAckImplied;
+    if (ordinal == 0) {
+        IOLockLock(fCmdLock);
+        if (!fSleeping) {
+            PSLOG("PM: entering S3 sleep");
+            if (fPmu580Ready) {
+                // Cleanly detach 580 PMU LS RTOS before D3 power-gate
+                uint8_t detachRpc[20] = {};
+                pmu580_rpc_hdr_init((pmu580_rpc_hdr *)detachRpc, PMU580_UNIT_INIT_DGPU, PMU580_INIT_DGPU_RPC_DETACH, 0);
+                uint8_t st = 0xff;
+                (void)pmu580Rpc(0, PMU580_UNIT_INIT_DGPU, PMU580_INIT_DGPU_RPC_DETACH, 0, detachRpc, sizeof(detachRpc), false, &st);
+            }
+            fSleeping = true;
+            fPmu580Ready = false;
+            fMclkBanksInited = false;
+            fMclkPatramLoaded = false;
+            fMclkInDrampll = false;
+            fMclkHigh200 = 0;
+            fPraminWin = 0xffffffffu;
+            setProperty("PS-pmu580-ready", "No");
+            setProperty("PS-nafll-lut-ready", "No");
+        }
+        IOLockUnlock(fCmdLock);
+        return kIOPMAckImplied;
+    }
+
+    if (!fSleeping) return kIOPMAckImplied; // ignore initial boot power-on callback
+    IOLockLock(fCmdLock);
+    PSLOG("PM: waking from S3 sleep");
+    fPci->setMemoryEnable(true);
+    fPci->setBusMasterEnable(true);
+    uint32_t boot0 = 0xffffffffu;
+    for (int i = 0; i < 40; i++) {
+        boot0 = rd32(NV_PMC_BOOT_0);
+        if (boot0 != 0xffffffffu && ((boot0 >> 20) & 0x1ffu) == 0x137u) break;
+        IOSleep(5);
+    }
+    if (boot0 != 0xffffffffu && ((boot0 >> 20) & 0x1ffu) == 0x137u) {
+        if (!(rd32(NV_DEVINIT_STATUS) & 0x2u) && fRom) {
+            if (runDevinit() && !bootFlag("-ppostnopreos")) runPreOs();
+        }
+        (void)pgaTryPcie3(fPci, this, fMmio, fBar0Len);
+        if (!bootFlag("-ppostnomclk") && fRom && (rd32(NV_DEVINIT_STATUS) & 0x2u)) {
+            uint64_t mclkOut[4] = {};
+            if (pmu580MclkControl(2505u, mclkOut) != kIOReturnSuccess)
+                (void)pmu580MclkControl(810u, mclkOut);
+        }
+        uint64_t pmuOut[4] = {};
+        if (pmu580Boot(pmuOut) == kIOReturnSuccess) {
+            uint64_t nafOut[4] = {};
+            (void)pmu580NafllInit(nafOut);
+        }
+        pmu580ReadTelemetry();
+        fS3WakeCount++;
+        put32("PS-s3-wake-count", fS3WakeCount);
+        PSLOG("PM: S3 wake complete (#%u, boot0=0x%08x, pmu=%d)", fS3WakeCount, boot0, fPmu580Ready ? 1 : 0);
+    } else {
+        PSLOG("PM: S3 wake GPU not responsive (boot0=0x%08x)", boot0);
+    }
+    fSleeping = false;
+    IOLockUnlock(fCmdLock);
+    return kIOPMAckImplied;
 }
 
 // GP107 native PG106KifABI v1.0 (VRAM allocator + INFO).
@@ -5965,7 +6042,9 @@ IOReturn PascalGPU::pmu580SetVcoreUv(uint32_t targetUv, uint32_t *outAfterUv) {
     uint32_t curUv = pmu580ReadVcoreUv(&per, &curDuty, &plm);
     if (!per || per > 0x1fffu || plm == 0xffffffffu) return kIOReturnIOError;
     if (!(plm & 0x10u)) {
-        PSLOG("PMU580: THERM_VID0_PWM write-locked (PLM=0x%08x), cannot raise Vcore via L0", plm);
+        // PLM=0x000000cf locks L0 writes; L2 UNIT_VOLT SET_VOLTAGE requires full UNIT_PERF VFE
+        // equations (9 vars + 150 eqs) loaded first, so fail closed safely without halting PMU.
+        PSLOG("PMU580: THERM_VID0_PWM write-locked (PLM=0x%08x), Vcore stays at %u uV", plm, curUv);
         if (outAfterUv) *outAfterUv = curUv;
         return kIOReturnNotPermitted;
     }
@@ -6483,6 +6562,14 @@ IOReturn PascalGPU::pmu580Op(uint32_t op, uint32_t arg, uint64_t out[4]) {
             pmu580_vf_change_inject_init(&inj, arg);
             uint8_t st = 0xff;
             r = pmu580Rpc(1, PMU580_UNIT_CLK, PMU580_CLK_RPC_VF_CHANGE_INJECT, 0x1bu, &inj, sizeof(inj), true, &st);
+            // V6.13: If frequency dropped back to <=1600 MHz (GPCCLK <=800 MHz) and Vcore is elevated, relax Vcore to 800 mV
+            if (r == kIOReturnSuccess && st == 0 && arg <= 1600000u) {
+                uint32_t nowUv = pmu580ReadVcoreUv();
+                if (nowUv > 825000u) {
+                    uint32_t relaxedUv = nowUv;
+                    (void)pmu580SetVcoreUv(800000u, &relaxedUv);
+                }
+            }
             out[0] = (r == kIOReturnSuccess) ? 1u : 0u;
             out[1] = st;
             out[2] = pmu580ReadVcoreUv();
@@ -6691,7 +6778,7 @@ IOReturn PascalGPU::pmu580NafllInit(uint64_t out[4]) {
     const uint32_t fllBcast[4] = { 0x03u, 0x00u, 0x04u, 0x08u };
     fllBuf[0] = PMU580_BOARDOBJGRP_TYPE_E32; fllBuf[1] = 1; fllBuf[2] = PMU580_CLK_CLASS_FLL_DEVICE;
     wrLe16(fllBuf, 4, 4); wrLe32(fllBuf, 8, 0x0fu); wrLe32(fllBuf, 12, 0x0du);
-    wrLe32(fllBuf, 16, 6250u); wrLe32(fllBuf, 20, 450000u); fllBuf[24] = PMU580_NAFLL_LUT_ENTRIES;
+    wrLe32(fllBuf, 16, 6250u); wrLe32(fllBuf, 20, 550000u); fllBuf[24] = PMU580_NAFLL_LUT_ENTRIES;
     wrLe32(fllBuf, 28, 0x0fu); wrLe32(fllBuf, 32, 0u);
     for (uint32_t i = 0; i < 4u; i++) {
         s = fllBuf + 0x30u + i * 0x40u;
@@ -6701,13 +6788,13 @@ IOReturn PascalGPU::pmu580NafllInit(uint64_t out[4]) {
         s[32] = 0xff; s[34] = 0xff; s[35] = 0; s[36] = 1; wrLe32(s, 40, fllBcast[i]);
     }
 
-    // CLK_VFP (80 LUT entries, 450 mV + i * 6.25 mV)
+    // CLK_VFP (80 LUT entries, 550 mV + i * 6.25 mV -> 550.00..1043.75 mV for full P0 boost)
     vfpBuf[0] = 5; vfpBuf[1] = 0xff; vfpBuf[2] = PMU580_CLK_CLASS_VF_POINT;
     wrLe16(vfpBuf, 4, PMU580_NAFLL_LUT_ENTRIES);
     wrLe32(vfpBuf, 8, 0xffffffffu); wrLe32(vfpBuf, 12, 0xffffffffu); wrLe32(vfpBuf, 16, 0x0000ffffu);
     for (uint32_t i = 0; i < PMU580_NAFLL_LUT_ENTRIES; i++) {
         s = vfpBuf + 0x110u + i * 0x20u;
-        s[0] = 3; s[4] = 0; s[5] = 0; wrLe32(s, 8, 450000u + i * 6250u);
+        s[0] = 3; s[4] = 0; s[5] = 0; wrLe32(s, 8, 550000u + i * 6250u);
     }
 
     r = pmu580BoardObjSet(PMU580_UNIT_CLK, PMU580_SS_OFF_CLK_DOM_SET, domBuf, kDomLen, PMU580_CLK_CLASS_DOMAIN, 0x190);
@@ -7886,6 +7973,7 @@ IOReturn PascalGPU::pmu580MclkControl(uint32_t targetMhz, uint64_t out[4]) {
 }
 
 void PascalGPU::stop(IOService *provider) {
+    PMstop();
     fMmio = nullptr; fBar0Len = 0;
     OSSafeReleaseNULL(fJobMap);
     OSSafeReleaseNULL(fBar1);
