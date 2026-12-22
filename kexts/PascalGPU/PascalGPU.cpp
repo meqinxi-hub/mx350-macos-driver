@@ -2263,6 +2263,19 @@ IOReturn PascalGPU::resetGpu() {
         else {
             fNvMayUse = false;                              // 0.41.0: verified power-off, no DMA can be in flight
             nvDrainQuar();
+            // Phase 2: reclaim quarantined contexts & clear stale PMU580/MCLK state after verified power-off
+            for (uint32_t i = 0; i < kNvClients; i++) {
+                if (fNvCtx[i].used && fNvCtx[i].state == kNvCtxFaulted) {
+                    fNvCtx[i].used = false;
+                    fNvCtx[i].state = kNvCtxFree;
+                }
+            }
+            fPmu580Ready = false;
+            fMclkBanksInited = false;
+            fMclkPatramLoaded = false;
+            fMclkInDrampll = false;
+            fMclkHigh200 = 0;
+            fPraminWin = 0xffffffffu;
             // §2.7 nuovo POST dalla VBIOS in memoria
             if (runDevinit()) {
                 if (!bootFlag("-ppostnopreos")) runPreOs();
@@ -2873,11 +2886,10 @@ const char *PascalGPU::grInitTrace() {
     // gk104_gr_init_vsc_stream_master()
     wr32(0x503018, 1);
 
-    // gf117_gr_init_zcull(), using the measured {3,2} tile sequence.
-    // gm200_gr_oneinit_tiles() produces [0,1,0,0,1] for this board.
+    // gf117_gr_init_zcull(), matching real MX350 GP107 topology (GPC0=2 TPCs, GPC1=3 TPCs).
     wr32(0x418980, 0x00012100);
-    wr32(0x503914, 0x00000103); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
-    wr32(0x50b914, 0x00000102); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
+    wr32(0x503914, 0x00000102); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
+    wr32(0x50b914, 0x00000103); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
     wr32(0x4183d4, 0x0019999a);
 
     // gm200_gr_init_num_active_ltcs() and gp100_gr_init_rop_active_fbps().
@@ -2904,7 +2916,7 @@ const char *PascalGPU::grInitTrace() {
         const uint32_t pb = 0x503000 + g * 0x8000;
         wr32(gb + 0x420, 0xc0000000); wr32(gb + 0x900, 0xc0000000);
         wr32(gb + 0x1028, 0xc0000000); wr32(gb + 0x824, 0xc0000000);
-        const uint32_t nt = g ? 2 : 3;
+        const uint32_t nt = g ? 3 : 2;
         for (uint32_t t = 0; t < nt; t++) {
             const uint32_t tu = 0x504000 + g * 0x8000 + t * 0x800;
             wr32(tu + 0x508, 0xffffffff); wr32(tu + 0x50c, 0xffffffff);
@@ -5649,7 +5661,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.11f");
+    setProperty("PS-version", "0.44.0-v6.12");
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
@@ -6451,9 +6463,9 @@ IOReturn PascalGPU::pmu580Op(uint32_t op, uint32_t arg, uint64_t out[4]) {
             else if (arg > 2200000u) reqUv = 975000u;
             else if (arg > 1600000u) reqUv = 900000u;
             uint32_t curUv = pmu580ReadVcoreUv();
-            if (curUv && curUv < reqUv) {
+            if (reqUv > 0u && (curUv == 0u || curUv < reqUv)) {
                 uint32_t afterUv = curUv;
-                IOReturn vr = pmu580SetVcoreUv(reqUv, &afterUv);
+                IOReturn vr = curUv ? pmu580SetVcoreUv(reqUv, &afterUv) : kIOReturnIOError;
                 if (vr != kIOReturnSuccess) {
                     out[0] = 0; out[1] = 0xfe; out[2] = curUv; out[3] = reqUv;
                     IOLockUnlock(fCmdLock);
@@ -7752,10 +7764,11 @@ IOReturn PascalGPU::pmu580MclkControl(uint32_t targetMhz, uint64_t out[4]) {
 
         wr32(0x9a0830u, v830Post);
         mask32(0x9a0978u, 0x0004200fu, 0x0004000fu);
-        (void)trainPartitions(kMclkTrainCmdQuse); IODelay(200);
-        (void)trainPartitions(kMclkTrainCmdRd);   IODelay(200);
-        bool trainOk = trainPartitions(kMclkTrainCmdWr);
+        bool quseOk = trainPartitions(kMclkTrainCmdQuse); IODelay(200);
+        bool rdOk   = trainPartitions(kMclkTrainCmdRd);   IODelay(200);
+        bool wrOk   = trainPartitions(kMclkTrainCmdWr);
         IODelay(500);
+        bool trainOk = quseOk && rdOk && wrOk;
 
         if (trainOk) {
             for (uint32_t i = 0; i < 16u; i++) {

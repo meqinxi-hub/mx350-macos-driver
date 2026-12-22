@@ -436,12 +436,12 @@ static inline int pmu580_build_slot(uint8_t *slot, uint32_t slot_len,
     cmd->rpc_dmem_ptr = (inline_layout ? 0u : PMU580_GENERIC_HEAP_OFFSET) +
                         PMU580_FBQ_HDR_BYTES;
 
-    if (((const pmu580_rpc_hdr *)rpc)->unit_id == 0 &&
-        ((const pmu580_rpc_hdr *)rpc)->function == 0 &&
-        ((const pmu580_rpc_hdr *)rpc)->task_id == 0)
-        pmu580_rpc_hdr_init((pmu580_rpc_hdr *)rpc, unit_id, function, task_id);
-
     memcpy(slot + PMU580_FBQ_HDR_BYTES, rpc, rpc_size);
+    {
+        pmu580_rpc_hdr *dst_hdr = (pmu580_rpc_hdr *)(slot + PMU580_FBQ_HDR_BYTES);
+        if (dst_hdr->unit_id == 0 && dst_hdr->function == 0 && dst_hdr->task_id == 0)
+            pmu580_rpc_hdr_init(dst_hdr, unit_id, function, task_id);
+    }
     return 0;
 }
 

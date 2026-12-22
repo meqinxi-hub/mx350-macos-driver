@@ -176,17 +176,22 @@ static char gIfbLastAttr[24];
 static uint64_t gIfbT0;
 static void ifb_beat(void *, wait_result_t)
 {
+    uint32_t nvBeat = 0;
+    PE_parse_boot_argn("ifbbeatnv", &nvBeat, sizeof nvBeat);
     for (;;) {
         IOSleep(1000);
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - gIfbT0, &ns);
-        char b[96];
-        snprintf(b, sizeof b, "ms=%llu vbl=%d calls=%d last=%s", ns / 1000000ull, (int)gIfbVbl, (int)gIfbCalls, (const char *)gIfbLast);
-        ifb_nv_set("nullmoth-intelfb-beat", b);
+        if (nvBeat) {
+            char b[96];
+            snprintf(b, sizeof b, "ms=%llu vbl=%d calls=%d last=%s", ns / 1000000ull, (int)gIfbVbl, (int)gIfbCalls, (const char *)gIfbLast);
+            ifb_nv_set("nullmoth-intelfb-beat", b);
+        }
         static bool alive;
         if (!alive && ns >= 120ull * 1000000000ull) {
             alive = true;
             ifb_trail("alive");
             ifb_nv_set("nullmoth-intelfb-attaching", nullptr);
+            if (!nvBeat) break;
         }
         if (ns >= 180ull * 1000000000ull) break;
     }
@@ -252,6 +257,8 @@ constexpr uint32_t kTransEdp = 0x6F000u, kEdpConf = 0x7F008u, kEdpDdiCtl = 0x6F4
 constexpr uint32_t fmtOf(uint32_t ctl)  { return (ctl >> 23) & 0x1F; }
 constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 }
+
+static volatile bool gIfbHdmiLive = false;
 
 class NMIntelFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NMIntelFB)
@@ -488,10 +495,13 @@ private:
                 thread_block(THREAD_CONTINUE_NULL);
             }
             if (me->fStopping) break;
-            if (me->fVblOn && me->fVbl.proc) {
-                OSIncrementAtomic(&gIfbVbl);
-                static bool _v1; if (!_v1) { _v1 = true; ifb_trail("vbl1"); }
-                me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++;
+            if (me->fVblOn) {
+                IOFBInterruptProc proc = __atomic_load_n(&me->fVbl.proc, __ATOMIC_ACQUIRE);
+                if (proc) {
+                    OSIncrementAtomic(&gIfbVbl);
+                    static bool _v1; if (!_v1) { _v1 = true; ifb_trail("vbl1"); }
+                    proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++;
+                }
             }
             uint64_t now = mach_absolute_time();
             next += period; if (next <= now) next = now + period;
@@ -599,14 +609,43 @@ public:
         if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
         return kIOReturnUnsupported;
     }
-    IOReturn unregisterInterrupt(void *) override { return kIOReturnSuccess; }
+    IOReturn unregisterInterrupt(void *ref) override {
+        if (ref == &fVbl) {
+            fVblOn = false;
+            __atomic_store_n(&fVbl.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+            fVbl.target = nullptr; fVbl.ref = nullptr;
+        } else if (ref == &fConnect) {
+            __atomic_store_n(&fConnect.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+            fConnect.target = nullptr; fConnect.ref = nullptr;
+        }
+        return kIOReturnSuccess;
+    }
     IOReturn setInterruptState(void *ref, UInt32 state) override {
         IFB_ONCE("is");
         if (ref == &fVbl) { fVblOn = fVblAlways || state != 0; static int n; if (n++ < 4) ifb_trail(state ? "vbl-on" : "vbl-off"); }
         return kIOReturnSuccess;
     }
-    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *) override { IFB_ONCE("gam"); return kIOReturnSuccess; }
-    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *, bool) override { IFB_ONCE("gam2"); return kIOReturnSuccess; }
+    IOReturn applyGen9Gamma(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data) {
+        if (!fRegs || !data || dataCount == 0 || (channelCount != 1 && channelCount != 3)) return kIOReturnSuccess;
+        if (fIsHdmi && !gIfbHdmiLive) return kIOReturnSuccess;
+        const uint32_t palBase = 0x4A000u + (uint32_t)fPipe * 0x800u;
+        auto sample8 = [&](UInt32 ch, UInt32 idx) -> uint32_t {
+            const UInt32 srcIdx = (dataCount == 256u) ? idx : ((idx * (dataCount - 1u)) / 255u);
+            const UInt32 off = (channelCount == 3u ? ch * dataCount : 0u) + srcIdx;
+            if (dataWidth <= 8u)  return ((const uint8_t *)data)[off];
+            if (dataWidth <= 16u) return ((const uint16_t *)data)[off] >> (dataWidth - 8u);
+            return ((const uint32_t *)data)[off] >> (dataWidth - 8u);
+        };
+        for (UInt32 i = 0; i < 256u; i++) {
+            uint32_t r = sample8(0, i) & 0xffu;
+            uint32_t g = sample8(1, i) & 0xffu;
+            uint32_t b = sample8(2, i) & 0xffu;
+            wr(palBase + i * 4u, (r << 16) | (g << 8) | b);
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn setGammaTable(UInt32 ch, UInt32 cnt, UInt32 width, void *data) override { IFB_ONCE("gam"); return applyGen9Gamma(ch, cnt, width, data); }
+    IOReturn setGammaTable(UInt32 ch, UInt32 cnt, UInt32 width, void *data, bool) override { IFB_ONCE("gam2"); return applyGen9Gamma(ch, cnt, width, data); }
     IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { IFB_ONCE("clut"); return kIOReturnSuccess; }
     IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { IFB_ONCE("ape"); return kIOReturnSuccess; }
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
@@ -814,7 +853,6 @@ static NMIntelFB::HdmiTiming gIfbHdmiTim = {};
 static int gIfbHdmiPipeShared = 1;
 static volatile bool gIfbHdmiOwnedByHead1 = false;
 static volatile bool gIfbHdmiNubPublished = false;
-static volatile bool gIfbHdmiLive = false;
 static void ifb_publish_hdmi_nub(IOService *head0);
 static void ifb_agdc_register(bool on);
 static void ifb_agdc_up(void *, wait_result_t);
@@ -863,7 +901,7 @@ static bool ifb_pci_ok(IOPCIDevice *pci, uint8_t *ver)
     if (!fVer) { IFBLOG("probe: display version unknown for 8086:%04x", dev); return false; }
     if (ifb_nv_has("nullmoth-intelfb-attaching")) {
         IFBLOG("the last start never returned (boot guard) - leaving the firmware screen; sudo nvram -d nullmoth-intelfb-attaching");
-        ifb_nv_set("nullmoth-intelfb-guard", "guard: the last start never returned");
+        ifb_nv_set("nullmoth-intelfb-trail", "guard: the last start never returned");
         return false;
     }
     if (ifb_knob("nullmoth-intelfb", 1) == 0) { IFBLOG("off: nullmoth-intelfb=0"); return false; }
@@ -2053,7 +2091,7 @@ bool NMIntelFB::curInit()
         uint32_t want = pe + 64u;
         if (want > kDdbUsable) want = kDdbUsable;
         fCurDdbStart = pe; fCurDdbEnd = want; fCurDdbOk = true;
-    } else if (ps >= 40u && ps <= kDdbUsable) {
+    } else if (ps >= 48u && ps <= kDdbUsable) {
         fCurDdbStart = ps - 48u; fCurDdbEnd = ps; fCurDdbOk = true;
     }
 
@@ -2384,8 +2422,11 @@ bool NMIntelFB::hdmiPowerWell(int port, bool on)
     const uint32_t ddiReq = 1u << (ddiIdx * 2u + 1u);
     const uint32_t ddiSt  = 1u << (ddiIdx * 2u);
     if (!on) {
-        uint32_t v = rd(kPwrWellCtl2);
-        wr(kPwrWellCtl2, v & ~ddiReq);
+        uint32_t v = rd(kPwrWellCtl2) & ~ddiReq;
+        // Release PW2 request when no external DDI B/C/D power requests remain active
+        if ((v & ((1u << 5) | (1u << 7) | (1u << 9))) == 0u)
+            v &= ~(1u << 31);
+        wr(kPwrWellCtl2, v);
         (void)rd(kPwrWellCtl2);
         return true;
     }

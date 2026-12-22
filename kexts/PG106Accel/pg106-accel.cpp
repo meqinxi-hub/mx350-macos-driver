@@ -231,13 +231,44 @@ static bool pgaTake(volatile SInt32 *n, SInt32 max)
 
 // ---- pg106_kif.h calls -----------------------------------------------------------------------------------------
 template <class T> static inline void pgaKifInit(T &r) { bzero(&r, sizeof r); r.abi = PG106_KIF_ABI; r.size = sizeof r; }
+static const OSSymbol *pgaCachedSym(const char *fn)
+{
+    static IOLock *sLock = nullptr;
+    static const char *sKeys[12] = {};
+    static const OSSymbol *sSyms[12] = {};
+    static unsigned sCount = 0;
+    if (!sLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&sLock)) IOLockFree(l);
+    }
+    if (!sLock) return OSSymbol::withCString(fn);
+    IOLockLock(sLock);
+    for (unsigned i = 0; i < sCount; i++) {
+        if (strcmp(sKeys[i], fn) == 0) {
+            const OSSymbol *sym = sSyms[i];
+            sym->retain();
+            IOLockUnlock(sLock);
+            return sym;
+        }
+    }
+    const OSSymbol *sym = OSSymbol::withCString(fn);
+    if (sym && sCount < 12) {
+        sKeys[sCount] = fn;
+        sSyms[sCount] = sym;
+        sym->retain();
+        sCount++;
+    }
+    IOLockUnlock(sLock);
+    return sym;
+}
+
 static IOReturn pgaKif(IOService *svc, const char *fn, void *req)
 {
     if (!svc) return kIOReturnNotAttached;
     // Every kif call takes PG106's (or PG106FB's) gate and may sleep. The family's calling contexts are not all
     // reconstructed, so a call from where sleeping is not allowed is refused here, and the caller takes its fallback.
     if (!preemption_enabled() || ml_at_interrupt_context()) return kIOReturnNotPermitted;
-    const OSSymbol *sym = OSSymbol::withCString(fn);
+    const OSSymbol *sym = pgaCachedSym(fn);
     if (!sym) return kIOReturnNoMemory;
     IOReturn r = svc->callPlatformFunction(sym, false, req, (void *)(uintptr_t)PG106_KIF_ABI, nullptr, nullptr);
     sym->release();
@@ -642,6 +673,7 @@ public:
     static constexpr unsigned kPgaMaxHeads = 2;
     // the HDMI/panel framebuffers (up to 2 heads: head 0 = eDP Pipe A, head 1 = HDMI Pipe B)
     IONotifier *fFBPubNote = nullptr, *fFBTermNote = nullptr;
+    IONotifier *fPanelPubNote = nullptr, *fPanelTermNote = nullptr;
     IOService *fFBCand[kPgaMaxHeads] = {}; // published NMIntelFB/PG106FB candidates, retained
     IOService *fFB[kPgaMaxHeads] = {};     // paired framebuffers with display pipes
     IOLock *fPairLock = nullptr;           // serialises pairing (found_framebuffer may sleep in the family)
@@ -1256,6 +1288,23 @@ static inline void pgaFlushRange(const void *p, uint32_t len)
     }
 }
 
+static inline void pgaCopyRowNt(uint8_t *dst, const uint8_t *src, uint32_t len)
+{
+    // 64-bit scalar non-temporal stores (movnti): zero SSE/AVX state, avoids WB RFO + clflushopt overhead.
+    uint32_t o = 0;
+    if ((((uintptr_t)dst & 7u) == 0u) && (((uintptr_t)src & 7u) == 0u)) {
+        const uint32_t n8 = len & ~7u;
+        for (; o < n8; o += 8u) {
+            uint64_t v = *(const uint64_t *)(src + o);
+            __asm__ volatile("movntiq %1, %0" : "=m"(*(uint64_t *)(dst + o)) : "r"(v));
+        }
+    }
+    if (o < len) {
+        bcopy(src + o, dst + o, len - o);
+        pgaFlushRange(dst + o, len - o);
+    }
+}
+
 static uint64_t gPgaRowsCopied = 0, gPgaRowsSkipped = 0;
 
 static inline uint64_t pgaHashRow64(const uint8_t *row, uint32_t wbytes)
@@ -1301,15 +1350,16 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
         if (canHash) {
             const uint64_t rh = pgaHashRow64(src + (uint64_t)y * spitch, wbytes);
             if (reuse && hs->row[y] == rh) {
-                gPgaRowsSkipped++;
+                __atomic_fetch_add(&gPgaRowsSkipped, 1, __ATOMIC_RELAXED);
                 continue;
             }
             hs->row[y] = rh;
         }
-        gPgaRowsCopied++;
+        __atomic_fetch_add(&gPgaRowsCopied, 1, __ATOMIC_RELAXED);
         copiedRows++;
         uint8_t *db = (uint8_t *)(uintptr_t)(dst + (uint64_t)y * dpitch);
         const uint32_t *sp = (const uint32_t *)(src + (uint64_t)y * spitch);
+        bool didNt = false;
         if (fmt == 0x6c313072u) {
             uint64_t *d64 = (uint64_t *)db;
             uint32_t x = 0;
@@ -1338,17 +1388,19 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
                 const uint32_t p0 = sp[x];
                 ((uint32_t *)db)[x] = 0xff000000u | (((p0 >> 22) & 0xffu) << 16) | (((p0 >> 12) & 0xffu) << 8) | ((p0 >> 2) & 0xffu);
             }
+        } else if (flush) {
+            pgaCopyRowNt(db, (const uint8_t *)sp, wbytes);
+            didNt = true;
         } else {
             bcopy(sp, db, wbytes);
         }
-        if (flush) {
+        if (flush && !didNt) {
             // The display does not snoop CPU caches (intelfb.cpp ramMap): push every copied row to DRAM via pipelined clflushopt.
             pgaFlushRange(db, wbytes);
         }
     }
     if (flush && copiedRows) {
-        if (pgaHasClflushopt()) __asm__ volatile("sfence" ::: "memory");
-        else __asm__ volatile("mfence" ::: "memory");
+        __asm__ volatile("sfence" ::: "memory");
     }
     if (canHash) {
         hs->dst = (uintptr_t)dst;
@@ -1452,6 +1504,12 @@ static void pgaPresent(unsigned head, IOSurface *s)
                 int slot = -1;
                 for (int i = 0; i < 3; i++) if (hs.ramPages[i] == rp.pages) { slot = i; break; }
                 if (slot < 0) { for (int i = 0; i < 3; i++) if (!hs.ramPages[i]) { hs.ramPages[i] = rp.pages; slot = i; break; } }
+                if (slot < 0) {
+                    // NMIntelFB reallocated scanout buffers (e.g. mode switch / hotplug): recycle slots cleanly.
+                    for (int i = 0; i < 3; i++) { hs.ramPages[i] = 0; hs.ramHash[i].valid = false; }
+                    hs.ramPages[0] = rp.pages;
+                    slot = 0;
+                }
                 if (slot >= 0) {
                     const uint64_t tCopy0 = pgaNowUs();
                     const uint8_t *src = pgaSrcCpu(s, md, need, head);
@@ -2223,14 +2281,23 @@ void PG106Accel::pollFbCandidate()
 void PG106Accel::fbTerminated(IOService *fb)
 {
     IOService *paired = nullptr, *cand = nullptr;
+    unsigned pairedHead = kPgaMaxHeads;
     IOLockLock(fLock);
     for (unsigned i = 0; i < kPgaMaxHeads; i++) {
-        if (fFB[i] == fb) { paired = fFB[i]; fFB[i] = nullptr; fPipe[i] = nullptr; }
+        if (fFB[i] == fb) { paired = fFB[i]; pairedHead = i; fFB[i] = nullptr; fPipe[i] = nullptr; }
         if (fFBCand[i] == fb) { cand = fFBCand[i]; fFBCand[i] = nullptr; }
     }
     const bool anyLeft = (fFB[0] != nullptr || fFB[1] != nullptr);
     IOLockUnlock(fLock);
     if (paired) {
+        if (pairedHead < kPgaMaxHeads && gW.h[pairedHead].loop) {
+            gW.h[pairedHead].loop->runAction([](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
+                const unsigned h = (unsigned)(uintptr_t)a0;
+                pgaSrcDropHead(h);
+                gW.h[h].infoValid = false;
+                for (int k = 0; k < 3; k++) { gW.h[h].ramPages[k] = 0; gW.h[h].ramHash[k].valid = false; }
+                return kIOReturnSuccess; }, this, (void *)(uintptr_t)pairedHead);
+        }
         if (!anyLeft) {
             if (gW.loop) gW.loop->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn {
                 pgaSrcDropAll(); pgaRingFree(nullptr); gW.infoValid = false;
@@ -2416,8 +2483,8 @@ bool PG106Accel::start(IOService *provider)
     if (fModeDisplay) {
         if (panelArg) {
             if (OSDictionary *m = serviceMatching("NMIntelFB")) {
-                fFBTermNote = addMatchingNotification(gIOTerminatedNotification, m, &PG106Accel::fbTerminatedCb, this, nullptr, 0);
-                fFBPubNote = addMatchingNotification(gIOFirstPublishNotification, m, &PG106Accel::fbPublishedCb, this, nullptr, 0);
+                fPanelTermNote = addMatchingNotification(gIOTerminatedNotification, m, &PG106Accel::fbTerminatedCb, this, nullptr, 0);
+                fPanelPubNote = addMatchingNotification(gIOFirstPublishNotification, m, &PG106Accel::fbPublishedCb, this, nullptr, 0);
                 m->release();
             }
         }
@@ -2444,6 +2511,8 @@ void PG106Accel::stop(IOService *provider)
     if (fPubNote) { fPubNote->remove(); fPubNote = nullptr; }
     if (fTermNote) { fTermNote->remove(); fTermNote = nullptr; }
     if (fPgInterest) { fPgInterest->remove(); fPgInterest = nullptr; }
+    if (fPanelPubNote) { fPanelPubNote->remove(); fPanelPubNote = nullptr; }
+    if (fPanelTermNote) { fPanelTermNote->remove(); fPanelTermNote = nullptr; }
     if (fFBPubNote) { fFBPubNote->remove(); fFBPubNote = nullptr; }
     if (fFBTermNote) { fFBTermNote->remove(); fFBTermNote = nullptr; }
     if (fPoll) {
