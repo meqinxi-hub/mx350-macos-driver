@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
 
     uint64_t prevFlips = 0, prevWait = 0, prevChangeNs = now_ns();
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait);
-    int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0;
+    int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0;
     double lastFps = 0.0, lastBusyPct = 0.0;
 
     while (!g_stop && !kill_switch_active()) {
@@ -147,6 +147,14 @@ int main(int argc, char **argv) {
         if (errBackoff > 0) {
             errBackoff--;
             continue;
+        }
+
+        // Refresh live BAR0 NV_THERM_TEMP / Vcore / LUT telemetry every 2s via op=0 (~5 us)
+        if (++telemTicks >= 2) {
+            telemTicks = 0;
+            uint64_t tin[2] = { 0, 0 }, tout[4] = {};
+            uint32_t toutCnt = 4;
+            (void)IOConnectCallScalarMethod(conn, 18, tin, 2, tout, &toutCnt);
         }
 
         uint64_t flips = prevFlips, waitUs = prevWait;

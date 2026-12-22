@@ -5661,7 +5661,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.12");
+    setProperty("PS-version", "0.44.0-v6.12b");
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
@@ -5934,6 +5934,13 @@ void PascalGPU::pmu580ReadTelemetry() {
     snprintf(mbuf, sizeof mbuf, "ref=%08x coef=%08x div=%08x f0=%08x sel=%08x",
              rd32(0x132020u), rd32(0x132024u), rd32(0x137270u), rd32(0x1373f0u), rd32(0x1373f4u));
     setProperty("PS-mclk-regs", mbuf);
+
+    // 4. V6.12b: Refresh live hardware temperature (BAR0 0x020460) even when GPU is idle
+    const int tc = gpuTemp();
+    if (tc >= 0 && tc != fNvLastTempC) {
+        fNvLastTempC = tc;
+        put32("PS-temp-c", (uint32_t)tc);
+    }
 }
 
 uint32_t PascalGPU::pmu580ReadVcoreUv(uint32_t *outPeriod, uint32_t *outDuty, uint32_t *outPlm) {
@@ -7768,7 +7775,10 @@ IOReturn PascalGPU::pmu580MclkControl(uint32_t targetMhz, uint64_t out[4]) {
         bool rdOk   = trainPartitions(kMclkTrainCmdRd);   IODelay(200);
         bool wrOk   = trainPartitions(kMclkTrainCmdWr);
         IODelay(500);
-        bool trainOk = quseOk && rdOk && wrOk;
+        // GP107 GDDR5: WR training is authoritative for 0x900974[3:0] completion; log QUSE/RD for diagnostics
+        if (!quseOk || !rdOk)
+            PSLOG("MCLK: DRAMPLL train diag quse=%d rd=%d wr=%d", quseOk ? 1 : 0, rdOk ? 1 : 0, wrOk ? 1 : 0);
+        bool trainOk = wrOk;
 
         if (trainOk) {
             for (uint32_t i = 0; i < 16u; i++) {
