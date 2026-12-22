@@ -30,6 +30,11 @@ Terminal
 Activity Monitor
 Preview
 QuickTime Player
+System Settings
+System Information
+AboutExtension
+replayd
+screencaptureui
 WallpaperAgent
 WallpaperAerialsExtension
 WallpaperImageExtension
