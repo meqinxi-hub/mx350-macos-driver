@@ -1,13 +1,16 @@
 /*
- * mx350-governor.c - Safe NAFLL-only dynamic GPC2CLK auto-governor for PascalGPU V6.11.
+ * mx350-governor.c - Safe NAFLL-only dynamic GPC2CLK auto-governor for PascalGPU V6.11f+.
  *
  * NEVER touches MCLK (zero FB_PAUSE, zero BAR1 conflict, zero screen corruption).
  * Polls PG106AccelStats (flips, ram_wait_us, ram_copy_us) and PascalGPU PS-temp-c
- * every 500 ms via direct IOKit reads (<0.1% CPU) and scales GPC2CLK smoothly via
- * 580 PMU NAFLL (selector 18, op 4):
- *   Tier 0 (Idle / Cool / Temp >= 78 C): GPC2CLK  810 MHz
- *   Tier 1 (Desktop / Light-Medium):     GPC2CLK 1190 MHz
- *   Tier 2 (Heavy load, Temp < 74 C):    GPC2CLK 1442.8 MHz
+ * every 1000 ms via direct IOKit reads (<0.1% CPU), computes true rates over the
+ * actual elapsed interval between PG106AccelStats refreshes (2000 ms kernel cadence,
+ * avoiding 4x inflation/ping-pong), and scales GPC2CLK smoothly via 580 PMU NAFLL:
+ *   Tier 0 (Idle / Cool / Temp >= 80 C):       GPC2CLK  810.0 MHz
+ *   Tier 1 (Desktop / Light-Medium / 75-79 C): GPC2CLK 1190.0 MHz
+ *   Tier 2 (Sustained heavy load, Temp < 74 C):GPC2CLK 1594.7 MHz
+ *
+ * Kill switch: touch /var/db/mx350-governor-off
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -17,10 +20,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
+
+static bool kill_switch_active(void) {
+    return access("/var/db/mx350-governor-off", F_OK) == 0;
+}
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
 
 static bool cf_num_u64(CFTypeRef ref, uint64_t *out) {
     if (!ref || CFGetTypeID(ref) != CFNumberGetTypeID()) return false;
@@ -28,6 +40,15 @@ static bool cf_num_u64(CFTypeRef ref, uint64_t *out) {
     if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &v)) return false;
     *out = (uint64_t)v;
     return true;
+}
+
+static bool prop_is_yes(io_service_t svc, CFStringRef key) {
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+    if (!prop) return false;
+    bool yes = (CFGetTypeID(prop) == CFStringGetTypeID()) &&
+               (CFStringCompare((CFStringRef)prop, CFSTR("Yes"), 0) == kCFCompareEqualTo);
+    CFRelease(prop);
+    return yes;
 }
 
 static bool read_accel_stats(io_service_t accel, uint64_t *flips, uint64_t *wait_us) {
@@ -51,15 +72,18 @@ static bool read_accel_stats(io_service_t accel, uint64_t *flips, uint64_t *wait
 
 static uint32_t read_temp_c(io_service_t gpu) {
     CFTypeRef prop = IORegistryEntryCreateCFProperty(gpu, CFSTR("PS-temp-c"), kCFAllocatorDefault, 0);
-    uint64_t t = 50;
-    if (prop) { cf_num_u64(prop, &t); CFRelease(prop); }
+    uint64_t t = 76; // fail-safe: cap at Tier 1 if telemetry is unavailable
+    if (prop) {
+        if (!cf_num_u64(prop, &t) || t > 130) t = 76;
+        CFRelease(prop);
+    }
     return (uint32_t)t;
 }
 
-static bool call_op(io_connect_t conn, uint64_t op, uint64_t arg, uint64_t out[4]) {
+static kern_return_t call_op(io_connect_t conn, uint64_t op, uint64_t arg, uint64_t out[4]) {
     uint64_t in[2] = { op, arg };
     uint32_t cnt = 4;
-    return IOConnectCallScalarMethod(conn, 18, in, 2, out, &cnt) == KERN_SUCCESS;
+    return IOConnectCallScalarMethod(conn, 18, in, 2, out, &cnt);
 }
 
 int main(int argc, char **argv) {
@@ -67,8 +91,15 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
+    if (kill_switch_active()) return 0;
+
     io_service_t gpu = IO_OBJECT_NULL, accel = IO_OBJECT_NULL;
     for (int i = 0; i < 60 && !g_stop; i++) {
+        if (kill_switch_active()) {
+            if (gpu) IOObjectRelease(gpu);
+            if (accel) IOObjectRelease(accel);
+            return 0;
+        }
         if (!gpu)   gpu   = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalGPU"));
         if (!accel) accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PG106Accel"));
         if (gpu && accel) break;
@@ -85,54 +116,106 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Kill switch: touch /var/db/mx350-governor-off
-    if (access("/var/db/mx350-governor-off", F_OK) == 0) return 0;
-
     const uint32_t kGpc2Tier[3] = { 810000, 1190000, 1594687 };
     int curTier = -1;
     uint64_t out[4] = {0};
 
-    uint64_t prevFlips = 0, prevWait = 0;
+    uint64_t prevFlips = 0, prevWait = 0, prevChangeNs = now_ns();
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait);
-    int highTicks = 0, idleTicks = 0;
+    int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0;
+    double lastFps = 0.0, lastBusyPct = 0.0;
 
-    while (!g_stop) {
-        usleep(500000);
-        if (g_stop) break;
+    while (!g_stop && !kill_switch_active()) {
+        sleep(1); // 1000 ms poll (matches PG106Accel 2000 ms publishStats cleanly)
+        if (g_stop || kill_switch_active()) break;
+
+        // Re-try attaching PG106Accel if it appeared late after boot
+        if (!accel && ++retryAccelTicks >= 5) {
+            retryAccelTicks = 0;
+            accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PG106Accel"));
+            if (accel) {
+                havePrev = read_accel_stats(accel, &prevFlips, &prevWait);
+                prevChangeNs = now_ns();
+            }
+        }
+
+        // Do not call VF_CHANGE_INJECT until 580 PMU NAFLL LUT is ready
+        if (!prop_is_yes(gpu, CFSTR("PS-nafll-lut-ready"))) {
+            curTier = -1;
+            continue;
+        }
+        if (errBackoff > 0) {
+            errBackoff--;
+            continue;
+        }
 
         uint64_t flips = prevFlips, waitUs = prevWait;
         bool ok = accel && read_accel_stats(accel, &flips, &waitUs);
         uint32_t tempC = read_temp_c(gpu);
+        uint64_t tNow = now_ns();
 
-        double fps = 0.0, busyPct = 0.0;
+        // Only recompute rates when PG106AccelStats actually advances (or after >2.5s quiet)
+        double dtSec = (double)(tNow - prevChangeNs) / 1e9;
         if (ok && havePrev && flips >= prevFlips && waitUs >= prevWait) {
-            fps = (double)(flips - prevFlips) * 2.0;
-            busyPct = (double)(waitUs - prevWait) / 5000.0;
+            if (flips != prevFlips || waitUs != prevWait) {
+                if (dtSec >= 0.25) {
+                    lastFps = (double)(flips - prevFlips) / dtSec;
+                    lastBusyPct = (double)(waitUs - prevWait) / (dtSec * 10000.0);
+                }
+                prevFlips = flips;
+                prevWait = waitUs;
+                prevChangeNs = tNow;
+            } else if (dtSec >= 2.5) {
+                lastFps = 0.0;
+                lastBusyPct = 0.0;
+            }
+        } else {
+            prevFlips = flips;
+            prevWait = waitUs;
+            prevChangeNs = tNow;
+            havePrev = ok;
         }
-        prevFlips = flips; prevWait = waitUs; havePrev = ok;
 
         int wantTier = curTier < 0 ? 1 : curTier;
-        if (tempC >= 78) {
-            wantTier = 0; highTicks = 0;
-        } else if (busyPct >= 25.0 || fps >= 35.0) {
-            highTicks++; idleTicks = 0;
-            if (highTicks >= 1 && tempC < 74) wantTier = 2;
-        } else if (busyPct >= 5.0 || fps >= 6.0) {
-            highTicks = 0; idleTicks = 0;
+        if (tempC >= 80) {
+            wantTier = 0; highTicks = 0; idleTicks = 0;
+        } else if (tempC >= 75) {
+            // Smooth thermal step-down: cap at Tier 1 instead of hard-dropping 2 -> 0
+            highTicks = 0;
+            if (wantTier > 1) wantTier = 1;
+        } else if (lastBusyPct >= 30.0 || lastFps >= 38.0) {
+            highTicks++;
+            idleTicks = 0;
+            if ((highTicks >= 2 || lastBusyPct >= 55.0) && tempC < 74)
+                wantTier = 2;
+            else if (wantTier < 1)
+                wantTier = 1;
+        } else if (lastBusyPct >= 6.0 || lastFps >= 6.0) {
+            highTicks = 0;
+            idleTicks = 0;
             wantTier = 1;
         } else {
             highTicks = 0;
-            if (++idleTicks >= 8) { wantTier = 0; idleTicks = 0; }
+            if (++idleTicks >= 5) { // 5s quiet -> park at Tier 0 (810 MHz)
+                wantTier = 0;
+                idleTicks = 0;
+            }
         }
 
         if (wantTier != curTier) {
-            if (call_op(conn, 4, kGpc2Tier[wantTier], out)) {
+            kr = call_op(conn, 4, kGpc2Tier[wantTier], out);
+            if (kr == KERN_SUCCESS) {
                 if (verbose) {
                     printf("mx350-governor: GPC2 Tier %d->%d (%u kHz, fps=%.1f, busy=%.1f%%, T=%uC)\n",
-                           curTier, wantTier, kGpc2Tier[wantTier], fps, busyPct, tempC);
+                           curTier, wantTier, kGpc2Tier[wantTier], lastFps, lastBusyPct, tempC);
                     fflush(stdout);
                 }
                 curTier = wantTier;
+            } else {
+                fprintf(stderr, "mx350-governor: op=4 (%u kHz) failed kr=0x%x, backing off 5s\n",
+                        kGpc2Tier[wantTier], (unsigned)kr);
+                fflush(stderr);
+                errBackoff = 5;
             }
         }
     }

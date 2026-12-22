@@ -11,11 +11,23 @@
  *   sudo pmu580ctl lock <gpc2_khz>   # VF_CHANGE_INJECT (600000..1468125 kHz) (T7/T8)
  *   sudo pmu580ctl restore-preos     # Fail-closed restore VBIOS PRE_OS
  */
+#include <errno.h>
 #include <IOKit/IOKitLib.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool parse_u64(const char *s, uint64_t *out) {
+    if (!s || !*s || s[0] == '-') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
 static void usage(const char *p) {
     fprintf(stderr, "Usage: %s <status|fw-upload <file>|wpr-upload <file>|boot|init-wpr|nafll-init|volt [uV]|mclk [mhz]|restore-preos|lock <gpc2_khz>>\n", p);
@@ -75,10 +87,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "boot")) op = 1;
     else if (!strcmp(argv[1], "init-wpr")) op = 2;
     else if (!strcmp(argv[1], "restore-preos")) op = 3;
-    else if (!strcmp(argv[1], "lock") && argc >= 3) { op = 4; arg = strtoull(argv[2], NULL, 0); }
+    else if (!strcmp(argv[1], "lock") && argc >= 3) { op = 4; if (!parse_u64(argv[2], &arg)) { IOServiceClose(conn); fprintf(stderr, "invalid gpc2_khz: %s\n", argv[2]); return 2; } }
     else if (!strcmp(argv[1], "nafll-init")) op = 5;
-    else if (!strcmp(argv[1], "volt")) { op = 6; arg = (argc >= 3) ? strtoull(argv[2], NULL, 0) : 0; }
-    else if (!strcmp(argv[1], "mclk")) { op = 7; arg = (argc >= 3) ? strtoull(argv[2], NULL, 0) : 0; }
+    else if (!strcmp(argv[1], "volt")) { op = 6; if (argc >= 3 && !parse_u64(argv[2], &arg)) { IOServiceClose(conn); fprintf(stderr, "invalid uV: %s\n", argv[2]); return 2; } }
+    else if (!strcmp(argv[1], "mclk")) { op = 7; if (argc >= 3 && !parse_u64(argv[2], &arg)) { IOServiceClose(conn); fprintf(stderr, "invalid mhz: %s\n", argv[2]); return 2; } }
     else { IOServiceClose(conn); usage(argv[0]); return 2; }
 
     uint64_t in[2] = { op, arg };

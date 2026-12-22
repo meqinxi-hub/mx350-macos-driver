@@ -20,6 +20,7 @@ if ! /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q "\"PS-n
 else
     echo "NAFLL LUT already ready; skipping nafll-init"
 fi
-/usr/local/bin/pmu580ctl mclk 810 || true
+# V6.11f+ sets early-boot P3 2502 MHz DRAMPLL (with P5 810 MHz fallback) inside PascalGPU::start();
+# do NOT call `pmu580ctl mclk 810` here or it could race and downclock 2502 -> 810 MHz.
 /usr/local/bin/pmu580ctl lock 1442812 || exit 1
 echo "=== $(date "+%F %T") pmu580-nafll locked 1442812 kHz OK ==="

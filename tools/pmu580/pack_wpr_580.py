@@ -151,8 +151,9 @@ def main():
     struct.pack_into('<I', blob, off, INVALID)
 
     os.makedirs(outdir, exist_ok=True)
-    out_path = os.path.join(outdir, 'wpr_580_blob.bin')
-    open(out_path, 'wb').write(blob)
+    out_path = os.path.join(outdir, 'wpr_580_pmu.bin')
+    with open(out_path, 'wb') as f:
+        f.write(blob)
     sha = hashlib.sha256(blob).hexdigest()
     print(f"WPR_580_OK: {out_path} ({wpr_size} bytes / 0x{wpr_size:x}, wpr_start=0x{wpr_start:08x}, sha256={sha[:16]}...)")
 

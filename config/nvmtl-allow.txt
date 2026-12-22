@@ -26,6 +26,7 @@ Dock
 SystemUIServer
 AEMonitor
 Safari
+com.apple.WebKit.GPU
 Terminal
 Activity Monitor
 Preview
