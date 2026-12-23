@@ -6042,11 +6042,67 @@ IOReturn PascalGPU::pmu580SetVcoreUv(uint32_t targetUv, uint32_t *outAfterUv) {
     uint32_t curUv = pmu580ReadVcoreUv(&per, &curDuty, &plm);
     if (!per || per > 0x1fffu || plm == 0xffffffffu) return kIOReturnIOError;
     if (!(plm & 0x10u)) {
-        // PLM=0x000000cf locks L0 writes; L2 UNIT_VOLT SET_VOLTAGE requires full UNIT_PERF VFE
-        // equations (9 vars + 150 eqs) loaded first, so fail closed safely without halting PMU.
-        PSLOG("PMU580: THERM_VID0_PWM write-locked (PLM=0x%08x), Vcore stays at %u uV", plm, curUv);
-        if (outAfterUv) *outAfterUv = curUv;
-        return kIOReturnNotPermitted;
+        if (!fPmu580Ready) {
+            PSLOG("PMU580: THERM_VID0_PWM L0-locked (PLM=0x%08x) and PMU580 not ready; Vcore stays at %u uV", plm, curUv);
+            if (outAfterUv) *outAfterUv = curUv;
+            return kIOReturnNotPermitted;
+        }
+        uint32_t alignedUv = ((targetUv + 3125u) / 6250u) * 6250u;
+        if (alignedUv < 700000u) alignedUv = 700000u;
+        if (alignedUv > 1050000u) alignedUv = 1050000u;
+
+        pmu580_volt_rail_get_voltage_rpc getRpc;
+        pmu580_zero(&getRpc, sizeof(getRpc));
+        pmu580_rpc_hdr_init(&getRpc.hdr, PMU580_UNIT_VOLT, PMU580_VOLT_RPC_RAIL_GET_VOLTAGE, 0x1bu);
+        getRpc.rail_idx = 0u;
+        uint8_t getSt = 0xff;
+        IOReturn gr = pmu580Rpc(1, PMU580_UNIT_VOLT, PMU580_VOLT_RPC_RAIL_GET_VOLTAGE, 0x1bu, &getRpc, sizeof(getRpc), true, &getSt);
+        if (gr != kIOReturnSuccess || getSt != 0u || getRpc.voltage_uv < 700000u || getRpc.voltage_uv > 1050000u) {
+            PSLOG("PMU580: L2 VOLT RAIL_GET_VOLTAGE gate failed (kr=0x%x st=0x%x uv=%u)", gr, getSt, getRpc.voltage_uv);
+            if (outAfterUv) *outAfterUv = curUv;
+            return kIOReturnNotPermitted;
+        }
+
+        char l2Diag[128];
+        snprintf(l2Diag, sizeof(l2Diag), "gate1=ok get_uv=%u target=%u", getRpc.voltage_uv, alignedUv);
+        setProperty("PS-vcore-l2-last", l2Diag);
+
+        uint32_t stepUv = ((curUv + 3125u) / 6250u) * 6250u;
+        if (stepUv < 700000u) stepUv = 700000u;
+        if (stepUv > 1050000u) stepUv = 1050000u;
+        IOReturn sr = kIOReturnSuccess;
+        while (stepUv != alignedUv) {
+            if (stepUv < alignedUv) stepUv = (alignedUv - stepUv > 25000u) ? (stepUv + 25000u) : alignedUv;
+            else                    stepUv = (stepUv - alignedUv > 25000u) ? (stepUv - 25000u) : alignedUv;
+            pmu580_volt_set_voltage_rpc setRpc;
+            pmu580_volt_set_voltage_init(&setRpc, PMU580_VOLT_RPC_SET_VOLTAGE, PMU580_VOLT_POLICY_CLIENT_VF_SEQ, 0u /* rail_idx=0 LOGIC */, stepUv);
+            uint8_t setSt = 0xff;
+            sr = pmu580Rpc(1, PMU580_UNIT_VOLT, PMU580_VOLT_RPC_SET_VOLTAGE, 0x1bu, &setRpc, sizeof(setRpc), true, &setSt);
+            if (sr != kIOReturnSuccess || setSt != 0u) {
+                PSLOG("PMU580: L2 VOLT SET_VOLTAGE failed at %u uV (kr=0x%x st=0x%x)", stepUv, sr, setSt);
+                sr = sr ? sr : kIOReturnIOError;
+                break;
+            }
+            IODelay(256);
+            uint32_t chkUv = pmu580ReadVcoreUv();
+            if (chkUv < 700000u || chkUv > 1060000u) {
+                PSLOG("PMU580: L2 VOLT safety abort: readback %u uV out of [700..1060] mV", chkUv);
+                sr = kIOReturnIOError;
+                break;
+            }
+        }
+        const uint32_t afterUv = pmu580ReadVcoreUv(&per, &curDuty, &plm);
+        if (outAfterUv) *outAfterUv = afterUv;
+        put32("PS-vcore-uv", afterUv);
+        char pwmbuf[80];
+        snprintf(pwmbuf, sizeof pwmbuf, "per=%u duty=%u plm=%08x uv=%u", per, curDuty, plm, afterUv);
+        setProperty("PS-vcore-pwm", pwmbuf);
+        snprintf(l2Diag, sizeof(l2Diag), "sr=0x%x get_uv=%u cur=%u target=%u after=%u duty=%u/%u", sr, getRpc.voltage_uv, curUv, alignedUv, afterUv, curDuty, per);
+        setProperty("PS-vcore-l2-last", l2Diag);
+        PSLOG("PMU580: L2 Vcore %u -> %u uV (target=%u duty=%u/%u sr=0x%x)", curUv, afterUv, alignedUv, curDuty, per, sr);
+        if (sr != kIOReturnSuccess) return sr;
+        const uint32_t diff = (afterUv > alignedUv) ? (afterUv - alignedUv) : (alignedUv - afterUv);
+        return (diff <= 12500u) ? kIOReturnSuccess : kIOReturnIOError;
     }
     const uint32_t targetDuty = (uint32_t)((((uint64_t)(targetUv - 300000u) * (uint64_t)per) + 500000ull) / 1000000ull);
     if (targetDuty > per) return kIOReturnBadArgument;
@@ -6660,6 +6716,15 @@ static inline void wrLe16(uint8_t *b, uint32_t off, uint16_t v) {
 IOReturn PascalGPU::pmu580NafllInit(uint64_t out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;
     if (!fPmu580Ready || !fMmio) return kIOReturnNotReady;
+    {
+        const uint32_t curLutCfg = rd32(PMU580_NAFLL_GPC_LUT_CFG_REG);
+        const uint32_t curLutCtl = rd32(PMU580_NAFLL_GPC_LUT_CTL_REG);
+        if (curLutCfg == PMU580_NAFLL_GPC_LUT_CFG_EXPECT && (curLutCtl & PMU580_NAFLL_GPC_LUT_EN_BIT)) {
+            out[0] = 1; out[1] = curLutCfg; out[2] = curLutCtl;
+            setProperty("PS-pmu580-nafll", "ready");
+            return kIOReturnSuccess;
+        }
+    }
 
     // 1. Decode live BAR0 VIN v10 calibration fuses (GPC0=3, GPC1=4, SRAM=10, SYS=0)
     const uint32_t gpc0Raw = rd32(0x021650u);
@@ -6682,13 +6747,13 @@ IOReturn PascalGPU::pmu580NafllInit(uint64_t out[4]) {
     vdev[0] = PMU580_BOARDOBJGRP_TYPE_E32; vdev[1] = 0xff; vdev[2] = PMU580_VOLT_CLASS_DEVICE;
     wrLe16(vdev, 4, 1); wrLe32(vdev, 8, 1u);
     vdev[0x10] = 3; // PWM
-    wrLe32(vdev, 0x18, 128u); wrLe32(vdev, 0x1c, 700000u); wrLe32(vdev, 0x20, 1125000u);
+    wrLe32(vdev, 0x18, 128u); wrLe32(vdev, 0x1c, 700000u); wrLe32(vdev, 0x20, 1050000u);
     wrLe32(vdev, 0x24, 6250u); wrLe32(vdev, 0x2c, 160u); wrLe32(vdev, 0x30, 300000u);
     wrLe32(vdev, 0x34, 1000000u); wrLe32(vdev, 0x38, 4u); vdev[0x3c] = 0xff; wrLe32(vdev, 0x40, 0xffffffffu);
 
     uint8_t vrail[0x70] = {};
     vrail[0] = PMU580_BOARDOBJGRP_TYPE_E32; vrail[1] = 0xff; vrail[2] = PMU580_VOLT_CLASS_RAIL;
-    wrLe16(vrail, 4, 1); wrLe32(vrail, 8, 1u); wrLe32(vrail, 0x10, 1u);
+    wrLe16(vrail, 4, 1); wrLe32(vrail, 8, 1u); vrail[0x0c] = 1u; wrLe32(vrail, 0x10, 1u);
     vrail[0x20] = 2; // LOGIC rail
     memset(vrail + 0x28, 0xff, 8);
     vrail[0x30] = 0; vrail[0x31] = 0; vrail[0x32] = 0xff; vrail[0x33] = 0xff;
@@ -6700,6 +6765,7 @@ IOReturn PascalGPU::pmu580NafllInit(uint64_t out[4]) {
     wrLe16(vpol, 4, 1); wrLe32(vpol, 8, 1u); vpol[0x10] = 1; // SINGLE_RAIL
 
     IOReturn r = pmu580BoardObjSet(PMU580_UNIT_VOLT, PMU580_SS_OFF_VOLT_DEV_SET, vdev, sizeof(vdev), PMU580_VOLT_CLASS_DEVICE, 0x40);
+    if (r == kIOReturnSuccess) r = pmu580BoardObjSet(PMU580_UNIT_VOLT, PMU580_SS_OFF_VOLT_RAIL_SET, vrail, sizeof(vrail), PMU580_VOLT_CLASS_RAIL, 0x50);
     if (r == kIOReturnSuccess) r = pmu580BoardObjSet(PMU580_UNIT_VOLT, PMU580_SS_OFF_VOLT_RAIL_SET, vrail, sizeof(vrail), PMU580_VOLT_CLASS_RAIL, 0x50);
     if (r == kIOReturnSuccess) r = pmu580BoardObjSet(PMU580_UNIT_VOLT, PMU580_SS_OFF_VOLT_POL_SET, vpol, sizeof(vpol), PMU580_VOLT_CLASS_POLICY, 0x20);
     if (r == kIOReturnSuccess) {

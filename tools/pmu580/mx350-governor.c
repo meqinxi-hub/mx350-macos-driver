@@ -6,9 +6,11 @@
  * every 1000 ms via direct IOKit reads (<0.1% CPU), computes true rates over the
  * actual elapsed interval between PG106AccelStats refreshes (2000 ms kernel cadence,
  * avoiding 4x inflation/ping-pong), and scales GPC2CLK smoothly via 580 PMU NAFLL:
- *   Tier 0 (Idle / Cool / Temp >= 80 C):       GPC2CLK  810.0 MHz
- *   Tier 1 (Desktop / Light-Medium / 75-79 C): GPC2CLK 1190.0 MHz
- *   Tier 2 (Sustained heavy load, Temp < 74 C):GPC2CLK 1594.7 MHz
+ *   Tier 0 (Idle / Cool / Temp >= 82 C):       GPC2CLK  810.0 MHz ( 405 MHz GPCCLK, 800 mV)
+ *   Tier 1 (Desktop / Light / 78-81 C):        GPC2CLK 1594.7 MHz ( 797 MHz GPCCLK, 800 mV)
+ *   Tier 2 (Active 3D / Medium / 75-77 C):     GPC2CLK 2200.0 MHz (1100 MHz GPCCLK, 900 mV)
+ *   Tier 3 (Heavy Load / 72-74 C):             GPC2CLK 2600.0 MHz (1300 MHz GPCCLK, 975 mV)
+ *   Tier 4 (Peak Boost / Temp < 72 C):         GPC2CLK 2936.0 MHz (1468 MHz GPCCLK, 1025 mV)
  *
  * Kill switch: touch /var/db/mx350-governor-off
  */
@@ -120,7 +122,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const uint32_t kGpc2Tier[3] = { 810000, 1190000, 1594687 };
+    const uint32_t kGpc2Tier[5] = { 810000, 1594687, 2200000, 2600000, 2936000 };
     int curTier = -1;
     uint64_t out[4] = {0};
 
@@ -223,31 +225,38 @@ int main(int argc, char **argv) {
             havePrev = ok;
         }
 
+        int maxTier = 4;
+        if (tempC >= 82)      maxTier = 0;
+        else if (tempC >= 78) maxTier = 1;
+        else if (tempC >= 75) maxTier = 2;
+        else if (tempC >= 72) maxTier = 3;
+
         int wantTier = curTier < 0 ? 1 : curTier;
-        if (tempC >= 80) {
+        if (maxTier == 0) {
             wantTier = 0; highTicks = 0; idleTicks = 0;
-        } else if (tempC >= 75) {
-            // Smooth thermal step-down: cap at Tier 1 instead of hard-dropping 2 -> 0
-            highTicks = 0;
-            if (wantTier > 1) wantTier = 1;
-        } else if (lastBusyPct >= 30.0 || lastFps >= 38.0) {
+        } else if (lastBusyPct >= 40.0 || lastFps >= 45.0) {
             if (statsUpdated) highTicks++;
             idleTicks = 0;
-            if ((highTicks >= 2 || lastBusyPct >= 55.0) && tempC < 74)
-                wantTier = 2;
-            else if (wantTier < 1)
-                wantTier = 1;
+            if (highTicks >= 2 || lastBusyPct >= 65.0)
+                wantTier = 4;
+            else
+                wantTier = 3;
+        } else if (lastBusyPct >= 20.0 || lastFps >= 28.0) {
+            highTicks = 0;
+            idleTicks = 0;
+            wantTier = 2;
         } else if (lastBusyPct >= 6.0 || lastFps >= 6.0) {
             highTicks = 0;
             idleTicks = 0;
             wantTier = 1;
         } else {
             highTicks = 0;
-            if (++idleTicks >= 5) { // 5s quiet -> park at Tier 0 (810 MHz)
+            if (++idleTicks >= 5) { // 5s quiet -> park at Tier 0 (405 MHz GPCCLK, 800 mV)
                 wantTier = 0;
                 idleTicks = 0;
             }
         }
+        if (wantTier > maxTier) wantTier = maxTier;
 
         if (wantTier != curTier) {
             kr = call_op(conn, 4, kGpc2Tier[wantTier], out);
