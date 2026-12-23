@@ -475,10 +475,21 @@ public:
     // first scan-out PTE): logged at sleep and wake, and read on demand through sysctl debug.nmintelfb_regs
     void regsInto(char *b, size_t n) {
         if (!fRegs || fPipe < 0) { snprintf(b, n, "no registers"); return; }
-        snprintf(b, n, "trans %08x plane %08x surf %08x pp %08x/%08x blc %08x/%08x/%08x blc2 %08x/%08x/%08x pte0 %llx",
-                 rd(TRANSCONF(fPipe)), rd(PLANE_CTL(fPipe)), rd(PLANE_SURF(fPipe)), rd(0xC7200), rd(0xC7204),
-                 rd(0xC8250), rd(0xC8254), rd(0xC8258), rd(0xC8350), rd(0xC8354), rd(0xC8358),
-                 (unsigned long long)*((volatile uint64_t *)(fRegs + 0x800000) + (fSurf >> 12)));
+        unsigned pxnz = 0;
+        if (fRamMode > 0 && fFront < (unsigned)fRamMode && fRam[fFront]) {
+            const uint32_t *px = (const uint32_t *)fRam[fFront]->getBytesNoCopy();
+            const size_t totalPx = (size_t)fRam[fFront]->getLength() / 4u;
+            if (px && totalPx >= 64u) {
+                const size_t step = totalPx / 64u;
+                for (unsigned i = 0; i < 64u; i++) {
+                    if ((px[i * step] & 0x00FFFFFFu) != 0u) pxnz++;
+                }
+            }
+        }
+        snprintf(b, n, "edp %08x edpddi %08x ddiA %08x c1 %08x c2 %08x frmA %u plane %08x surf %08x pp %08x/%08x blc %08x/%08x/%08x pxnz %u/64",
+                 rd(kEdpConf), rd(kEdpDdiCtl), rd(0x64000u), rd(0x6C058u), rd(0x6C05Cu), rd(FRMCOUNT(fPipe)),
+                 rd(PLANE_CTL(fPipe)), rd(PLANE_SURF(fPipe)), rd(0xC7200), rd(0xC7204),
+                 rd(0xC8250), rd(0xC8254), rd(0xC8258), pxnz);
     }
 private:
     void kapiInit();
@@ -1915,7 +1926,7 @@ static int ifb_ram_sysctl SYSCTL_HANDLER_ARGS
 }
 static int ifb_regs_sysctl SYSCTL_HANDLER_ARGS
 {
-    char b[200] = "no panel";
+    char b[384] = "no panel";
     if (NMIntelFB *fb = gIfbRamFB) fb->regsInto(b, sizeof b);
     return sysctl_handle_string(oidp, b, sizeof b, req);
 }
@@ -1955,15 +1966,23 @@ static int ifb_hdmi_sysctl SYSCTL_HANDLER_ARGS
     if (NMIntelFB *fb0 = gIfbRamFB) v = fb0->hdmiEnabled() ? 1 : 0;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 2) return EINVAL;
+    if (v < 0 || v > 4) return EINVAL;
     NMIntelFB *fb = gIfbRamFB;
     if (!fb) return ENXIO;
     if (!OSCompareAndSwap(0, 1, &gIfbHdmiBusy)) return EBUSY;
-    int r = fb->hdmiSet(v);
-    if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) {
-        h1->hdmiNotifyHead1(fb->hdmiEnabled());
+    int r = 0;
+    if (v == 3) {
+        r = fb->hdmiSet(0);
+    } else if (v == 4) {
+        if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) h1->hdmiNotifyHead1(false);
+        else gIfbHdmiLive = false;
     } else {
-        gIfbHdmiLive = fb->hdmiEnabled();
+        r = fb->hdmiSet(v);
+        if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) {
+            h1->hdmiNotifyHead1(fb->hdmiEnabled());
+        } else {
+            gIfbHdmiLive = fb->hdmiEnabled();
+        }
     }
     gIfbHdmiBusy = 0;
     return r < 0 ? EIO : 0;
@@ -3008,9 +3027,8 @@ int NMIntelFB::hdmiSet(int mode)
                     IODelay(200);
                 }
             }
-            // 4. Disable DPLL1 and DDI IO power
-            hdmiDisableDpll1(port);
-            if (port >= 1 && port <= 3) hdmiPowerWell(port, false);
+            // 4. Keep DPLL1 and DDI IO power well intact on unplug (only Pipe B / Transcoder B / DDI-B buf disabled)
+            //    to avoid disturbing shared Comet Lake-U eDP clock/power rails.
             // 5. Clear Pipe B DDB only; keep Pipe A's safe 216-block DDB & WM0 untouched
             //    so active Pipe A (eDP) never suffers a DDB overlap or LP-WM FIFO underrun on unplug.
             wr(kPlaneBufCfg(fHdmiPipe), 0u);
