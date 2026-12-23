@@ -12,7 +12,22 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.14`) / 最新进展
+## Latest Milestone (`v6.15`) / 最新进展
+
+- **V6.15 — 580 PMU L2 `UNIT_VOLT` Vcore Unlock (`405–1468 MHz` GPCCLK Boost), 5-Tier Auto Governor, Independent HDMI `DPLL2` & Compositor Fix**
+  - **Core Voltage & Clock Unlock (`PascalGPU.kext` `0.44.0`, `0ef5e49`)**:
+    - Unlocked 580 PMU L2 `UNIT_VOLT` dynamic voltage scaling (`800–1025 mV`, PWM hardware window `[700, 1050] mV`) via a 2nd `CLASS_VOLT_RAIL SET` (`voltRailsDynamicUpdate(0)`), `vrail[0x0c] = 1` (`GP10X_SINGLE_RAIL`), and `rail_idx = 0` in `SET_VOLTAGE (0x02)` — lifting `GPCCLK` from **`797 MHz` → `1468 MHz`** (`GPC2CLK` **`2936 MHz`**) with **0** faults.
+    - Added `RAIL_GET_VOLTAGE (0x04)` pre-check, `<= 25 mV` stepped ramp with BAR0 `0x020344` PWM readback check after every step, and idempotent `pmu580NafllInit()` to prevent boot-time `op=5` races.
+  - **5-Tier Dynamic Governor (`tools/pmu580/mx350-governor.c`)**:
+    - Automatic scaling across `405 / 797 / 1100 / 1300 / 1468 MHz` (`810 / 1594.7 / 2200 / 2600 / 2936 MHz` GPC2CLK) with thermal hysteresis (`72 / 75 / 78 / 82 °C`), **`0.0%` CPU** usage, and automatic relaxation back to `800 mV` at Tier 0/1.
+  - **HDMI `DPLL2` Isolation & Unplug Safety (`NMIntelFB.kext`, `ba9bfad`, `cc8f28d`, `58d468c`, `258c23d`)**:
+    - Allocates independent `DPLL2` (`WRPLL1`) for external HDMI when DDI-A owns `DPLL1`, preserving Pipe A DDB/PW2 and eDP backlight on unplug/replug.
+  - **Compositor Config Fix (`config/nvrm610.conf`)**:
+    - Disabled experimental `NVMTL_FBFETCH_WS=1` alongside `NVMTL_FETCH_COPY=1` and `NVMTL_DONTCARE_CLEARS=1`, resolving right-edge black overlay blocks over desktop icons in `WindowServer`.
+  - **Live Verified Metrics (macOS 26.7.3 / `25G342`)**: `GPCCLK` auto-boosts **`405–1468 MHz`** (`800–1025 mV`), `PS-mclk-mhz = 2502`, `PS-pcie-link = 1027` (**Gen3 x4**), dual `1920×1080` online, **`2425` flips / 0 drops / 0 timeouts**, **`45–47 °C`**, **`0` faults**.
+  - See [docs/v6.15-l2volt-and-hdmi-dpll2.md](docs/v6.15-l2volt-and-hdmi-dpll2.md) for full protocol and live verification details.
+
+### Previous V6.14 Milestone
 
 - **V6.14 (`0.44.0-v6.14`) — Full S3 Sleep/Wake Recovery, `movntiq` Frame Copy (1.82 ms/frame), Gen9 Hardware Gamma LUT (Night Shift), HDMI 256B EDID/DDC, 2× HiDPI & Governor Overhaul**
   - **S3 Sleep/Wake Full-Stack Recovery (`PascalGPU.kext` `0.44.0-v6.14` + `NMIntelFB.kext` + `mx350-governor`)**:
@@ -138,9 +153,9 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 
 ## Known Limitations — Help Wanted / 当前限制与待优化方向
 
-1. **Pascal GP107 Core Voltage Above 787.5 mV (`GPCCLK > 800 MHz`)**
-   - GDDR5 MCLK already runs at full VBIOS native **P3 `2502 MHz`** (`29.34 GB/s` Metal copy), and 580 PMU NAFLL dynamically scales `GPC2CLK` between **810–1594.7 MHz** at boot Vcore (`787.5 mV`, with the 80-entry NAFLL LUT expanded to `550–1043.75 mV`).
-   - Raising hardware Vcore above `787.5 mV` (`PLM = 0x000000cf` locks CPU L0 writes) via PMU L2 `UNIT_VOLT` `SET_VOLTAGE` (`func=0x02`) requires porting the full `UNIT_PERF` VFE subsystem (9 variables + 150 VBIOS equations) so the PMU's internal voltage-ceiling check passes.
+1. **Core Voltage Relaxation at Intermediate Tiers (`Tier 2/3`)**
+   - Full Vcore scaling (`800–1025 mV`) and `405–1468 MHz` `GPCCLK` boost are now **live and working** via 580 PMU L2 `UNIT_VOLT` (`v6.15`).
+   - Currently `op=4` relaxes Vcore back to `800 mV` when returning to `Tier 0/1` (`GPC2CLK <= 1600 MHz`), so stepping down `Tier 4 -> 3/2` keeps `1025 mV` until load drops further.
 2. **Hardware Video Decode / Encode (VideoToolbox)**
    - Hardware `PS-ptop` inspection on this MX350 (`10de:1c94`) confirms **0 physical NVDEC and 0 physical NVENC** (fused off on silicon), and Intel iGPU runs scanout-only `NMIntelFB` without Apple's VDA stack. Browser/player H.264/HEVC playback cleanly falls back to CPU decoding with `NVMTL_NO_NVDEC=1` / `NVMTL_NO_NVENC=1`.
 3. **Native Framebuffer Fetch (macOS Liquid Glass / Blur)**
