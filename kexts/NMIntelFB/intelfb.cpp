@@ -752,9 +752,9 @@ public:
             return kIOReturnSuccess;
         }
         if (attribute == kIOPowerAttribute) {
-            if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); blSetDisplayPower(true); handleEvent(kIOFBNotifyDidPowerOn);
+            if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); if (!fIsHdmi) blSetDisplayPower(true); handleEvent(kIOFBNotifyDidPowerOn);
                          return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
-            blSetDisplayPower(false);
+            if (!fIsHdmi) blSetDisplayPower(false);
             handleEvent(kIOFBNotifyWillPowerOff);
             IOReturn r = IOFramebuffer::setAttribute(attribute, value);
             return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
@@ -2990,16 +2990,7 @@ int NMIntelFB::hdmiSet(int mode)
             wr(PLANE_CTL(fHdmiPipe), 0u);
             wr(PLANE_SURF(fHdmiPipe), 0u);
             IOSleep(25);
-            // 2. Disable DDI buffer and wait for idle
-            if (port >= 1 && port <= 3) {
-                const uint32_t ddiReg = kDdiBufCtlBase + (uint32_t)port * 0x100u;
-                wr(ddiReg, rd(ddiReg) & ~(1u << 31));
-                for (int i = 0; i < 20; i++) {
-                    if (rd(ddiReg) & (1u << 7)) break;
-                    IODelay(200);
-                }
-            }
-            // 3. Disable Transcoder B & AVI InfoFrame
+            // 2. Disable Transcoder B & AVI InfoFrame BEFORE DDI buffer (Intel Gen9 PRM / i915 order)
             wr(kTvideoDipCtl(fHdmiPipe), 0u);
             wr(TRANSCONF(fHdmiPipe), rd(TRANSCONF(fHdmiPipe)) & ~(1u << 31));
             for (int i = 0; i < 50; i++) {
@@ -3008,6 +2999,15 @@ int NMIntelFB::hdmiSet(int mode)
             }
             wr(kTransDdiFuncCtl(fHdmiPipe), 0u);
             wr(kTransClkSelB, 0u);
+            // 3. Disable DDI buffer and wait for idle
+            if (port >= 1 && port <= 3) {
+                const uint32_t ddiReg = kDdiBufCtlBase + (uint32_t)port * 0x100u;
+                wr(ddiReg, rd(ddiReg) & ~(1u << 31));
+                for (int i = 0; i < 20; i++) {
+                    if (rd(ddiReg) & (1u << 7)) break;
+                    IODelay(200);
+                }
+            }
             // 4. Disable DPLL1 and DDI IO power
             hdmiDisableDpll1(port);
             if (port >= 1 && port <= 3) hdmiPowerWell(port, false);
@@ -3017,8 +3017,8 @@ int NMIntelFB::hdmiSet(int mode)
             wr(kCurBufCfg(fHdmiPipe), 0u);
             fHdmiPort = -1;
             snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "disabled");
-            IFBLOG("hdmi: Pipe %c disabled (Pipe A trans=%08x plane=%08x surf=%08x blc=%08x iirA=%08x)",
-                   'A' + fHdmiPipe, rd(TRANSCONF(fPipe)), rd(PLANE_CTL(fPipe)),
+            IFBLOG("hdmi: Pipe %c disabled (eDP=%08x planeA=%08x surfA=%08x blc=%08x iirA=%08x)",
+                   'A' + fHdmiPipe, rd(kEdpConf), rd(PLANE_CTL(fPipe)),
                    rd(PLANE_SURF(fPipe)), rd(kBlcDuty), rd(0x44408u));
         }
         if (mode == 0) return 0;
