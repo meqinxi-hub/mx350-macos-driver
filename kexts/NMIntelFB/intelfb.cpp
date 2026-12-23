@@ -2516,10 +2516,8 @@ bool NMIntelFB::hdmiPowerWell(int port, bool on)
     const uint32_t ddiReq = 1u << (ddiIdx * 2u + 1u);
     const uint32_t ddiSt  = 1u << (ddiIdx * 2u);
     if (!on) {
+        // Release only the external DDI port IO power; keep PW2 untouched so active Pipe A (eDP) never blanks.
         uint32_t v = rd(kPwrWellCtl2) & ~ddiReq;
-        // Release PW2 request when no external DDI B/C/D power requests remain active
-        if ((v & ((1u << 5) | (1u << 7) | (1u << 9))) == 0u)
-            v &= ~(1u << 31);
         wr(kPwrWellCtl2, v);
         (void)rd(kPwrWellCtl2);
         return true;
@@ -3013,11 +3011,15 @@ int NMIntelFB::hdmiSet(int mode)
             // 4. Disable DPLL1 and DDI IO power
             hdmiDisableDpll1(port);
             if (port >= 1 && port <= 3) hdmiPowerWell(port, false);
-            // 5. Restore Pipe A full DDB
-            hdmiSplitDdb(false);
+            // 5. Clear Pipe B DDB only; keep Pipe A's safe 216-block DDB & WM0 untouched
+            //    so active Pipe A (eDP) never suffers a DDB overlap or LP-WM FIFO underrun on unplug.
+            wr(kPlaneBufCfg(fHdmiPipe), 0u);
+            wr(kCurBufCfg(fHdmiPipe), 0u);
             fHdmiPort = -1;
             snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "disabled");
-            IFBLOG("hdmi: Pipe %c disabled", 'A' + fHdmiPipe);
+            IFBLOG("hdmi: Pipe %c disabled (Pipe A trans=%08x plane=%08x surf=%08x blc=%08x iirA=%08x)",
+                   'A' + fHdmiPipe, rd(TRANSCONF(fPipe)), rd(PLANE_CTL(fPipe)),
+                   rd(PLANE_SURF(fPipe)), rd(kBlcDuty), rd(0x44408u));
         }
         if (mode == 0) return 0;
     }
