@@ -12,6 +12,9 @@
  *   sudo pmu580ctl restore-preos     # Fail-closed restore VBIOS PRE_OS
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <IOKit/IOKitLib.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,17 +37,26 @@ static void usage(const char *p) {
 }
 
 static uint8_t *read_all(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { perror(path); return NULL; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long sz = ftell(f);
-    if (sz <= 0) { fclose(f); return NULL; }
-    rewind(f);
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
-    fclose(f);
-    *out_len = (size_t)sz;
+    static const size_t kMaxFwBytes = 16u * 1024u * 1024u;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) { perror(path); return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > kMaxFwBytes) {
+        fprintf(stderr, "pmu580ctl: invalid firmware file %s (regular file 1..%zu B required)\n", path, kMaxFwBytes);
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, buf + got, sz - got);
+        if (n <= 0) { free(buf); close(fd); return NULL; }
+        got += (size_t)n;
+    }
+    close(fd);
+    *out_len = sz;
     return buf;
 }
 

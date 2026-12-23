@@ -126,7 +126,7 @@ int main(int argc, char **argv) {
 
     uint64_t prevFlips = 0, prevWait = 0, prevChangeNs = now_ns();
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait);
-    int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0;
+    int highTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0;
     double lastFps = 0.0, lastBusyPct = 0.0;
     uint64_t prevMonoSec = now_ns() / 1000000000ull, prevUpSec = uptime_sec();
 
@@ -134,17 +134,18 @@ int main(int argc, char **argv) {
         sleep(1); // 1000 ms poll (matches PG106Accel 2000 ms publishStats cleanly)
         if (g_stop || kill_switch_active()) break;
 
-        // Detect S3 sleep/wake via MONOTONIC_RAW vs UPTIME_RAW divergence (> 5s sleep gap)
+        // Detect S3 sleep/wake via MONOTONIC_RAW vs UPTIME_RAW divergence (>= 2s sleep gap)
         uint64_t curMonoSec = now_ns() / 1000000000ull, curUpSec = uptime_sec();
         if (curMonoSec > prevMonoSec && curUpSec >= prevUpSec) {
             uint64_t dMono = curMonoSec - prevMonoSec;
             uint64_t dUp   = curUpSec - prevUpSec;
-            if (dMono > dUp + 5) {
+            if (dMono >= dUp + 2) {
                 fprintf(stderr, "mx350-governor: S3 wake detected (slept ~%llus), resetting state\n",
                         (unsigned long long)(dMono - dUp));
                 fflush(stderr);
                 curTier = -1;
                 errBackoff = 0;
+                nafllRetryTicks = 0;
                 highTicks = 0;
                 idleTicks = 0;
                 havePrev = false;
@@ -163,11 +164,23 @@ int main(int argc, char **argv) {
             }
         }
 
-        // Do not call VF_CHANGE_INJECT until 580 PMU NAFLL LUT is ready
+        // Do not call VF_CHANGE_INJECT until 580 PMU NAFLL LUT is ready; self-heal after S3 wake if PMU is up
         if (!prop_is_yes(gpu, CFSTR("PS-nafll-lut-ready"))) {
             curTier = -1;
+            if (prop_is_yes(gpu, CFSTR("PS-pmu580-ready"))) {
+                if (nafllRetryTicks <= 0) {
+                    kern_return_t nkr = call_op(conn, 5, 0, out);
+                    fprintf(stderr, "mx350-governor: PS-nafll-lut-ready=No while PMU ready, op=5 (nafll-init) kr=0x%x\n",
+                            (unsigned)nkr);
+                    fflush(stderr);
+                    nafllRetryTicks = 10;
+                } else {
+                    nafllRetryTicks--;
+                }
+            }
             continue;
         }
+        nafllRetryTicks = 0;
         if (errBackoff > 0) {
             errBackoff--;
             continue;
@@ -187,12 +200,14 @@ int main(int argc, char **argv) {
         uint64_t tNow = now_ns();
 
         // Only recompute rates when PG106AccelStats actually advances (or after >2.5s quiet)
+        bool statsUpdated = false;
         double dtSec = (double)(tNow - prevChangeNs) / 1e9;
         if (ok && havePrev && flips >= prevFlips && waitUs >= prevWait) {
             if (flips != prevFlips || waitUs != prevWait) {
                 if (dtSec >= 0.25) {
                     lastFps = (double)(flips - prevFlips) / dtSec;
                     lastBusyPct = (double)(waitUs - prevWait) / (dtSec * 10000.0);
+                    statsUpdated = true;
                 }
                 prevFlips = flips;
                 prevWait = waitUs;
@@ -216,7 +231,7 @@ int main(int argc, char **argv) {
             highTicks = 0;
             if (wantTier > 1) wantTier = 1;
         } else if (lastBusyPct >= 30.0 || lastFps >= 38.0) {
-            highTicks++;
+            if (statsUpdated) highTicks++;
             idleTicks = 0;
             if ((highTicks >= 2 || lastBusyPct >= 55.0) && tempC < 74)
                 wantTier = 2;

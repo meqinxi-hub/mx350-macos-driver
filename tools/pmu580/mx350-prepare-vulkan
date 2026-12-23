@@ -1,8 +1,8 @@
 #!/bin/sh
-# Boot-time firmware staging for MX350 PascalGPU (V6.6d: one-shot guarded PMU-580 ACR-v1).
+# Boot-time firmware staging for MX350 PascalGPU (v6.14: one-shot guarded PMU-580 ACR-v1).
 LOG=/var/log/mx350-vulkan-prepare.log
 exec >>"$LOG" 2>&1
-echo "=== $(date "+%F %T") prepare start (V6.6d) ==="
+echo "=== $(date "+%F %T") prepare start (v6.14) ==="
 i=0
 while [ $i -lt 90 ]; do
     if /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q PascalGPU; then break; fi
