@@ -339,7 +339,8 @@ private:
     int fHeadIdx = 0;             // 0 = built-in eDP (Pipe A), 1 = external HDMI (Pipe B)
     bool fIsHdmi = false;         // true for the second NMIntelFB instance driving Pipe B independently
     int fHdmiPipe = 1;            // Pipe B (0=A, 1=B, 2=C)
-    int fHdmiPort = -1;           // 1=DDI-B, 2=DDI-C, 3=DDI-D
+    int fHdmiPort = -1;
+    int fHdmiDpll = 1;           // 1=DDI-B, 2=DDI-C, 3=DDI-D
     int fHdmiGmbusPin = -1;       // GMBUS pin pair that responded to EDID
     bool fHdmiOn = false;
     bool fHdmiEdidValid = false;
@@ -2459,12 +2460,15 @@ void NMIntelFB::flushCursor()
 namespace {
 constexpr uint32_t kPwrWellCtl2     = 0x45404u;
 constexpr uint32_t kLcpll2Ctl       = 0x46014u;   // DPLL1 enable (bit 31)
+constexpr uint32_t kWrpll1Ctl       = 0x46040u;   // DPLL2 (WRPLL1) enable (bit 31)
 constexpr uint32_t kTransClkSelB    = 0x46144u;   // Pipe B transcoder clock select
 constexpr uint32_t kDdiBufCtlBase   = 0x64000u;   // + port * 0x100
 constexpr uint32_t kDdiBufTransBase = 0x64E00u;   // + port * 0x60 + entry * 8
 constexpr uint32_t kDispioTxBmuCr0  = 0x6C00Cu;
 constexpr uint32_t kDpll1CfgCr1     = 0x6C040u;
 constexpr uint32_t kDpll1CfgCr2     = 0x6C044u;
+constexpr uint32_t kDpll2CfgCr1     = 0x6C048u;
+constexpr uint32_t kDpll2CfgCr2     = 0x6C04Cu;
 constexpr uint32_t kDpllCtrl1       = 0x6C058u;
 constexpr uint32_t kDpllCtrl2       = 0x6C05Cu;
 constexpr uint32_t kDpllStatus      = 0x6C060u;
@@ -2840,54 +2844,72 @@ bool NMIntelFB::hdmiProgramDpll1(int port, uint32_t pclkKhz)
         snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "WRPLL calc failed for %u kHz", pclkKhz);
         return false;
     }
-    // Disable DPLL1 before reprogramming
-    wr(kLcpll2Ctl, rd(kLcpll2Ctl) & ~(1u << 31));
-    (void)rd(kLcpll2Ctl);
+    // Check which DPLL internal eDP (DDI-A) uses; if DPLL1, allocate independent DPLL2 (WRPLL1) for HDMI.
+    const uint32_t c2Init = rd(kDpllCtrl2);
+    const uint32_t ddiASel = (c2Init & 1u) ? ((c2Init >> 1) & 3u) : 0u;
+    const int dpll = (ddiASel == 1u) ? 2 : 1;
+    fHdmiDpll = dpll;
+    const uint32_t enableReg  = (dpll == 2) ? kWrpll1Ctl   : kLcpll2Ctl;
+    const uint32_t cfgCr1Reg  = (dpll == 2) ? kDpll2CfgCr1 : kDpll1CfgCr1;
+    const uint32_t cfgCr2Reg  = (dpll == 2) ? kDpll2CfgCr2 : kDpll1CfgCr2;
+    const uint32_t ctrl1Shift = (uint32_t)dpll * 6u;         // DPLL1: 6, DPLL2: 12
+    const uint32_t lockBit    = 1u << ((uint32_t)dpll * 8u); // DPLL1: bit 8, DPLL2: bit 16
+
+    // Disable target HDMI DPLL before reprogramming (never touches eDP DPLL)
+    wr(enableReg, rd(enableReg) & ~(1u << 31));
+    (void)rd(enableReg);
     IODelay(500);
 
-    // Program DPLL_CTRL1 for DPLL1: OVERRIDE(1) | HDMI_MODE(1), preserving DPLL0 [5:0]
+    // Program DPLL_CTRL1 for target DPLL: OVERRIDE(1) | HDMI_MODE(1), preserving all other DPLLs
     uint32_t c1 = rd(kDpllCtrl1);
-    c1 &= ~(0x3Fu << 6);
-    c1 |= (1u << 6) | (1u << 11);
+    c1 &= ~(0x3Fu << ctrl1Shift);
+    c1 |= (1u << ctrl1Shift) | (1u << (ctrl1Shift + 5u));
     wr(kDpllCtrl1, c1);
-    wr(kDpll1CfgCr1, cr1);
-    wr(kDpll1CfgCr2, cr2);
-    (void)rd(kDpll1CfgCr2);
+    wr(cfgCr1Reg, cr1);
+    wr(cfgCr2Reg, cr2);
+    (void)rd(cfgCr2Reg);
 
-    // Enable DPLL1 and wait for lock (DPLL_STATUS bit 8)
-    wr(kLcpll2Ctl, rd(kLcpll2Ctl) | (1u << 31));
-    (void)rd(kLcpll2Ctl);
+    // Enable target DPLL and wait for lock
+    wr(enableReg, rd(enableReg) | (1u << 31));
+    (void)rd(enableReg);
     bool locked = false;
     for (int i = 0; i < 50; i++) {
-        if (rd(kDpllStatus) & (1u << 8)) { locked = true; break; }
+        if (rd(kDpllStatus) & lockBit) { locked = true; break; }
         IODelay(200);
     }
     if (!locked) {
-        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "DPLL1 lock timeout (status=0x%08x)", rd(kDpllStatus));
+        snprintf(fHdmiLastErr, sizeof fHdmiLastErr, "DPLL%d lock timeout (status=0x%08x)", dpll, rd(kDpllStatus));
         return false;
     }
 
-    // Route DPLL1 to DDI port and ungate clock (DPLL_CTRL2)
+    // Route target DPLL to DDI port and ungate clock (DPLL_CTRL2)
     uint32_t c2 = rd(kDpllCtrl2);
     c2 &= ~(0x7u << (3 * port));
-    c2 |= (1u << (3 * port + 1)) | (1u << (3 * port));   // DDI_CLK_SEL=DPLL1(1) | OVERRIDE
-    c2 &= ~(1u << (15 + port));                          // clear DDI_CLK_OFF(port)
+    c2 |= ((uint32_t)dpll << (3 * port + 1)) | (1u << (3 * port)); // DDI_CLK_SEL=dpll | OVERRIDE
+    c2 &= ~(1u << (15 + port));                                    // clear DDI_CLK_OFF(port)
     wr(kDpllCtrl2, c2);
     (void)rd(kDpllCtrl2);
+    IFBLOG("hdmi: DPLL%d locked for DDI-%c (ddiASel=%u, status=0x%08x, c2=0x%08x)",
+           dpll, 'A' + port, ddiASel, rd(kDpllStatus), rd(kDpllCtrl2));
     return true;
 }
 
 void NMIntelFB::hdmiDisableDpll1(int port)
 {
     if (!fRegs) return;
+    const uint32_t c2Init = rd(kDpllCtrl2);
+    const uint32_t ddiASel = (c2Init & 1u) ? ((c2Init >> 1) & 3u) : 0u;
     if (port >= 1 && port <= 3) {
-        uint32_t c2 = rd(kDpllCtrl2);
-        c2 |= (1u << (15 + port));   // gate DDI clock
+        uint32_t c2 = c2Init | (1u << (15 + port));   // gate external DDI port clock
         wr(kDpllCtrl2, c2);
         (void)rd(kDpllCtrl2);
     }
-    wr(kLcpll2Ctl, rd(kLcpll2Ctl) & ~(1u << 31));
-    (void)rd(kLcpll2Ctl);
+    // Only disable the HDMI DPLL if it is NOT shared with internal eDP (DDI-A)
+    if ((uint32_t)fHdmiDpll != ddiASel) {
+        const uint32_t enableReg = (fHdmiDpll == 2) ? kWrpll1Ctl : kLcpll2Ctl;
+        wr(enableReg, rd(enableReg) & ~(1u << 31));
+        (void)rd(enableReg);
+    }
 }
 
 void NMIntelFB::hdmiSplitDdb(bool split)
@@ -3027,8 +3049,9 @@ int NMIntelFB::hdmiSet(int mode)
                     IODelay(200);
                 }
             }
-            // 4. Keep DPLL1 and DDI IO power well intact on unplug (only Pipe B / Transcoder B / DDI-B buf disabled)
-            //    to avoid disturbing shared Comet Lake-U eDP clock/power rails.
+            // 4. Disable HDMI-only DPLL (guarded against DDI-A clock) and external DDI port IO power
+            hdmiDisableDpll1(port);
+            if (port >= 1 && port <= 3) hdmiPowerWell(port, false);
             // 5. Clear Pipe B DDB only; keep Pipe A's safe 216-block DDB & WM0 untouched
             //    so active Pipe A (eDP) never suffers a DDB overlap or LP-WM FIFO underrun on unplug.
             wr(kPlaneBufCfg(fHdmiPipe), 0u);
