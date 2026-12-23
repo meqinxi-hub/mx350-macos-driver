@@ -2550,59 +2550,90 @@ bool NMIntelFB::hdmiPowerWell(int port, bool on)
 bool NMIntelFB::hdmiGmbusReadEdid(int pin, uint8_t out[128])
 {
     if (!fRegs || pin < 1 || pin > 15) return false;
-    // Acquire GMBUS_INUSE semaphore if held, and reset controller cleanly
-    wr(kGmbus1, kGmbusSwClrInt);
-    (void)rd(kGmbus1);
-    wr(kGmbus1, 0u);
-    wr(kGmbus0, 0u);
-    wr(kGmbus4, 0u);
-    wr(kGmbus5, 0u);
-    (void)rd(kGmbus2);
-    IODelay(100);
-
-    // Select pin pair at 100 kHz standard rate (bits [3:0] on CNP/CMP)
-    wr(kGmbus0, (uint32_t)(pin & 0xFu));
-    (void)rd(kGmbus0);
-
-    // Single-transaction indexed EDID read (matches Linux i915 gmbus_xfer_read_chunk):
-    //   START + write 0x50 + index byte 0x00 + REPEATED START + read 128 bytes + STOP
-    wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
-                (128u << 16) | (0x00u << 8) | (0x50u << 1) | 1u);
-    for (unsigned off = 0; off < 128; off += 4) {
-        bool ok = false;
-        uint32_t st = 0;
-        for (int i = 0; i < 100; i++) {
-            st = rd(kGmbus2);
-            if (st & kGmbusSatoer) { ok = false; break; }
-            if (st & kGmbusHwRdy) { ok = true; break; }
-            IODelay(200);
-        }
-        if (!ok) {
-            if (pin == 1) IFBLOG("hdmi: GMBUS pin 1 fail at off=%u st=0x%08x", off, st);
-            wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
-            wr(kGmbus1, 0u); wr(kGmbus0, 0u);
-            wr(kGmbus2, kGmbusInUse);
-            return false;
-        }
-        uint32_t w = rd(kGmbus3);
-        out[off + 0] = (uint8_t)(w & 0xFFu);
-        out[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
-        out[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
-        out[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
-    }
-    for (int i = 0; i < 50; i++) {
-        if (!(rd(kGmbus2) & kGmbusActive)) break;
-        IODelay(100);
-    }
-    wr(kGmbus0, 0u);
-    wr(kGmbus2, kGmbusInUse);
-
-    // Validate EDID 1.x header & checksum
     static const uint8_t kHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
-    if (memcmp(out, kHdr, 8) != 0) return false;
-    uint8_t sum = 0;
-    for (unsigned i = 0; i < 128; i++) sum += out[i];
-    return sum == 0;
+    // Try 100 kHz (rate=0) first, then 50 kHz (rate=1<<8) for monitors/cables that NACK at 100 kHz.
+    // On each rate, try indexed read first, then 2-step standard I2C (write offset 0x00 + WAIT, then read 128B + STOP).
+    static const uint32_t kRates[2] = { 0u, (1u << 8) };
+    for (int ri = 0; ri < 2; ri++) {
+        for (int mode = 0; mode < 2; mode++) {
+            // Reset GMBUS controller cleanly and release stale INUSE
+            wr(kGmbus1, kGmbusSwClrInt);
+            (void)rd(kGmbus1);
+            wr(kGmbus1, 0u);
+            wr(kGmbus0, 0u);
+            wr(kGmbus4, 0u);
+            wr(kGmbus5, 0u);
+            wr(kGmbus2, kGmbusInUse);
+            (void)rd(kGmbus2);
+            IODelay(100);
+
+            wr(kGmbus0, kRates[ri] | (uint32_t)(pin & 0xFu));
+            (void)rd(kGmbus0);
+
+            bool xferOk = true;
+            if (mode == 0) {
+                // Single-transaction indexed EDID read: START + 0x50 + offset 0x00 + Sr + read 128B + STOP
+                wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
+                            (128u << 16) | (0x00u << 8) | (0x50u << 1) | 1u);
+            } else {
+                // 2-step I2C EDID read: write offset 0x00 with CYCLE_WAIT, then read 128B with CYCLE_STOP
+                wr(kGmbus3, 0x00u);
+                wr(kGmbus1, kGmbusSwRdy | kGmbusCycleWait | (1u << 16) | (0x50u << 1));
+                bool wOk = false;
+                for (int i = 0; i < 100; i++) {
+                    uint32_t st = rd(kGmbus2);
+                    if (st & kGmbusSatoer) { wOk = false; break; }
+                    if (st & (kGmbusHwWait | kGmbusHwRdy)) { wOk = true; break; }
+                    IODelay(200);
+                }
+                if (!wOk) {
+                    xferOk = false;
+                } else {
+                    wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | (128u << 16) | (0x50u << 1) | 1u);
+                }
+            }
+
+            if (xferOk) {
+                for (unsigned off = 0; off < 128; off += 4) {
+                    bool ok = false;
+                    uint32_t st = 0;
+                    for (int i = 0; i < 100; i++) {
+                        st = rd(kGmbus2);
+                        if (st & kGmbusSatoer) { ok = false; break; }
+                        if (st & kGmbusHwRdy) { ok = true; break; }
+                        IODelay(200);
+                    }
+                    if (!ok) {
+                        if (pin == 1 && ri == 1 && mode == 1)
+                            IFBLOG("hdmi: GMBUS pin 1 fail (50kHz 2-step) at off=%u st=0x%08x", off, st);
+                        xferOk = false;
+                        break;
+                    }
+                    uint32_t w = rd(kGmbus3);
+                    out[off + 0] = (uint8_t)(w & 0xFFu);
+                    out[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
+                    out[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
+                    out[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
+                }
+            }
+
+            for (int i = 0; i < 50; i++) {
+                if (!(rd(kGmbus2) & kGmbusActive)) break;
+                IODelay(100);
+            }
+            wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
+            wr(kGmbus1, 0u);
+            wr(kGmbus0, 0u);
+            wr(kGmbus2, kGmbusInUse);
+
+            if (xferOk && memcmp(out, kHdr, 8) == 0) {
+                uint8_t sum = 0;
+                for (unsigned i = 0; i < 128; i++) sum += out[i];
+                if (sum == 0) return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
@@ -2610,7 +2641,7 @@ bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
     // Comet Lake PCH-LP (0x0284, CNP/CMP) GMBUS pin mapping:
     //   pin 1 = DDI-B, pin 2 = DDI-C, pin 4 = DDI-D; pin 5 = DDI-B (SPT/KBP fallback)
     struct Cand { int port; int pin; };
-    static const Cand kCands[] = { {1, 1}, {2, 2}, {3, 4}, {1, 5} };
+    static const Cand kCands[] = { {1, 1}, {2, 2}, {3, 4}, {1, 5}, {1, 2}, {2, 3}, {1, 3} };
 
     fHdmiEdidValid = false;
     bzero(fHdmiName, sizeof fHdmiName);

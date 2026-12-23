@@ -6506,6 +6506,7 @@ const char *PascalGPU::pmu580AcrBootstrapGr() {
         }
     }
     strK("fecs", "pmu-boot", "BOOTSTRAP_FALCON FECS+GPCCS ok");
+    setProperty("PS-pmu580-rpc-diag", "ok (fallback BOOTSTRAP_FALCON)");
     return nullptr;
 }
 
