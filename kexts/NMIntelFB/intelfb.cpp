@@ -927,6 +927,7 @@ static NMIntelFB::HdmiTiming gIfbHdmiTim = {};
 static int gIfbHdmiPipeShared = 1;
 static volatile bool gIfbHdmiOwnedByHead1 = false;
 static volatile bool gIfbHdmiNubPublished = false;
+static volatile bool gIfbHead1Ready = false;
 static void ifb_publish_hdmi_nub(IOService *head0);
 static void ifb_agdc_register(bool on);
 static void ifb_agdc_up(void *, wait_result_t);
@@ -1206,6 +1207,7 @@ bool NMIntelFB::startReal(IOService *provider)
                 }
             }
             setProperty("NMIntelFBAGDCUp", gIfbAgdcState == 1 ? kOSBooleanTrue : kOSBooleanFalse);
+            gIfbHead1Ready = true;
             IFBLOG("hdmi-head1: external HDMI display published (%ux%u, ramMode=%d, live=%d, owned=%d)",
                    fWidth, fHeight, rm, gIfbHdmiLive ? 1 : 0, gIfbHdmiOwnedByHead1 ? 1 : 0);
         }
@@ -1222,6 +1224,7 @@ bool NMIntelFB::startReal(IOService *provider)
         IFBLOG("K5 timing: pclk %u %ux%u h %u-%u/%u v %u-%u/%u %u mHz%s", k5[1], fWidth, fHeight, fHSS, fHSE, fHT, fVSS, fVSE, fVT,
                k5[10], bad ? " - REJECTED by nvk5_timing_bad" : "");
         ifb_agdc_register(true);
+        bool launchAgdc = false;
         if (PE_parse_boot_argn("pga_panel", nullptr, 0)) {
             uint32_t stage = 1;
             PE_parse_boot_argn("pga_stage", &stage, sizeof(stage));
@@ -1229,15 +1232,20 @@ bool NMIntelFB::startReal(IOService *provider)
             setProperty("NMIntelFBAGDCUp", kOSBooleanFalse);
             if (stage >= 2 && gIfbAgdcState == 0) {
                 gIfbAgdcState = 2;
-                thread_t agdcThread = nullptr;
-                if (kernel_thread_start(ifb_agdc_auto, nullptr, &agdcThread) == KERN_SUCCESS)
-                    thread_deallocate(agdcThread);
-                else
-                    gIfbAgdcState = -5;
+                launchAgdc = true;
             }
         }
+        ifb_ram_register(this);
+        if (launchAgdc) {
+            thread_t agdcThread = nullptr;
+            if (kernel_thread_start(ifb_agdc_auto, nullptr, &agdcThread) == KERN_SUCCESS)
+                thread_deallocate(agdcThread);
+            else
+                gIfbAgdcState = -5;
+        }
+    } else {
+        ifb_ram_register(this);
     }
-    ifb_ram_register(this);
     IFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
     return true;
 }
@@ -1254,7 +1262,7 @@ void NMIntelFB::stop(IOService *provider)
     while (fVblRunning) IOSleep(5);
     while (fHdmiPollRunning) IOSleep(10);
     if (gIfbNubFB == this) { ifb_agdc_register(false); gIfbNubFB = nullptr; gIfbNubFBs[0] = nullptr; }
-    if (fIsHdmi && gIfbNubFBs[1] == this) { gIfbHdmiOwnedByHead1 = false; gIfbNubFBs[1] = nullptr; }
+    if (fIsHdmi && gIfbNubFBs[1] == this) { gIfbHdmiOwnedByHead1 = false; gIfbHead1Ready = false; gIfbNubFBs[1] = nullptr; }
     if (gIfbRamFB == this) ifb_ram_register(nullptr);
     if (!fIsHdmi) hdmiSet(0);
     curFree();
@@ -1704,10 +1712,12 @@ IOReturn NMIntelFBAGDC::vendor_doDeviceAttribute(unsigned int cmd, unsigned long
 
 static void ifb_agdc_auto(void *, wait_result_t)
 {
-    // Wait briefly for head 0's hdmiSet(1) + optional head 1 PascalDisplayHDMI nub to start before publishing AGDC.
-    IOSleep(500);
+    // Head 0's ifb_ram_register() (including hdmiSet(1) + ifb_publish_hdmi_nub()) has already completed.
+    // Wait for head 1's NMIntelFB::startReal() to finish (up to 5 s) so AGDC always comes up with heads=2.
     if (gIfbHdmiNubPublished) {
-        for (int i = 0; i < 30 && !gIfbNubFBs[1]; i++) IOSleep(100);
+        for (int i = 0; i < 50 && (!gIfbNubFBs[1] || !gIfbHead1Ready); i++) IOSleep(100);
+    } else {
+        IOSleep(200);
     }
     ifb_agdc_up(nullptr, 0);
 }
