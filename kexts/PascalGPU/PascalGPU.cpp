@@ -595,6 +595,8 @@ private:
     bool fNvMayUse = false;
     struct NvQuar { IOBufferMemoryDescriptor *md; IODMACommand *dma; };
     NvQuar fNvQuar[64] = {};
+    struct NvVramQuar { uint32_t start; uint32_t chunks; };
+    NvVramQuar fNvVramQuar[64] = {};
     void nvRelease(uint32_t slot, bool safe);
     void nvDrainQuar();
     bool nvTables();
@@ -4679,7 +4681,19 @@ void PascalGPU::nvRelease(uint32_t i, bool safe) {
     NvBo &b = fNvBo[i];
     if (!b.used) return;
     if (b.isVram) {
-        if (safe || !fNvMayUse || !b.bound) nvVramFree(b.vramStart, b.vramChunks);
+        if (safe || !fNvMayUse || !b.bound) {
+            nvVramFree(b.vramStart, b.vramChunks);
+        } else {
+            bool parked = false;
+            for (uint32_t q = 0; q < 64 && !parked; q++) {
+                if (!fNvVramQuar[q].chunks) {
+                    fNvVramQuar[q] = { b.vramStart, b.vramChunks };
+                    parked = true;
+                }
+            }
+            if (!parked) PSLOG("nv: VRAM quarantine full, %u chunks at %u leaked", b.vramChunks, b.vramStart);
+            strK("nv", "quarantine", "Yes");
+        }
         const uint64_t bytes = (uint64_t)b.vramChunks * kNvVramChunk;
         if (fNvVramTotal >= bytes) fNvVramTotal -= bytes;
         if (fNvVramBoCount > 0) fNvVramBoCount--;
@@ -4705,10 +4719,16 @@ void PascalGPU::nvRelease(uint32_t i, bool safe) {
 void PascalGPU::nvDrainQuar() {
     for (uint32_t q = 0; q < 64; q++) {
         NvQuar &x = fNvQuar[q];
-        if (!x.md) continue;
-        if (x.dma) { x.dma->clearMemoryDescriptor(); OSSafeReleaseNULL(x.dma); }
-        x.md->complete();
-        OSSafeReleaseNULL(x.md);
+        if (x.md) {
+            if (x.dma) { x.dma->clearMemoryDescriptor(); OSSafeReleaseNULL(x.dma); }
+            x.md->complete();
+            OSSafeReleaseNULL(x.md);
+        }
+        NvVramQuar &v = fNvVramQuar[q];
+        if (v.chunks) {
+            nvVramFree(v.start, v.chunks);
+            v.start = 0; v.chunks = 0;
+        }
     }
 }
 
@@ -5664,7 +5684,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.14");
+    setProperty("PS-version", "0.44.0-v6.16");
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
@@ -6619,12 +6639,18 @@ IOReturn PascalGPU::pmu580Op(uint32_t op, uint32_t arg, uint64_t out[4]) {
             pmu580_vf_change_inject_init(&inj, arg);
             uint8_t st = 0xff;
             r = pmu580Rpc(1, PMU580_UNIT_CLK, PMU580_CLK_RPC_VF_CHANGE_INJECT, 0x1bu, &inj, sizeof(inj), true, &st);
-            // V6.13: If frequency dropped back to <=1600 MHz (GPCCLK <=800 MHz) and Vcore is elevated, relax Vcore to 800 mV
-            if (r == kIOReturnSuccess && st == 0 && arg <= 1600000u) {
-                uint32_t nowUv = pmu580ReadVcoreUv();
-                if (nowUv > 825000u) {
-                    uint32_t relaxedUv = nowUv;
-                    (void)pmu580SetVcoreUv(800000u, &relaxedUv);
+            // V6.16: After frequency drops cleanly, step Vcore down to matching tier (if down-volt fails, keep higher Vcore safely)
+            if (r == kIOReturnSuccess && st == 0) {
+                uint32_t relaxUv = 0u;
+                if (arg <= 1600000u)      relaxUv = 800000u;
+                else if (arg <= 2200000u) relaxUv = 900000u;
+                else if (arg <= 2600000u) relaxUv = 975000u;
+                if (relaxUv > 0u) {
+                    uint32_t nowUv = pmu580ReadVcoreUv();
+                    if (nowUv > relaxUv + 25000u) {
+                        uint32_t relaxedUv = nowUv;
+                        (void)pmu580SetVcoreUv(relaxUv, &relaxedUv);
+                    }
                 }
             }
             out[0] = (r == kIOReturnSuccess) ? 1u : 0u;

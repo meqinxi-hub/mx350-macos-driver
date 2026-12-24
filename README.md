@@ -12,7 +12,20 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.15`) / 最新进展
+## Latest Milestone (`v6.16`) / 最新进展
+
+- **V6.16 (`0.44.0-v6.16`) — Sandboxed App Metal Fix (Apple Maps / WebKit / App Store), 5 Upstream NVMTL Rendering Fixes, VRAM Quarantine & Dual-Head Governor**
+  - **Sandboxed App Vulkan ICD Fix (`libSPIRV-Tools.dylib` + `libvulkan_nouveau.dylib`, `config/nvmtl-allow.txt`)**:
+    - Fixed `@rpath/libc++.1.dylib` → `/usr/lib/libc++.1.dylib` in `libSPIRV-Tools.dylib` and stripped build-machine `/Users/...` `LC_RPATH` from `libvulkan_nouveau.dylib`, eliminating macOS App Sandbox `open()` denials that caused Apple Maps and other sandboxed apps to silently fall back to black canvases. Added `Maps` to `config/nvmtl-allow.txt`.
+  - **Upstream NVMTL Rendering & Shader Fixes (`patches/nvmtl-v6.16-upstream-render-fixes.patch`)**:
+    - Cherry-picked `#756` (tiled texture mip copy), `#757` (render-target barrier pass split/resume), `#764` (sandbox-writable `TemporaryItems` shader cache probe), `#775` (shared concurrent function-constant misses), and `#762` (Firefox/Gecko `libmozglue` guard) from `nullmoth/nvidia-macos-driver`.
+  - **VRAM Quarantine & Safe Mid-Tier Vcore Step-Down (`kexts/PascalGPU/PascalGPU.cpp`)**:
+    - Added `fNvVramQuar[64]` quarantine for unsafe VRAM BO releases in `nvRelease()`, reclaimed in `nvDrainQuar()` on `resetGpu()`; added safe post-downclock Vcore step-down (`<= 1600 -> 800 mV`, `<= 2200 -> 900 mV`, `<= 2600 -> 975 mV`); synced `PS-version = "0.44.0-v6.16"` and `tools/pmu580/pmu580ctl.c` ceiling (`2936250 kHz`).
+  - **Dual-Head Normalized Governor (`tools/pmu580/mx350-governor.c`)**:
+    - Normalized FPS and busy% by active display heads (`frames_h0`/`frames_h1`) and added bidirectional hysteresis (`>= 4s` minimum downstep dwell, immediate thermal caps).
+  - See [docs/v6.16-render-sandbox-vram-governor.md](docs/v6.16-render-sandbox-vram-governor.md) for full details and live verification.
+
+### Previous V6.15 Milestone
 
 - **V6.15 — 580 PMU L2 `UNIT_VOLT` Vcore Unlock (`405–1468 MHz` GPCCLK Boost), 5-Tier Auto Governor, Independent HDMI `DPLL2` & Compositor Fix**
   - **Core Voltage & Clock Unlock (`PascalGPU.kext` `0.44.0`, `0ef5e49`)**:

@@ -30,6 +30,7 @@ com.apple.WebKit.GPU
 Terminal
 Activity Monitor
 Preview
+Maps
 QuickTime Player
 System Settings
 System Information

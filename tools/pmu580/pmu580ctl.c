@@ -8,7 +8,7 @@
  *   sudo pmu580ctl boot              # Boot PMU 580 LS RTOS (T3)
  *   sudo pmu580ctl init-wpr          # Send ACR INIT_WPR_REGION RPC (T4a)
  *   sudo pmu580ctl nafll-init        # Upload VOLT/CLK board objects & verify LUT (T6)
- *   sudo pmu580ctl lock <gpc2_khz>   # VF_CHANGE_INJECT (600000..1468125 kHz) (T7/T8)
+ *   sudo pmu580ctl lock <gpc2_khz>   # VF_CHANGE_INJECT (600000..2936250 kHz) (T7/T8)
  *   sudo pmu580ctl restore-preos     # Fail-closed restore VBIOS PRE_OS
  */
 #include <errno.h>

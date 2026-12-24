@@ -1,0 +1,381 @@
+commit 6582cbb0e749297775e07f7e2e5d675e29a35ce1
+Author: Lamaaar <64546635+Lamaaar@users.noreply.github.com>
+Date:   Tue Dec 15 00:30:59 2026 +0100
+
+    plugin: fill the mip levels of a copied tiled texture
+    
+    newTiledTextureWithDescriptor: falls back to a copied texture when the linear
+    view is refused, which a mipmapped one always is. Only level 0 is in the
+    buffer, and replaceRegion fills the smaller levels for 8-bit formats only.
+    
+    WindowServer wraps app icons this way as RGBA16Float with 8 levels. Spotlight
+    draws them smaller than level 0, so it sampled empty levels and the icons were
+    invisible. The smaller levels are now made from level 0 for the half-float and
+    10-bit formats as well.
+    
+    Signed-off-by: Lamaaar <64546635+Lamaaar@users.noreply.github.com>
+
+ plugin/NVMTLObjects.m         |  13 ++++++
+ tools/test_tiled_copy_mips.py | 106 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 119 insertions(+)
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 2b39377..7dbf324 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1044,6 +1044,13 @@ static void nvmtl_bpark_put(NVMTLBuffer *b, nvk_image *img, const uint32_t *key)
+           st ? "read/write" : "read", (unsigned long)offset, (__bridge void *)t);
+     return t;
+ }
++// Formats a linear blit can filter that nvmtl_mip_autofill, which averages 8-bit channels on the CPU, leaves out.
++static BOOL nvmtl_mips_after_copy(MTLPixelFormat f) {
++    switch (f) {
++        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
++        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: return YES;
++        default: return NO; }
++}
+ @implementation NVMTLBuffer
+ @dynamic sparseBufferTier;
+ - (IOSurfaceRef)iosurface { return NULL; }
+@@ -1058,6 +1065,12 @@ - (IOSurfaceRef)iosurface { return NULL; }
+     MTLTextureDescriptor *cd = [d copy]; cd.storageMode = MTLStorageModeShared;
+     id<MTLTexture> c = [[self device] newTextureWithDescriptor:cd];
+     if (c) [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
++    // The buffer holds level 0 only. replaceRegion fills the smaller levels for 8-bit formats (nvmtl_mip_autofill); the wider
++    // ones are made here, or a minified draw samples empty levels: WindowServer wraps app icons as mipmapped RGBA16Float.
++    if (c && d.mipmapLevelCount > 1 && nvmtl_mips_after_copy(d.pixelFormat)) {
++        NVMTLTexture *t = (NVMTLTexture *)c;
++        if (nvmtl_vk_image_gen_mipmaps(t->_q, [t nvi])) nvlog("newTiledTextureWithDescriptor: mip levels of the %lux%lu copy FAILED", (unsigned long)d.width, (unsigned long)d.height);
++    }
+     { static int said; if (!said++) nvlog("newTiledTextureWithDescriptor: linear view refused -> copied texture (%lux%lu bpr %lu; said once)",
+                                           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
+     return c;
+commit 6897a2ee564398cb3acd93b08787bb886a5085a9
+Author: Lamaaar <64546635+Lamaaar@users.noreply.github.com>
+Date:   Tue Dec 15 01:02:03 2026 +0100
+
+    plugin: end the pass at a barrier on its own render targets
+    
+    macOS 26's icon renderer draws into a target, calls
+    memoryBarrierWithScope: for render targets, then samples that target in
+    the same pass. The plugin recorded a pipeline barrier inside the Vulkan
+    render pass, which the pass does not declare, and the read returned what
+    the pooled target held before the pass. One app's icon showed inside the
+    next one's: Photos' petals in Freeform and App Store, red streaks in
+    Photo Booth.
+    
+    Such a barrier now ends the pass and resumes it with every attachment
+    loaded, through the restart the hazard model already uses. This covers
+    the render-target scope, textureBarrier, and a resource barrier that
+    names an attachment. Other barriers are unchanged.
+    
+    Tested on an RTX 5080, macOS 26.7.1, by rendering the icons in
+    /System/Applications in one process and comparing each with the same
+    icon rendered first. After Photos, 14.43% of Freeform's pixels and 2.64%
+    of App Store's were wrong before, none after. Automator, Chess, Games,
+    Photo Booth and Reminders also come out clean.
+    
+    Signed-off-by: Lamaaar <64546635+Lamaaar@users.noreply.github.com>
+
+ plugin/NVMTLObjects.m        |  24 +++++++--
+ tools/test_target_barrier.py | 116 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 137 insertions(+), 3 deletions(-)
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 2b39377..3260a9c 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -5110,7 +5110,14 @@ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUI
+ - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
+ - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { (void)st; nvmtl_use_heap(_cb, h); }
+ - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
+-- (void)textureBarrier { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
++// A barrier on the pass's own render targets: later draws sample what the clear and the earlier draws wrote. Vulkan allows
++// only the barriers a render pass declares for itself, and ours declares none for a sampled read of an attachment: the
++// read could return what the target held before the pass. So the pass ends and resumes with every attachment loaded.
++- (void)nvmtlBarrierOnTargets:(BOOL)targets {
++    if (targets && _begun) { [self nvmtlHzRestart:NO]; return; }
++    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
++}
++- (void)textureBarrier { [self nvmtlBarrierOnTargets:YES]; }
+ - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
+ - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
+     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
+@@ -5118,8 +5125,19 @@ - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
+     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
+     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+ }
+-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
++- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
++    [self nvmtlBarrierOnTargets:(scope & MTLBarrierScopeRenderTargets) != 0];
++}
++- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
++    BOOL targets = NO;
++    for (NSUInteger i = 0; i < n && !targets; i++) {
++        if (![(id)r[i] isKindOfClass:[NVMTLTexture class]]) continue;
++        nvk_image *img = [(NVMTLTexture *)r[i] nvi];
++        targets = img == _pass.ds;
++        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k];
++    }
++    [self nvmtlBarrierOnTargets:targets];
++}
+ - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
+     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
+     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
+commit 1a173a855605d457999cf0388d988b9ee658fd5d
+Author: Nishimiya404 <357527795+Nishimiya404@users.noreply.github.com>
+Date:   Wed Dec 16 00:50:47 2026 +0100
+
+    plugin: cache shaders in sandbox-writable temp folders
+    
+    Chromium's GPU sandbox refuses writes to the shared cache, the user cache and the process temp folder. Its AIR/SPIR-V cache and Mesa shader cache therefore stayed disabled, so every browser start and new tab translated and compiled shaders again on the CPU. Try the sandbox-writable TemporaryItems folder for those caches, and choose the Mesa cache folder with a real write probe.
+    
+    Signed-off-by: Nishimiya404 <357527795+Nishimiya404@users.noreply.github.com>
+
+ plugin/NVMTLLibraryLoad.m |  6 ++++++
+ plugin/nvmtl_vk.c         | 29 +++++++++++++++++++++--------
+ 2 files changed, 27 insertions(+), 8 deletions(-)
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 8dbba01..4a8675d 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -228,6 +228,9 @@ static int nvmtl_xlate_ready(void) {
+             [c addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/aircache"]];
+         }
+         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/aircache"];
++        // Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
++        NSString *tmpitems = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/aircache"];
++        [c addObject:tmpitems];
+         [c addObject:tmp];
+         for (NSString *d in c) if (nvmtl_dir_writable(d)) { dir = d; return; }
+         dir = tmp;   // nothing takes a write: the stores fail and are counted, as before
+@@ -251,6 +254,7 @@ static int nvmtl_xlate_ready(void) {
+             [c addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/failed-air"]];
+             [c addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/failed-air"]];
+         }
++        [c addObject:[[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/failed-air"]];
+         for (NSString *d in c) if (nvmtl_dir_writable(d)) { dir = d; return; }
+     });
+     return dir;
+@@ -514,6 +518,7 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+     dispatch_once(&once, ^{
+         NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
+         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
++        NSString *tmpitems = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/spvcache"];   // the folder Chromium's GPU sandbox allows
+         // WindowServer's sandbox allows writes only inside its own named folders (…/C/WindowServer, …/T/WindowServer):
+         // both folders above refused it, so it translated every CoreAnimation shader again on each boot (N-89, Tahoe).
+         NSString *own = nil;
+@@ -521,6 +526,7 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+           if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/spvcache"]; }
+         if (nvmtl_dir_writable(beside)) { dir = beside; nvlog("spvcache: caching in %s", beside.UTF8String); }
+         else if (nvmtl_dir_writable(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
++        else if (nvmtl_dir_writable(tmpitems)) { dir = tmpitems; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmpitems.UTF8String); }
+         else if (nvmtl_dir_writable(tmp)) { dir = tmp; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmp.UTF8String); }
+         else nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp.UTF8String);
+     });
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 393654c..c5baeda 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1098,20 +1098,33 @@ static int nvmtl_vk_initialize(void)
+     // not write it ("Failed to create ... for shader cache (Permission denied) --- disabling": NAK recompiled every
+     // start). One this process cannot use is dropped, and the rules below choose again.
+     { const char *mc = getenv("MESA_SHADER_CACHE_DIR");
+-      if (mc && *mc && access(mc, W_OK) != 0 && mkdir(mc, 0700) != 0) {
++      if (mc && *mc && !nvmtl_dir_writable([NSString stringWithUTF8String:mc])) {
+           nvlog("vk: %s inherited MESA_SHADER_CACHE_DIR=%s, which it cannot write - choosing its own", getprogname(), mc);
+           unsetenv("MESA_SHADER_CACHE_DIR"); } }
+     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
+         const char *home = getenv("HOME");
+-        if (!home || access(home, W_OK) != 0) {
+-            char ucd[PATH_MAX], dir[PATH_MAX];
++        BOOL ok = NO;
++        if (home && *home) {
++            NSString *def = [[[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@".cache"] stringByAppendingPathComponent:@"mesa_shader_cache"];
++            ok = nvmtl_dir_writable(def);
++        }
++        if (!ok) {
++            NSMutableArray<NSString *> *cand = [NSMutableArray array];
++            char ucd[PATH_MAX];
+             const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+-            if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
+-                mkdir(dir, 0700);
+-                if (access(dir, W_OK) == 0) { setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+-                    nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir); }
+-                else nvlog("vk: %s: no writable Mesa cache dir (%s) - NAK recompiles every start", getprogname(), dir);
++            if (n > 0 && n <= sizeof ucd) {
++                [cand addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl-mesa"]];
++                [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl-mesa"]];
+             }
++            NSString *tmp = NSTemporaryDirectory();
++            // Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
++            [cand addObject:[[tmp stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl-mesa"]];
++            [cand addObject:[tmp stringByAppendingPathComponent:@"nvmtl-mesa"]];
++            NSString *chosen = nil;
++            for (NSString *d in cand) if (nvmtl_dir_writable(d)) { chosen = d; break; }
++            if (chosen) { setenv("MESA_SHADER_CACHE_DIR", chosen.UTF8String, 1);
++                nvlog("vk: %s: default Mesa cache dir is not writable - Mesa shader disk cache at %s", getprogname(), chosen.UTF8String); }
++            else nvlog("vk: %s: no writable Mesa cache dir - NAK recompiles every start", getprogname());
+         }
+     }
+     /* GCN 3/4 (Tonga, Fiji, Polaris) have a 16-bit ALU, but RADV reports shaderFloat16 there only with this option (one of
+commit 0cb716a2c9063eff376fec43651e0d2021d835d0
+Author: Ethan <110939312+MqMrMqR@users.noreply.github.com>
+Date:   Thu Dec 17 16:31:10 2026 -0800
+
+    plugin: share concurrent function-constant cache misses
+    
+    Coordinate foreground translations by memo key. Recheck the memo after
+    claiming the key or waiting for another caller, even with no cache
+    directory. Keep the existing fallback on timeout or failed translation.
+    
+    Signed-off-by: Ethan <110939312+MqMrMqR@users.noreply.github.com>
+
+ plugin/NVMTLLibraryLoad.m   |  71 ++++++++++++++++++++-------
+ tools/test_fc_concurrent.py | 115 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 169 insertions(+), 17 deletions(-)
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 8dbba01..d79fcfb 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -1955,6 +1955,30 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
+     return !timedOut;
+ }
+ 
++// Background jobs are joined above the live miss path. Two application threads can still
++// miss the same variant together, including when there is no cache directory. Only the
++// owner translates while its peers wait. No cache lock is held during either operation.
++static NSMutableDictionary<NSString *, dispatch_group_t> *gFcLive;
++static dispatch_group_t nvmtl_fc_live_begin(NSString *key, dispatch_time_t deadline) {
++    os_unfair_lock_lock(&gFcWarmLock);
++    if (!gFcLive) gFcLive = [NSMutableDictionary dictionary];
++    dispatch_group_t other = gFcLive[key], mine = nil;
++    if (!other) {
++        mine = dispatch_group_create();
++        dispatch_group_enter(mine);
++        gFcLive[key] = mine;
++    }
++    os_unfair_lock_unlock(&gFcWarmLock);
++    if (other) dispatch_group_wait(other, deadline);
++    return mine;
++}
++static void nvmtl_fc_live_end(NSString *key, dispatch_group_t mine) {
++    os_unfair_lock_lock(&gFcWarmLock);
++    [gFcLive removeObjectForKey:key];
++    os_unfair_lock_unlock(&gFcWarmLock);
++    dispatch_group_leave(mine);
++}
++
+ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
+                                        const uint32_t *idx, const uint32_t *sizes,
+                                        const uint8_t *const *payloads, size_t n, NSString **err)
+@@ -1973,6 +1997,8 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
+     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
+     if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }   // keep the trimmer's age order (off the caller)
+     if (fcCacheOn && path) hit = nvmtl_cache_read(path);
++    // One wait budget across both background and live translations.
++    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC);
+     if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path)) hit = nvmtl_cache_read(path);
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+@@ -1987,23 +2013,34 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
+             return hit;
+         }
+     }
+-    gFcMiss++;
+-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+-    if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
+-        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
+-        nvmtl_fcwarm_record(airDigest, json);
+-    if (result) {
+-        if (path) {
+-            NSData *stored = [result copy]; NSString *file = [path copy];
+-            nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
+-        }
+-        if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+-        nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+-              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+-              gFcHit, gFcMiss, gFcStored);
+-    }
+-    nvmtl_fc_note_lookup();
+-    return result;
++    dispatch_group_t mine = fcCacheOn && memoKey ? nvmtl_fc_live_begin(memoKey, deadline) : nil;
++    @try {
++        // Recheck even as owner: the previous owner may have finished after our first miss.
++        // A timeout, eviction or failed translation leaves each caller its normal retry and error.
++        if (fcCacheOn && memoKey) {
++            hit = [nvmtl_memo() objectForKey:memoKey];
++            if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }
++        }
++        gFcMiss++;
++        NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++        if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
++            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
++            nvmtl_fcwarm_record(airDigest, json);
++        if (result) {
++            if (path) {
++                NSData *stored = [result copy]; NSString *file = [path copy];
++                nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
++            }
++            if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
++            nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
++                  (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
++                  gFcHit, gFcMiss, gFcStored);
++        }
++        nvmtl_fc_note_lookup();
++        return result;
++    } @finally {
++        if (mine) nvmtl_fc_live_end(memoKey, mine);
++    }
+ }
+ 
+ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *stage,
+commit 85fea1061791d98e6ca99d362330f1556a3723c7
+Author: Nishimiya404 <357527795+Nishimiya404@users.noreply.github.com>
+Date:   Tue Dec 15 20:45:05 2026 +0100
+
+    plugin: ignore NVMTL_FC_SPEC when libmozglue is loaded
+    
+    Signed-off-by: Nishimiya404 <357527795+Nishimiya404@users.noreply.github.com>
+
+ plugin/NVMTLLibraryLoad.m | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 8dbba01..e4f3c1d 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -7,6 +7,7 @@
+ #include <xlocale.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
++#include <mach-o/dyld.h>
+ #include <dirent.h>
+ #import "NVMTLObjects.h"
+ #include <dlfcn.h>
+@@ -1678,11 +1679,25 @@ static void nvmtl_fc_dump(const char *dd, NSString *ll, NSString *stage, const u
+ // translation each. OFF by default: the module keeps the branches the values decide, so a variant whose constants would
+ // have folded the module small in a translation of its own comes out larger here; whether that costs more in the GPU
+ // compiler than the translation saved has to be measured on a card.
++// Waterfox and Firefox render through OpenGL, and the specialization-constant module misrenders there (black rectangles,
++// corrupted text, flicker), so the switch is ignored in processes that load libmozglue; other processes keep it.
++static BOOL nvmtl_fc_spec_foreign(void)
++{
++    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
++        const char *n = _dyld_get_image_name(i);
++        if (n && strstr(n, "libmozglue")) return YES;
++    }
++    return NO;
++}
+ static BOOL nvmtl_fc_spec_on(void)
+ {
+     static int on = -1;
+-    if (on < 0) { const char *e = getenv("NVMTL_FC_SPEC"); on = e && e[0] == '1';
+-                  nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s)", on ? "on" : "off", e ?: "unset"); }
++    if (on < 0) {
++        const char *e = getenv("NVMTL_FC_SPEC");
++        const BOOL foreign = nvmtl_fc_spec_foreign();
++        on = e && e[0] == '1' && !foreign;
++        nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s%s)", on ? "on" : "off", e ?: "unset", foreign ? ", ignored: libmozglue loaded" : "");
++    }
+     return on;
+ }
+ // The specialization-constant module of an AIR function and the table of its constants, from memory, from the cache
