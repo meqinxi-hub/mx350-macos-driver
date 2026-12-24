@@ -1,0 +1,1049 @@
+diff --git a/translator/translator/src/native/tests/textures.rs b/translator/translator/src/native/tests/textures.rs
+index 343a7154b..c7ce8768e 100644
+--- a/translator/translator/src/native/tests/textures.rs
++++ b/translator/translator/src/native/tests/textures.rs
+@@ -130,6 +130,104 @@ declare <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32(ptr addr
+ !4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<uint, read_write>", !"air.arg_name", !"image"}
+ "#;
+ 
++
++#[test]
++fn texture_atomic_offset_preserves_array_layer_and_value() {
++    // The spatial offset and value have different widths. Check their actual
++    // dataflow, not just SPIR-V validity, which cannot detect a wrong texel.
++    let template = r#"define void @k(<2 x i32> %coord, ptr addrspace(1) %image) {
++ %old = call <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1) %image, <2 x i32> %coord, i32 5, <2 x i32> <i32 1, i32 2>, <4 x i32> <i32 7, i32 0, i32 0, i32 0>, i32 0, i32 3)
++ ret void
++}
++declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"coord"}
++!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d_array<uint, read_write>", !"air.arg_name", !"image"}
++"#;
++    let id = |op: &Operand| match op {
++        Operand::IdRef(id) => *id,
++        _ => panic!("expected id: {op:?}"),
++    };
++    for (case, offset) in [
++        ("nonzero", Some("<i32 1, i32 2>")),
++        ("zero", Some("zeroinitializer")),
++        ("legacy", None),
++    ] {
++        let ll = match offset {
++            Some(offset) => template.replace("<i32 1, i32 2>", offset),
++            None => template
++                .replace(", <2 x i32> <i32 1, i32 2>", "")
++                .replace("<2 x i32>, i32, <2 x i32>, <4 x i32>",
++                         "<2 x i32>, i32, <4 x i32>"),
++        };
++        let tmp = std::env::temp_dir().join(format!(
++            "metal2vulkan_texture_atomic_offset_{}_{case}", std::process::id()));
++        std::fs::create_dir_all(&tmp).unwrap();
++        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
++            .expect("translate array texture atomic");
++        tools::spirv_val_bytes(&spv, &tmp).expect("valid atomic image access");
++        let module = load_bytes(&spv).unwrap();
++        let defs: HashMap<_, _> = module.all_inst_iter()
++            .filter_map(|inst| inst.result_id.map(|id| (id, inst))).collect();
++        let literal = |value: Word| {
++            let inst = defs[&value];
++            assert_eq!(inst.class.opcode, Op::Constant);
++            match inst.operands[0] {
++                Operand::LiteralBit32(n) => n,
++                _ => panic!("expected 32-bit constant"),
++            }
++        };
++        let atomic = module.all_inst_iter().find(|i| i.class.opcode == Op::AtomicUMin).unwrap();
++        let texel = defs[&id(&atomic.operands[0])];
++        assert_eq!(texel.class.opcode, Op::ImageTexelPointer);
++        let coordinate = defs[&id(&texel.operands[1])];
++        assert_eq!(coordinate.class.opcode, Op::CompositeConstruct);
++        assert_eq!(coordinate.operands.len(), 3);
++        assert_eq!(literal(id(&coordinate.operands[2])), 5, "array layer must not be offset");
++        let x = defs[&id(&coordinate.operands[0])];
++        let y = defs[&id(&coordinate.operands[1])];
++        assert_eq!(x.class.opcode, Op::CompositeExtract);
++        assert_eq!(y.class.opcode, Op::CompositeExtract);
++        assert_eq!(x.operands[0], y.operands[0]);
++        assert_eq!(x.operands[1], Operand::LiteralBit32(0));
++        assert_eq!(y.operands[1], Operand::LiteralBit32(1));
++        let xy = defs[&id(&x.operands[0])];
++        if offset.is_some() {
++            assert_eq!(xy.class.opcode, Op::IAdd);
++            let delta = defs[&id(&xy.operands[1])];
++            let components: Vec<_> = if delta.class.opcode == Op::ConstantNull {
++                vec![0, 0]
++            } else {
++                assert_eq!(delta.class.opcode, Op::ConstantComposite);
++                delta.operands.iter().map(|v| literal(id(v))).collect()
++            };
++            assert_eq!(components, if case == "nonzero" { vec![1, 2] } else { vec![0, 0] });
++        } else {
++            assert_eq!(xy.class.opcode, Op::CompositeConstruct, "legacy xy is not offset");
++        }
++        let value = defs[&id(&atomic.operands[3])];
++        assert_eq!(value.class.opcode, Op::CompositeExtract);
++        assert_eq!(value.operands[1], Operand::LiteralBit32(0));
++        let value4 = defs[&id(&value.operands[0])];
++        assert_eq!(literal(id(&value4.operands[0])), 7, "atomic value must not come from offset");
++        let _ = std::fs::remove_dir_all(tmp);
++    }
++    let malformed = template
++        .replace("<2 x i32> <i32 1, i32 2>", "<3 x i32> <i32 1, i32 2, i32 3>")
++        .replace("<2 x i32>, i32, <2 x i32>, <4 x i32>",
++                 "<2 x i32>, i32, <3 x i32>, <4 x i32>");
++    let tmp = std::env::temp_dir().join(format!(
++        "metal2vulkan_texture_atomic_bad_offset_{}", std::process::id()));
++    std::fs::create_dir_all(&tmp).unwrap();
++    let error = crate::translate_sanitized_native(&malformed, Stage::Kernel, &tmp)
++        .expect_err("a three-lane offset must not be accepted for xy coordinates");
++    assert!(error.contains("coordinate and offset shapes differ"), "{error}");
++    let _ = std::fs::remove_dir_all(tmp);
++}
++
+ #[test]
+ fn native_unsigned_texture_fetch_max_uses_scalar_atomic_image_format() {
+     let tmp = std::env::temp_dir().join(format!(
+diff --git a/translator/translator/src/passes/air_calls/images/atomic.rs b/translator/translator/src/passes/air_calls/images/atomic.rs
+index 15a1d2033..04cb63106 100644
+--- a/translator/translator/src/passes/air_calls/images/atomic.rs
++++ b/translator/translator/src/passes/air_calls/images/atomic.rs
+@@ -49,6 +49,16 @@ pub(in crate::passes) fn lower_atomic_texture(
+             args.len()
+         ));
+     }
++    // AIR fetch/exchange calls can carry a spatial offset after the coordinate
++    // and optional array layer. For example, Eevee's 2d_array fetch_min has
++    // seven operands: image, xy, layer, offset_xy, value4, order, scope.
++    // Preserve the older offset-free form; never treat offset_xy as value4,
++    // and apply the offset before appending the array layer.
++    let offset_at = (matches!(op.as_str(),
++        "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor"
++        | "fetch_min" | "fetch_max" | "exchange") && args.len() == min_args + 1)
++        .then_some(after_coord);
++    let value_at = value_at.map(|index| index + usize::from(offset_at.is_some()));
+     let mut image = resolve_image_value(ctx, args[0]);
+     if !image_is_storage(ctx, image) {
+         image = recovered_image_for_private_operand(ctx, image, name, ImageOperandUse::Storage)
+@@ -77,7 +87,22 @@ pub(in crate::passes) fn lower_atomic_texture(
+     };
+     let mut out = Vec::new();
+     let layer = arrayed.then(|| args[coord_at + 1]);
+-    let coord = build_fetch_coord(ctx, dim, arrayed, args[coord_at], layer, &mut out)?;
++    let spatial_coord = if let Some(offset_at) = offset_at {
++        let (coord, coord_ty) =
++            coerce_image_coord32_typed(ctx, args[coord_at], &mut out, "texture atomic coordinate")?;
++        let (offset, offset_ty) =
++            coerce_image_coord32_typed(ctx, args[offset_at], &mut out, "texture atomic offset")?;
++        if coord_ty != offset_ty {
++            return Err(format!("{name} coordinate and offset shapes differ"));
++        }
++        let sum = ctx.module.fresh_id();
++        out.push(Instruction::new(Op::IAdd, Some(coord_ty), Some(sum),
++            vec![Operand::IdRef(coord), Operand::IdRef(offset)]));
++        sum
++    } else {
++        args[coord_at]
++    };
++    let coord = build_fetch_coord(ctx, dim, arrayed, spatial_coord, layer, &mut out)?;
+     let uint = ctx.ty_uint();
+     let elem = if signed { ctx.ty_sint() } else { uint };
+     let lane0t =
+diff --git a/translator/translator/src/native/ir/static_init.rs b/translator/translator/src/native/ir/static_init.rs
+index 8d4771a60..690d9d375 100644
+--- a/translator/translator/src/native/ir/static_init.rs
++++ b/translator/translator/src/native/ir/static_init.rs
+@@ -19,13 +19,21 @@ fn resolved_value(value: &TypedValue, substitutions: &HashMap<String, TypedValue
+ }
+ 
+ fn constant_int(value: &TypedValue) -> Option<u64> {
+-    match value.value {
+-        LlValue::Bool(value) => Some(u64::from(value)),
+-        LlValue::Int(value) => Some(value),
+-        LlValue::SignedInt(value) => Some(value as u64),
+-        LlValue::Zero => Some(0),
+-        _ => None,
+-    }
++    let raw = match value.value {
++        LlValue::Bool(value) => u64::from(value),
++        LlValue::Int(value) => value,
++        LlValue::SignedInt(value) => value as u64,
++        LlValue::Zero => 0,
++        _ => return None,
++    };
++    // Integer equality compares the declared-width bit pattern. In particular,
++    // an i32 function constant spelled 4294967295 is the same value as i32 -1.
++    let bits = match value.ty {
++        LlType::Bool => 1,
++        LlType::Int(bits @ 1..=64) => bits,
++        _ => return None,
++    };
++    Some(raw & (u64::MAX >> (64 - bits)))
+ }
+ 
+ fn prune_constant_cfg_edges(blocks: &mut Vec<BodyBlock>) {
+@@ -214,6 +222,12 @@ impl LlModule {
+                                     return None;
+                                 };
+                                 let result_ty = inst.result_ty.clone()?;
++                                // This summary stores u32 lanes. Wider loads must keep their
++                                // runtime initializer rather than folding a truncated value.
++                                if matches!(&result_ty, LlType::Int(33..))
++                                    || matches!(&result_ty, LlType::Vector(elem, _) if matches!(elem.as_ref(), LlType::Int(33..))) {
++                                    return None;
++                                }
+                                 let value = self.static_init_globals.get(global)?;
+                                 match value {
+                                     meta::StaticIntValue::Scalar(value) => Some(TypedValue {
+@@ -862,3 +876,44 @@ define void @main() {
+         assert_eq!(entry.carrier_insts().count(), 1);
+     }
+ }
++
++#[cfg(test)]
++mod width_regression {
++    use super::*;
++    #[test]
++    fn sentinel_equality_respects_integer_width() {
++        for bits in [8u32,16,32,64] {
++            let mask=u64::MAX >> (64-bits);
++            for (pred,expected) in [("eq", "%yes"),("ne", "%no")] {
++                let ll=format!(r#"
++@source.MTL_FC_INIT_0_i = internal addrspace(2) externally_initialized constant i{bits} {mask}, section "air.fc_initializer"
++@value = internal addrspace(2) global i{bits} undef
++define internal void @_GLOBAL__sub_I_test() section "air.static_init" {{
++  %v = load i{bits}, ptr addrspace(2) @source.MTL_FC_INIT_0_i
++  store i{bits} %v, ptr addrspace(2) @value
++  ret void
++}}
++define i32 @main() {{
++entry:
++  %v = load i{bits}, ptr addrspace(2) @value
++  %c = icmp {pred} i{bits} %v, -1
++  br i1 %c, label %yes, label %no
++yes:
++  ret i32 7
++no:
++  ret i32 9
++}}
++"#);
++                let mut m=LlModule::parse_with_stage_meta(&ll,None,Some("main")).unwrap();
++                m.inline_simple_static_initializers();m.fold_static_initializer_constants();
++                let f=m.functions.iter().find(|f|f.name=="main").unwrap();
++                let labels=f.blocks.iter().map(|b|b.name.as_str()).collect::<Vec<_>>();
++                if bits == 64 {
++                    assert_eq!(labels,vec!["%entry","%yes","%no"],"wide load must remain dynamic");
++                } else {
++                    assert_eq!(labels,vec!["%entry",expected],"i{bits} {pred}");
++                }
++            }
++        }
++    }
++}
+diff --git a/translator/translator/src/air_intrinsics.rs b/translator/translator/src/air_intrinsics.rs
+index e4a83a6a4..de7581f84 100644
+--- a/translator/translator/src/air_intrinsics.rs
++++ b/translator/translator/src/air_intrinsics.rs
+@@ -370,6 +370,7 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
+                 "air.get_height_texture",
+                 "air.get_depth_texture",
+                 "air.get_array_size_texture",
++                "air.get_array_size_depth",
+                 "air.get_width_depth",
+                 "air.get_height_depth",
+                 "air.get_depth_depth",
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 2ab7902b9..5ba1fa2cc 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -216,6 +216,7 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
+         || callee.starts_with("air.get_height_texture")
+         || callee.starts_with("air.get_depth_texture")
+         || callee.starts_with("air.get_array_size_texture")
++        || callee.starts_with("air.get_array_size_depth")
+         || callee.starts_with("air.get_width_depth")
+         || callee.starts_with("air.get_height_depth")
+         || callee.starts_with("air.get_depth_depth")
+diff --git a/translator/translator/src/native/tests/interface.rs b/translator/translator/src/native/tests/interface.rs
+index 620b23289..8f59eaa4c 100644
+--- a/translator/translator/src/native/tests/interface.rs
++++ b/translator/translator/src/native/tests/interface.rs
+@@ -2293,7 +2293,7 @@ declare <2 x float> @air.map_screen_to_physical_coordinates.v2f32.p2i8.i32(<2 x
+ 
+ #[test]
+ fn native_fragment_array_size_query_extracts_array_layer_count() {
+-    let ll = r#"
++    let template = r#"
+ target triple = "spirv-unknown-vulkan1.2"
+ define <4 x float> @frag(<4 x float> %position, ptr addrspace(1) %tex) {
+ entry:
+@@ -2317,25 +2317,37 @@ declare float @air.convert.f.f32.u.i32(i32)
+ !4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+ !5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"tex"}
+ "#;
+-    let tmp = std::env::temp_dir().join(format!(
+-        "metal2vulkan_fragment_array_size_query_{}",
+-        std::process::id()
+-    ));
+-    let _ = std::fs::create_dir_all(&tmp);
+-    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+-    let asm = disassemble(&spv).expect("disassemble");
+-    assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
+-    assert!(
+-        asm.lines()
+-            .any(|line| line.contains("OpCompositeExtract") && line.ends_with(" 2")),
+-        "{asm}"
+-    );
+-    if std::process::Command::new("spirv-val")
+-        .arg("--version")
+-        .output()
+-        .is_ok()
+-    {
+-        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
++    for (family, shape) in [("texture", "2d"), ("depth", "2d"), ("depth", "cube")] {
++        let ll = template
++            .replace(
++                "air.get_array_size_texture_2d_array",
++                &format!("air.get_array_size_{family}_{shape}_array"),
++            )
++            .replace(
++                "texture2d_array<float, sample>",
++                &format!("{family}{shape}_array<float, sample>"),
++            );
++        let tmp = std::env::temp_dir().join(format!(
++            "metal2vulkan_fragment_array_size_query_{family}_{shape}_{}",
++            std::process::id()
++        ));
++        let _ = std::fs::create_dir_all(&tmp);
++        let spv = crate::translate_sanitized_native(&ll, Stage::Fragment, &tmp).expect("translate");
++        let asm = disassemble(&spv).expect("disassemble");
++        assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
++        assert!(
++            asm.lines()
++                .any(|line| line.contains("OpCompositeExtract") && line.ends_with(" 2")),
++            "{asm}"
++        );
++        if std::process::Command::new("spirv-val")
++            .arg("--version")
++            .output()
++            .is_ok()
++        {
++            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
++        }
++        std::fs::remove_dir_all(&tmp).expect("remove isolated scratch");
+     }
+ }
+ 
+diff --git a/translator/translator/src/passes/air_calls/dispatch_texture.rs b/translator/translator/src/passes/air_calls/dispatch_texture.rs
+index 33933aafa..70552ba95 100644
+--- a/translator/translator/src/passes/air_calls/dispatch_texture.rs
++++ b/translator/translator/src/passes/air_calls/dispatch_texture.rs
+@@ -1398,7 +1398,10 @@ pub(in crate::passes) fn lower_image_size_query(
+         _ => 2,
+     };
+     let ncomp = spatial + if arrayed { 1 } else { 0 };
+-    let is_array_size_query = name.starts_with("air.get_array_size_texture");
++    // Depth arrays use the same layer-count component as color arrays; querying a shadow map
++    // (including Apple's OpenGL-generated AIR) must not fall through to the width component.
++    let is_array_size_query = name.starts_with("air.get_array_size_texture")
++        || name.starts_with("air.get_array_size_depth");
+     if is_array_size_query && !arrayed {
+         return Err(format!(
+             "{name} used on non-array texture id {img} ({})",
+diff --git a/translator/translator/src/passes/air_calls/images/resolve.rs b/translator/translator/src/passes/air_calls/images/resolve.rs
+index 38799c813..53f1b3640 100644
+--- a/translator/translator/src/passes/air_calls/images/resolve.rs
++++ b/translator/translator/src/passes/air_calls/images/resolve.rs
+@@ -800,6 +800,8 @@ mod tests {
+             ("air.get_height_texture_cube", (Dim::DimCube, false)),
+             ("air.get_depth_texture_3d", (Dim::Dim3D, false)),
+             ("air.get_array_size_texture_2d_array", (Dim::Dim2D, true)),
++            ("air.get_array_size_depth_2d_array", (Dim::Dim2D, true)),
++            ("air.get_array_size_depth_cube_array", (Dim::DimCube, true)),
+             (
+                 "air.get_num_mip_levels_texture_cube_array",
+                 (Dim::DimCube, true),
+diff --git a/translator/translator/src/passes/air_calls/rawbyte_unary.rs b/translator/translator/src/passes/air_calls/rawbyte_unary.rs
+index 84a73a484..f45de654d 100644
+--- a/translator/translator/src/passes/air_calls/rawbyte_unary.rs
++++ b/translator/translator/src/passes/air_calls/rawbyte_unary.rs
+@@ -306,6 +306,7 @@ pub(in crate::passes) fn is_image_size_query(name: &str) -> bool {
+         || name.starts_with("air.get_height_texture")
+         || name.starts_with("air.get_depth_texture")
+         || name.starts_with("air.get_array_size_texture")
++        || name.starts_with("air.get_array_size_depth")
+         || name.starts_with("air.get_width_depth")
+         || name.starts_with("air.get_height_depth")
+         || name.starts_with("air.get_depth_depth")
+diff --git a/translator/translator/src/passes/resources/discovery.rs b/translator/translator/src/passes/resources/discovery.rs
+index 1ee9b7428..a89e8a6c8 100644
+--- a/translator/translator/src/passes/resources/discovery.rs
++++ b/translator/translator/src/passes/resources/discovery.rs
+@@ -489,6 +489,7 @@ pub(in crate::passes) fn texture_dims(
+                 || name.starts_with("air.get_height_texture")
+                 || name.starts_with("air.get_depth_texture")
+                 || name.starts_with("air.get_array_size_texture")
++                || name.starts_with("air.get_array_size_depth")
+                 || name.starts_with("air.get_width_depth")
+                 || name.starts_with("air.get_height_depth")
+                 || name.starts_with("air.get_depth_depth")
+@@ -612,6 +613,7 @@ fn is_size_query(name: &str) -> bool {
+         || name.starts_with("air.get_height_texture")
+         || name.starts_with("air.get_depth_texture")
+         || name.starts_with("air.get_array_size_texture")
++        || name.starts_with("air.get_array_size_depth")
+         || name.starts_with("air.get_width_depth")
+         || name.starts_with("air.get_height_depth")
+         || name.starts_with("air.get_depth_depth")
+diff --git a/translator/translator/src/passes/resources/texture_array.rs b/translator/translator/src/passes/resources/texture_array.rs
+index 8a8ecb0e3..bdc48d5df 100644
+--- a/translator/translator/src/passes/resources/texture_array.rs
++++ b/translator/translator/src/passes/resources/texture_array.rs
+@@ -680,6 +680,7 @@ fn is_texture_intrinsic(name: &str) -> bool {
+         || name.starts_with("air.get_height_texture")
+         || name.starts_with("air.get_depth_texture")
+         || name.starts_with("air.get_array_size_texture")
++        || name.starts_with("air.get_array_size_depth")
+         || name.starts_with("air.get_width_depth")
+         || name.starts_with("air.get_height_depth")
+         || name.starts_with("air.get_depth_depth")
+diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+index 880334883..0e0ae117a 100644
+--- a/translator/translator/src/native/inline.rs
++++ b/translator/translator/src/native/inline.rs
+@@ -1,5 +1,5 @@
+ use crate::fxhash::{HashMap, HashSet};
+-use super::lex::split_top_level;
++use super::lex::{matching_delim, split_top_level};
+ 
+ pub(super) fn inline_direct_function_pointer_consumers(
+     san_ll: &str,
+@@ -458,8 +458,9 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
+ fn arg_value_token(chunk: &str) -> Option<String> {
+     let toks = super::lex::split_top_level_whitespace(chunk);
+     let last = *toks.last()?;
+-    if last.starts_with('%') {
+-        return Some(last.to_string());
++    // A splat's parenthesized scalar is only its payload, not the whole value.
++    if toks.len() >= 2 && toks[toks.len() - 2] == "splat" {
++        return Some(format!("splat {last}"));
+     }
+     Some(last.to_string())
+ }
+@@ -540,11 +541,13 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
+         };
+         out.push_str(&rest[..=open]);
+         let after = &rest[open + 1..];
+-        let Some(close) = after.find(']') else {
++        // Incoming aggregate constants may contain nested array types and values.
++        // Match the whole incoming edge before rewriting its predecessor label.
++        let Some(close) = matching_delim(rest, open, '[', ']') else {
+             out.push_str(after);
+             break;
+         };
+-        let inner = &after[..close];
++        let inner = &rest[open + 1..close];
+         let parts = split_top_level(inner, ',');
+         if parts.len() == 2 {
+             let val = parts[0].trim();
+@@ -558,7 +561,7 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
+             out.push_str(inner);
+         }
+         out.push(']');
+-        rest = &after[close + 1..];
++        rest = &rest[close + 1..];
+     }
+     out
+ }
+@@ -1175,7 +1178,10 @@ fn inline_one(
+         if non_void.len() == 1 {
+             let mut return_value = HashMap::default();
+             return_value.insert(result.clone(), non_void[0].0.clone());
+-            for line in &mut after_relabeled {
++            // LLVM block order is not dominance order: a use in a successor
++            // (including a loop exit) may precede this call in the text. Replace
++            // every caller use when removing the call's result definition.
++            for line in new_body.iter_mut().chain(after_relabeled.iter_mut()) {
+                 *line = rename_line(line, &return_value, &HashMap::default());
+             }
+         } else {
+@@ -1240,18 +1246,19 @@ fn inline_single_block_leaf(
+         replacement.push(rename_line(line, &value_map, &HashMap::default()));
+     }
+     let returned = returned?;
++    let mut before = body[..idx].to_vec();
+     let mut after = body[idx + 1..].to_vec();
+     if let Some(result) = &call.result {
+         if returned.is_empty() {
+             return None;
+         }
+         let result_map = crate::fxhash::map_from([(result.clone(), returned)]);
+-        for line in &mut after {
++        for line in before.iter_mut().chain(after.iter_mut()) {
+             *line = rename_line(line, &result_map, &HashMap::default());
+         }
+     }
+     let mut new_body = Vec::with_capacity(body.len() + replacement.len());
+-    new_body.extend_from_slice(&body[..idx]);
++    new_body.extend(before);
+     new_body.extend(replacement);
+     new_body.extend(after);
+     Some(new_body)
+@@ -1404,11 +1411,13 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
+         };
+         out.push_str(&rest[..=open]);
+         let after = &rest[open + 1..];
+-        let Some(close) = after.find(']') else {
++        // Incoming aggregate constants may contain nested array types and values.
++        // Match the whole incoming edge before rewriting its predecessor label.
++        let Some(close) = matching_delim(rest, open, '[', ']') else {
+             out.push_str(after);
+             break;
+         };
+-        let inner = &after[..close];
++        let inner = &rest[open + 1..close];
+         let parts = split_top_level(inner, ',');
+         if parts.len() == 2 {
+             let val = parts[0].trim();
+@@ -1423,7 +1432,7 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
+             out.push_str(inner);
+         }
+         out.push(']');
+-        rest = &after[close + 1..];
++        rest = &rest[close + 1..];
+     }
+     out
+ }
+@@ -1440,6 +1449,99 @@ fn is_phi_line(line: &str) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn phi_predecessors_preserve_nested_array_constants() {
++        let line = "%p = phi %Record [ %dynamic, %other ], [ { [4 x float] [float 1.0, float 0.0, float 0.0, float 1.0], [3 x float] poison }, %fallback ]";
++        let mut labels = HashMap::default();
++        labels.insert("other".to_string(), "new.other".to_string());
++        labels.insert("fallback".to_string(), "new.fallback".to_string());
++        let expected = line
++            .replace("%other ]", "%new.other ]")
++            .replace("%fallback ]", "%new.fallback ]");
++        assert_eq!(rename_phi_pred_labels(line, &labels), expected);
++        assert_eq!(
++            relabel_phi_preds(line, Some("fallback"), "continued"),
++            line.replace("%fallback ]", "%continued ]")
++        );
++        let array = "%p = phi [2 x [2 x i32]] [ [[2 x i32] [i32 1, i32 2], [2 x i32] [i32 3, i32 4]], %fallback ], [ %v, %other ]";
++        assert_eq!(
++            rename_phi_pred_labels(array, &labels),
++            array
++                .replace("%fallback ]", "%new.fallback ]")
++                .replace("%other ]", "%new.other ]")
++        );
++        assert_eq!(
++            relabel_phi_preds(array, Some("fallback"), "continued"),
++            array.replace("%fallback ]", "%continued ]")
++        );
++    }
++
++    #[test]
++    fn inlining_preserves_aggregate_phi_edges() {
++        let source = r#"
++%Record = type { [2 x float], i32 }
++define internal %Record @choose(i1 %condition, %Record %value) {
++entry:
++  br i1 %condition, label %dynamic, label %fallback
++dynamic:
++  br label %merge
++fallback:
++  br label %merge
++merge:
++  %result = phi %Record [ %value, %dynamic ], [ { [2 x float] [float 1.0, float 0.0], i32 7 }, %fallback ]
++  ret %Record %result
++}
++define %Record @main(i1 %condition, %Record %value) {
++entry:
++  %result = call %Record @choose(i1 %condition, %Record %value)
++  ret %Record %result
++}
++"#;
++        let out = inline_nonrecursive_internal_calls(source);
++        assert!(!out.contains("call %Record @choose"), "{out}");
++        let phi = out
++            .lines()
++            .find(|line| line.contains(" = phi %Record"))
++            .unwrap();
++        assert!(
++            phi.contains("[ { [2 x float] [float 1.0, float 0.0], i32 7 }, %.inl0.fallback ]"),
++            "{out}"
++        );
++        assert!(out.contains(".inl0.fallback:"), "{out}");
++
++        let source = r#"
++%Record = type { [2 x float], i32 }
++define internal void @side_effect(ptr %output) {
++entry:
++  store i32 1, ptr %output
++  ret void
++}
++define %Record @main(i1 %condition, %Record %value, ptr %output) {
++entry:
++  br i1 %condition, label %dynamic, label %fallback
++dynamic:
++  br label %merge
++fallback:
++  call void @side_effect(ptr %output)
++  br label %merge
++merge:
++  %result = phi %Record [ %value, %dynamic ], [ { [2 x float] [float 1.0, float 0.0], i32 7 }, %fallback ]
++  ret %Record %result
++}
++"#;
++        let out = inline_nonrecursive_internal_calls(source);
++        assert!(!out.contains("call void @side_effect"), "{out}");
++        let phi = out
++            .lines()
++            .find(|line| line.contains(" = phi %Record"))
++            .unwrap();
++        assert!(
++            phi.contains("[ { [2 x float] [float 1.0, float 0.0], i32 7 }, %.inl0.cont ]"),
++            "{out}"
++        );
++        assert!(out.contains(".inl0.cont:"), "{out}");
++    }
++
+     #[test]
+     fn repeated_inlining_starts_after_existing_namespace() {
+         let source = "%x.inl2.value = add i32 1, 2\n.inl17.block:\n  ret void\n";
+@@ -3322,3 +3424,46 @@ mod builder_forward_tests {
+         assert!(matches!(forward_builder_pointer_fields(src), std::borrow::Cow::Borrowed(_)));
+     }
+ }
++
++#[cfg(test)]
++mod splat_argument_tests {
++    #[test]
++    fn inlined_vector_constant_keeps_its_splat_constructor() {
++        let args = super::parse_call_args(
++            "<3 x float> splat (float -1.000000e+00), i32 noundef 7, <3 x float> %v",
++        ).unwrap();
++        assert_eq!(args, vec!["splat (float -1.000000e+00)", "7", "%v"]);
++    }
++}
++
++#[cfg(test)]
++mod return_use_tests {
++    use super::*;
++
++    #[test]
++    fn single_return_replaces_uses_in_textually_earlier_successors() {
++        // The exit is printed before its dominating call block. Both inline
++        // implementations must preserve the returned aggregate at that use.
++        let body = [
++            "entry:", "  br label %call_block", "exit:",
++            "  %item = extractvalue { i32, i32 } %value, 0", "  ret i32 %item",
++            "call_block:", "  %value = call { i32, i32 } @helper(i32 37)",
++            "  br label %exit",
++        ].map(str::to_string).to_vec();
++        for preserve_cfg in [false, true] {
++            let signature = parse_def_header(
++                "define internal { i32, i32 } @helper(i32 %x) {"
++            ).unwrap();
++            let callee = ["entry:",
++                "  %pair = insertvalue { i32, i32 } zeroinitializer, i32 %x, 0",
++                "  ret { i32, i32 } %pair",
++            ].map(str::to_string).to_vec();
++            let functions = crate::fxhash::map_from([("@helper".into(), (signature, callee))]);
++            let result = inline_one(body.clone(), 6, &functions, &mut 0, preserve_cfg)
++                .expect("inline aggregate return").join("\n");
++            assert!(!result.contains("%value"), "removed call result is still used: {result}");
++            assert!(result.contains("extractvalue { i32, i32 } %.inl0.pair, 0"), "{result}");
++            assert!(result.contains("insertvalue { i32, i32 } zeroinitializer, i32 37, 0"), "{result}");
++        }
++    }
++}
+diff --git a/tools/run_all_tests.py b/tools/run_all_tests.py
+index d6004bd64..6996ee5f8 100644
+--- a/tools/run_all_tests.py
++++ b/tools/run_all_tests.py
+@@ -26,6 +26,7 @@
+ TOOLS = ROOT / "tools"
+ # name -> why this runner cannot run it
+ NEEDS_INPUT = {
++    "test_translation_local_field_args.py": "needs a built translator; accepts a pre-fix library for negative controls",
+     "test_fcwarm.py": "needs a built libnvmtl_translate.dylib and a shader file (build step)",
+     "test_gl_translation.py": "needs a built libnvmtl_translate.dylib (build step)",
+     "test_resource_phi_fold.py": "needs a built libnvmtl_translate.dylib (build step)",
+diff --git a/tools/test_translation_local_field_args.py b/tools/test_translation_local_field_args.py
+new file mode 100755
+index 000000000..f1a7c475b
+--- /dev/null
++++ b/tools/test_translation_local_field_args.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python3
++"""Check local aggregate addresses passed to typed helper parameters.
++
++Run with a built translator; --baseline verifies that the old translator rejects
++the implicit first-field cases. All sources below are independent small examples.
++"""
++import argparse
++import ctypes as c
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++
++def translate(library, source_path, stage):
++    lib = c.CDLL(str(library.resolve()))
++    lib.nvmtl_translate.argtypes = [c.c_char_p, c.c_char_p, c.POINTER(c.c_void_p),
++                                    c.POINTER(c.c_size_t), c.c_void_p, c.c_size_t]
++    lib.nvmtl_translate.restype = c.c_int
++    lib.nvmtl_translate_free.argtypes = [c.c_void_p, c.c_size_t]
++    out, size, error = c.c_void_p(), c.c_size_t(), c.create_string_buffer(8192)
++    rc = lib.nvmtl_translate(source_path.read_bytes(), stage.encode(),
++                             c.byref(out), c.byref(size), error, len(error))
++    if rc:
++        raise RuntimeError(error.value.decode(errors='replace'))
++    try:
++        return c.string_at(out, size.value)
++    finally:
++        lib.nvmtl_translate_free(out, size)
++
++
++def source(nested=False, explicit=False, scalar=False, direct=False):
++    value_type = 'float' if scalar else '<3 x float>'
++    value = '2.0' if scalar else '<float 1.0, float 2.0, float 3.0>'
++    record = '%Outer' if nested else '%Record'
++    allocation = value_type if direct else record
++    indices = ', i32 0, i64 0, i32 0' if nested else ', i32 0'
++    field = (f'%field = getelementptr inbounds {record}, ptr %slot, i64 0{indices}'
++             if explicit else '')
++    argument = '%field' if explicit else '%slot'
++    return f'''
++%Record = type {{ {value_type}, float, [12 x i8] }}
++%Outer = type {{ [2 x %Record], i32 }}
++define void @kernel_main(ptr addrspace(1) %out) {{
++entry:
++  %slot = alloca {allocation}, align 16
++  {field}
++  call void @write_field(ptr {argument})
++  %v = call {value_type} @read_field(ptr {argument})
++  store {value_type} %v, ptr addrspace(1) %out, align 16
++  ret void
++}}
++define internal void @write_field(ptr %p) {{
++entry:
++  store {value_type} {value}, ptr %p, align 16
++  ret void
++}}
++define internal {value_type} @read_field(ptr %p) {{
++entry:
++  %v = load {value_type}, ptr %p, align 16
++  ret {value_type} %v
++}}
++!air.kernel = !{{!0}}
++!0 = !{{ptr @kernel_main, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3}}
++!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1,
++        !"air.write", !"air.address_space", i32 1,
++        !"air.arg_type_name", !"float3", !"air.arg_name", !"out"}}
++'''
++
++
++def checks(library):
++    results = {}
++    cases = {'vector': {}, 'nested_vector': {'nested': True},
++             'scalar': {'scalar': True}, 'explicit_field': {'explicit': True},
++             'direct_vector': {'direct': True}}
++    with tempfile.TemporaryDirectory(prefix='nvmtl-local-field-') as tmp:
++        for name, options in cases.items():
++            path = Path(tmp) / (name + '.ll')
++            path.write_text(source(**options))
++            try:
++                data = translate(library, path, 'kernel')
++            except RuntimeError as error:
++                # Only the measured pointer/value contract failure is a valid
++                # negative control, not an unrelated parse or tool failure.
++                if 'pointer-pointee and value-type contract' not in str(error):
++                    raise
++                results[name] = False
++                continue
++            spv = path.with_suffix('.spv'); spv.write_bytes(data)
++            subprocess.run(['spirv-val', '--target-env', 'vulkan1.2',
++                            '--scalar-block-layout', str(spv)], check=True)
++            results[name] = True
++    return results
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('library', type=Path)
++    parser.add_argument('--baseline', type=Path)
++    parser.add_argument('--json', action='store_true')
++    args = parser.parse_args()
++    result = checks(args.library)
++    if args.json:
++        print(json.dumps(result)); return
++    assert all(result.values()), result
++    print('fixed:', result)
++    if args.baseline:
++        run = subprocess.run([sys.executable, __file__, str(args.baseline), '--json'],
++                             check=True, capture_output=True, text=True)
++        before = json.loads(run.stdout)
++        assert before == dict(vector=False, nested_vector=False, scalar=False,
++                              explicit_field=True, direct_vector=True), before
++        print('baseline:', before)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/translator/translator/src/native/emitter/body/calls.rs b/translator/translator/src/native/emitter/body/calls.rs
+index bc1a789a9..d09e6bb99 100644
+--- a/translator/translator/src/native/emitter/body/calls.rs
++++ b/translator/translator/src/native/emitter/body/calls.rs
+@@ -693,6 +693,17 @@ impl Emitter {
+                     ));
+                 }
+             }
++            if let Some(id) = self.leading_local_field_call_arg_id(
++                &call.callee,
++                index,
++                &param_name,
++                &param_ty,
++                &arg,
++                instructions,
++            )? {
++                ids.push(id);
++                continue;
++            }
+             ids.push(self.value_id_in(&arg.value, &arg.ty, instructions)?);
+         }
+         for value in &nullness_args {
+@@ -702,6 +713,56 @@ impl Emitter {
+         Ok(ids)
+     }
+ 
++    fn leading_local_field_call_arg_id(
++        &mut self,
++        callee: &str,
++        index: usize,
++        param_name: &str,
++        param_ty: &LlType,
++        arg: &TypedValue,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<Option<Word>, String> {
++        if self.resolve_type(param_ty)? != LlType::Ptr(0)
++            || self.pointer_storage_for(&arg.value, 0)? != StorageClass::Function
++        {
++            return Ok(None);
++        }
++        let Some(expected) = self.function_param_concrete_pointee(callee, index, param_name) else {
++            return Ok(None);
++        };
++        let expected = self.resolve_type(&expected)?;
++        // Pointer-bearing local values use a separate integer payload model.
++        if function_storage_local_type(&expected) != expected {
++            return Ok(None);
++        }
++        let Some(actual) = self.pointer_pointee_for_value(&arg.value)? else {
++            return Ok(None);
++        };
++        let actual = self.resolve_type(&actual)?;
++        let Some((_, path)) = first_aggregate_leaf(&actual, &|ty| *ty == expected, false) else {
++            return Ok(None);
++        };
++        if path.is_empty() {
++            return Ok(None);
++        }
++        // An opaque AIR pointer can name both a local aggregate and its first
++        // field. SPIR-V helper parameters are typed: pass the field address so
++        // inlining cannot turn a field store into a store to the whole aggregate.
++        let base = self.value_id_in(&arg.value, &arg.ty, instructions)?;
++        let pointer_type = self.ptr_type_id(StorageClass::Function, &expected)?;
++        let result = self.fresh();
++        let zero = self.const_uint(0)?;
++        let mut operands = vec![Operand::IdRef(base)];
++        operands.extend(path.iter().map(|_| Operand::IdRef(zero)));
++        instructions.push(Self::inst(
++            Op::InBoundsAccessChain,
++            Some(pointer_type),
++            Some(result),
++            operands,
++        ));
++        Ok(Some(result))
++    }
++
+     fn data_buffer_array_call_arg_id(
+         &mut self,
+         callee: &str,
+diff --git a/tools/test_table_ubo_entries.py b/tools/test_table_ubo_entries.py
+new file mode 100755
+index 000000000..d6f5e5aa9
+--- /dev/null
++++ b/tools/test_table_ubo_entries.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++"""The Uniform address table at binding 640 must cover all buffer and texture slots.
++
++plugin/nvmtl_vk.c sizes each address-table snapshot to NVMTL_TABLE_BYTES = (2 * NVMTL_NBUF + NVMTL_NTEX) * 8 bytes
++(192 entries: 32 buffer addresses, 32 self-pointers, and 128 bindless texture heap indices at slots 64..191). The
++translator emits OpAccessChain into binding 640 at TEXTURE_INDEX_BASE + slot (64..191). table_ubo::convert turns the
++runtime array into a fixed-length OpTypeArray of TABLE_ENTRIES; when TABLE_ENTRIES was 64, every texture slot read
++indexed past the declared Uniform array length.
++
++The negative control runs the same check on the pre-fix source (v3.4.1, commit f2ca179) and must fail."""
++import pathlib
++import re
++import subprocess
++import sys
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++PRE_FIX = "f2ca179"
++fails = 0
++
++
++def arm(name, ok, detail=""):
++    global fails
++    print(("ok   " if ok else "FAIL ") + name + (f" ({detail})" if detail and not ok else ""))
++    fails += not ok
++
++
++def parse_define(text, name):
++    m = re.search(rf"^#define\s+{re.escape(name)}\s+(\d+)\b", text, re.M)
++    return int(m.group(1)) if m else None
++
++
++def parse_rust_u32(text, name):
++    m = re.search(rf"\bconst\s+{re.escape(name)}\s*:\s*u32\s*=\s*(\d+)\s*;", text)
++    return int(m.group(1)) if m else None
++
++
++def check_sources(vk_src, addr_src, ubo_src):
++    nbuf = parse_define(vk_src, "NVMTL_NBUF")
++    ntex = parse_define(vk_src, "NVMTL_NTEX")
++    has_formula = bool(re.search(
++        r"#define\s+NVMTL_TABLE_BYTES\s+\(\(2\s*\*\s*NVMTL_NBUF\s*\+\s*NVMTL_NTEX\)\s*\*\s*sizeof\(uint64_t\)\)",
++        vk_src,
++    ))
++    self_base = parse_rust_u32(addr_src, "ADDRESS_TABLE_SELF_BASE")
++    tex_base = parse_rust_u32(addr_src, "TEXTURE_INDEX_BASE")
++    entries = parse_rust_u32(ubo_src, "TABLE_ENTRIES")
++    expected = None if (nbuf is None or ntex is None) else (2 * nbuf + ntex)
++    ok = (
++        has_formula
++        and expected is not None
++        and self_base == nbuf
++        and tex_base == 2 * nbuf
++        and entries == expected
++        and entries >= tex_base + ntex
++    )
++    detail = f"nbuf={nbuf} ntex={ntex} self_base={self_base} tex_base={tex_base} entries={entries} expected={expected}"
++    return ok, detail
++
++
++vk_cur = (ROOT / "plugin/nvmtl_vk.c").read_text()
++addr_cur = (ROOT / "translator/translator/src/passes/resources/buffer_addresses.rs").read_text()
++ubo_cur = (ROOT / "translator/wrapper/src/table_ubo.rs").read_text()
++
++ok_cur, det_cur = check_sources(vk_cur, addr_cur, ubo_cur)
++arm("TABLE_ENTRIES matches NVMTL_TABLE_BYTES and covers texture slots 64..191", ok_cur, det_cur)
++
++has_prev = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", PRE_FIX], capture_output=True).returncode == 0
++if has_prev:
++    vk_old = subprocess.run(["git", "-C", str(ROOT), "show", f"{PRE_FIX}:plugin/nvmtl_vk.c"],
++                            capture_output=True, text=True, check=True).stdout
++    addr_old = subprocess.run(["git", "-C", str(ROOT), "show",
++                               f"{PRE_FIX}:translator/translator/src/passes/resources/buffer_addresses.rs"],
++                              capture_output=True, text=True, check=True).stdout
++    ubo_old = subprocess.run(["git", "-C", str(ROOT), "show", f"{PRE_FIX}:translator/wrapper/src/table_ubo.rs"],
++                             capture_output=True, text=True, check=True).stdout
++    ok_old, det_old = check_sources(vk_old, addr_old, ubo_old)
++    arm(f"negative control: pre-fix {PRE_FIX} fails the table size check", not ok_old, det_old)
++else:
++    arm(f"negative control: pre-fix {PRE_FIX} present in full clone", False, "shallow clone")
++
++print("FAILED" if fails else "all ok")
++sys.exit(1 if fails else 0)
+diff --git a/translator/wrapper/src/table_ubo.rs b/translator/wrapper/src/table_ubo.rs
+index 33d4437e0..d860ff058 100644
+--- a/translator/wrapper/src/table_ubo.rs
++++ b/translator/wrapper/src/table_ubo.rs
+@@ -2,7 +2,8 @@ use crate::buffer_addresses::TABLE_BINDING;
+ use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
+ use std::collections::{HashMap, HashSet};
+ 
+-pub const TABLE_ENTRIES: u32 = 64;
++// Matches NVMTL_TABLE_BYTES in plugin/nvmtl_vk.c: 2 * NVMTL_NBUF (64) + NVMTL_NTEX (128).
++pub const TABLE_ENTRIES: u32 = 192;
+ 
+ fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
+ 
+@@ -150,4 +151,63 @@ OpFunctionEnd
+         let plain = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).assemble(K, Default::default()).unwrap().as_bytes().to_vec();
+         assert_eq!(convert(&plain).unwrap(), plain, "binding 3 is not the table");
+     }
++    #[test] fn texture_slots_64_through_191_stay_in_bounds_after_uniform_conversion() {
++        const T: &str = r#"
++OpCapability Shader
++OpMemoryModel Logical GLSL450
++OpEntryPoint GLCompute %main "main" %tab %out
++OpExecutionMode %main LocalSize 1 1 1
++OpDecorate %tarr ArrayStride 8
++OpDecorate %tblock Block
++OpMemberDecorate %tblock 0 Offset 0
++OpDecorate %tab DescriptorSet 0
++OpDecorate %tab Binding 640
++OpDecorate %oarr ArrayStride 4
++OpDecorate %oblock Block
++OpMemberDecorate %oblock 0 Offset 0
++OpDecorate %out DescriptorSet 0
++OpDecorate %out Binding 0
++%void = OpTypeVoid
++%uint = OpTypeInt 32 0
++%uv2 = OpTypeVector %uint 2
++%zero = OpConstant %uint 0
++%c64 = OpConstant %uint 64
++%c191 = OpConstant %uint 191
++%tarr = OpTypeRuntimeArray %uv2
++%tblock = OpTypeStruct %tarr
++%ptblock = OpTypePointer StorageBuffer %tblock
++%pu = OpTypePointer StorageBuffer %uint
++%tab = OpVariable %ptblock StorageBuffer
++%oarr = OpTypeRuntimeArray %uint
++%oblock = OpTypeStruct %oarr
++%poblock = OpTypePointer StorageBuffer %oblock
++%out = OpVariable %poblock StorageBuffer
++%fn = OpTypeFunction %void
++%main = OpFunction %void None %fn
++%label = OpLabel
++%p64 = OpAccessChain %pu %tab %zero %c64 %zero
++%v64 = OpLoad %uint %p64
++%p191 = OpAccessChain %pu %tab %zero %c191 %zero
++%v191 = OpLoad %uint %p191
++%sum = OpIAdd %uint %v64 %v191
++%po = OpAccessChain %pu %out %zero %zero
++OpStore %po %sum
++OpReturn
++OpFunctionEnd
++"#;
++        let b = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).assemble(T, Default::default()).unwrap().as_bytes().to_vec();
++        let out = convert(&b).unwrap();
++        validate_scalar(&out);
++        let m = rspirv::dr::load_bytes(&out).unwrap();
++        let consts: HashMap<u32, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant)
++            .filter_map(|i| match (i.result_id, i.operands.first()) { (Some(r), Some(Operand::LiteralBit32(v))) => Some((r, *v)), _ => None }).collect();
++        let arr_len = m.types_global_values.iter().find_map(|i| {
++            (i.class.opcode == Op::TypeArray).then(|| i.operands.get(1).and_then(id)).flatten()
++        }).and_then(|cid| consts.get(&cid).copied()).expect("Uniform table OpTypeArray length");
++        assert_eq!(arr_len, 192);
++        let max_idx = m.all_inst_iter().filter(|i| i.class.opcode == Op::AccessChain)
++            .filter_map(|i| i.operands.get(2).and_then(id).and_then(|cid| consts.get(&cid).copied()))
++            .max().expect("constant table index");
++        assert!(max_idx < arr_len, "table index {max_idx} exceeds Uniform array length {arr_len}");
++    }
+ }

@@ -12,7 +12,18 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.16`) / 最新进展
+## Latest Milestone (`v6.17`) / 最新进展
+
+- **V6.17 — `NVMTLDriver.bundle` WindowServer QoS & Read-Only Surface Cache (`#739/#781/#782/#796`), 64 MB VRAM Cap & `libnvmtl_translate.dylib` 6-PR Translator Upgrade (`#778–#785`)**
+  - **User-Space Metal Plugin (`patches/nvmtl-v6.17-qos-shader-wsk.patch`, `-DNVMTL_RELEASE=1`, 0 warnings)**:
+    - `#739`: Elevates `WindowServer`'s `nvmtl.execution` queue to `QOS_CLASS_USER_INTERACTIVE` for smoother compositing under load.
+    - `#782` & `#781`: Requests storage usage for eligible `MTLTextureUsageUnknown` textures and validates the full stencil-export PushConstant ABI.
+    - `#796` + `config/nvrm610.conf`: Enables `WindowServer` short-lived read-only private surface reuse (`400 ms` idle auto-purge, 64-bit random IOSurface cookie) with a 2 GB-VRAM-safe cap (`NVMTL_WS_PRIVATE_KEEP_MB=64`).
+  - **AIR→SPIR-V Shader Translator (`patches/nvmtl-v6.17-translator-fixes.patch`, Rust 1.98.1 Release)**:
+    - Applied `#778` (texture atomics spatial offset), `#779` (static-init integer width normalization), `#780` (`air.get_array_size_depth_*`), `#783` (inline splat/phi/return), `#784` (aggregate field pointer coercion), and `#785` (192-entry Uniform address table alignment), sanitized with `/usr/lib/libc++.1.dylib` and zero `/Users/` `LC_RPATH` for App Sandbox compatibility.
+  - See [docs/v6.17-nvmtl-qos-shader-translator.md](docs/v6.17-nvmtl-qos-shader-translator.md) for full details and live verification.
+
+### Previous V6.16 Milestone
 
 - **V6.16 (`0.44.0-v6.16`) — Sandboxed App Metal Fix (Apple Maps / WebKit / App Store), 5 Upstream NVMTL Rendering Fixes, VRAM Quarantine & Dual-Head Governor**
   - **Sandboxed App Vulkan ICD Fix (`libSPIRV-Tools.dylib` + `libvulkan_nouveau.dylib`, `config/nvmtl-allow.txt`)**:
