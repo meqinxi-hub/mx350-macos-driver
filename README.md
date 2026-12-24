@@ -12,6 +12,29 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
+## Supported & Compatible GPUs / 架构适用显卡清单
+
+本架构由 **`PascalGPU.kext`（Pascal SM 6.1 裸机驱动 + 580 PMU/NAFLL/MCLK）+ `PG106Accel.kext`（IOAccelerator 桥接）+ `NVMTLDriver` / `libnvmtl_translate` / `NVK`（Metal-over-Vulkan）+ `NMIntelFB.kext`（Intel Gen9 核显扫描输出）** 组成，**专为无 GSP 固件的 NVIDIA Pascal（10 系 / SM 6.1）架构设计**：
+
+### 1. 独显（dGPU）支持矩阵（NVIDIA Pascal 全系）
+
+| 适配等级 | 核心代号 | 涵盖显卡型号（桌面 / 移动 / 专业卡） | 现状与适配说明 |
+| --- | --- | --- | --- |
+| **✅ 已实机全功能验证（开箱可用）** | **GP107M** | **GeForce MX350** (`10de:1c94`, 2 GB GDDR5) | 本项目主力机已完整验证：PCIe Gen3 x4、580 PMU L2 电压 + NAFLL 动态调频（`405–1468 MHz`）、`2502 MHz` GDDR5、双屏零丢帧、S3 休眠唤醒与沙盒 App Metal。 |
+| **🟢 同核心高度兼容（微调即用）** | **GP107 / GP107M** | **GTX 1050**（桌面/移动 `10de:1c8d` / Max-Q）、**GTX 1050 Ti**（桌面/移动/Max-Q）、**GTX 1050 3GB**、**Quadro P400 / P600 / P620 / P1000 / P1000 Mobile** | 与 MX350 完全同颗 GP107 芯片（源码已内置 `10de:1c8d` 识别）；通常只需在 `Info.plist` 添加 PCI ID 并匹配对应卡的 VBIOS / 580 PMU 固件与显存频率即可。 |
+| **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP108** | **GT 1030**（GDDR5/DDR4）、**MX150**（`1D10`/`1D12`）、**MX230**、**MX250**（`1D13`/`1D52`）、**MX330**、**Quadro P500 / P520** | 同样为 Pascal SM 6.1 无直连或小显存卡；需补充 PCI ID、对应 `gp108` 580 PMU 固件、GPC/TPC 拓扑与显存训练参数。 |
+| **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP106** | **GTX 1060**（3G / 5G / 6G，桌面/移动/Max-Q）、**Quadro P2000 / P2200 / P3000 / P3200** | 架构同源；需适配 PCI ID、`gp106` 固件、显存容量（3–6 GB BO 池范围）与 GDDR5 训练参数；若为桌面卡或独显直连本，需另行搭配显示输出驱动。 |
+| **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP104 / GP102** | **GTX 1070 / 1070 Ti / 1080 / 1080 Ti**（含移动/Max-Q）、**TITAN X (Pascal) / TITAN Xp**、**Quadro P4000 / P4200 / P5000 / P5200 / P6000** | 需适配 PCI ID、`gp104`/`gp102` 固件、更大 VRAM 池与 GDDR5X（1080/1080 Ti/TITAN）显存训练逻辑；桌面直连显示需独立显示管线。 |
+
+### 2. 配套核显显示桥接（`NMIntelFB.kext`）
+- 适用于 **无独显直连（Muxless Optimus）** 的 **Intel 第 6–10 代 Gen9 / Gen9.5 核显笔记本**：Skylake（HD 520/530）、Kaby Lake（HD 620/630）、Coffee Lake / Whiskey Lake / Comet Lake（UHD 620/630，`8086:9b41` 已实机验证）。
+- **用户态渲染层**（`NVMTLDriver.bundle` + `libnvmtl_translate.dylib` 补丁集）不绑定核显型号，可与所有 NullMoth 系 macOS NVIDIA 驱动共享。
+
+### 3. ❌ 不适用本架构的显卡
+- **Turing / Ampere / Ada / Blackwell（GTX 1650 / 1660 / MX450 / MX550 / RTX 20 / 30 / 40 / 50 全系）**：带硬件 GSP 固件，请直接使用原生主线 [`nullmoth/nvidia-macos-driver`](https://github.com/nullmoth/nvidia-macos-driver)。
+- **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
+- **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
+
 ## Latest Milestone (`v6.18`) / 最新进展
 
 - **V6.18 — Fast CFG Shader Translation (`LY-NullMoth a016e36`), Safari WebGPU Fix (`#701`), JetBrains/Java2D Mask Fix (`HighDelay #88`) & Photoshop Buffer Fix (`#744`)**
