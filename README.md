@@ -12,7 +12,19 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
-## Latest Milestone (`v6.17`) / 最新进展
+## Latest Milestone (`v6.18`) / 最新进展
+
+- **V6.18 — Fast CFG Shader Translation (`LY-NullMoth a016e36`), Safari WebGPU Fix (`#701`), JetBrains/Java2D Mask Fix (`HighDelay #88`) & Photoshop Buffer Fix (`#744`)**
+  - **User-Space Metal Plugin (`patches/nvmtl-v6.18-plugin-jbr-ps.patch`, `-DNVMTL_RELEASE=1`, 0 warnings)**:
+    - `nullmoth #744`: Rebases unaligned Photoshop/compute storage buffer offsets to satisfy Vulkan/NVK alignment rules.
+    - `HighDelay #88` (`fix/jbr-mask-tile`): Fixes JetBrains IDE / Java2D Metal mask tile rendering glitches.
+  - **AIR→SPIR-V Shader Translator (`patches/nvmtl-v6.18-translator-cfg-webgpu.patch`, Rust 1.98.1 Release)**:
+    - `KSLengYu/LY-NullMoth a016e36`: Skips whole-CFG state-machine flattening for loop-bearing and `>16`-block functions (faster complex shader translation, fewer control-flow artifacts).
+    - `nullmoth #701`: Preserves argument-buffer textures in Safari WebGPU; sanitized for macOS App Sandbox (`/usr/lib/libc++.1.dylib`, 0 `/Users/` RPATHs).
+  - **Config Hardening (`config/nvrm610.conf`)**: Explicitly locks `NVMTL_FETCH_COPY=0` (avoiding `nvmtlAdvancePart` `WindowServer` crash on macOS 26.7.3) alongside `NVMTL_WS_PRIVATE_KEEP_MB=64`.
+  - See [docs/v6.18-shader-cfg-webgpu-jbr-ps.md](docs/v6.18-shader-cfg-webgpu-jbr-ps.md) for full details and live verification.
+
+### Previous V6.17 Milestone
 
 - **V6.17 — `NVMTLDriver.bundle` WindowServer QoS & Read-Only Surface Cache (`#739/#781/#782/#796`), 64 MB VRAM Cap & `libnvmtl_translate.dylib` 6-PR Translator Upgrade (`#778–#785`)**
   - **User-Space Metal Plugin (`patches/nvmtl-v6.17-qos-shader-wsk.patch`, `-DNVMTL_RELEASE=1`, 0 warnings)**:

@@ -1,0 +1,674 @@
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 2ab7902b9..ae0f988ba 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -945,7 +945,13 @@ impl Emitter {
+                     } else {
+                         crate::native::cfg::structured_plan_construct_tree(&candidate)
+                     };
+-                    if construct_tree_plan.is_none() && !skip_source_cfg_construction {
++                    let allow_whole_cfg_dispatch = has_convergent_barrier
++                        || (candidate.len() <= 16
++                            && crate::native::cfg::loop_forest_is_empty(&candidate));
++                    if construct_tree_plan.is_none()
++                        && !skip_source_cfg_construction
++                        && allow_whole_cfg_dispatch
++                    {
+                         match crate::native::cfg::renest_whole_cfg_dispatch(&candidate) {
+                             Ok(plan) => construct_tree_plan = Some(plan),
+                             Err(error) => {
+diff --git a/translator/translator/src/meta/embedded.rs b/translator/translator/src/meta/embedded.rs
+index f00a2f9bf..2a5e6fa81 100644
+--- a/translator/translator/src/meta/embedded.rs
++++ b/translator/translator/src/meta/embedded.rs
+@@ -27,6 +27,7 @@ pub struct EmbeddedTexture {
+     pub argument_index: u32,
+     pub dim: Dim,
+     pub arrayed: bool,
++    pub multisampled: bool,
+     pub comp: ImageComp,
+     pub storage_format: Option<TextureFormat>,
+     pub array_length: Option<u32>,
+@@ -109,11 +110,15 @@ pub(super) fn detect_embedded_samplers(
+ }
+ 
+ pub(super) fn body_uses_texture_intrinsic(ll: &str) -> bool {
+-    ll.contains("@air.sample_")
+-        || ll.contains("@air.gather_")
+-        || ll.contains("@air.read_texture")
+-        || ll.contains("@air.write_texture")
+-        || ll.contains("@air.write_imageblock_slice_to_texture")
++    // Query-only shaders still need the argument buffer's texture descriptor.
++    // Omitting it silently lowers dimensions to zero and sample/mip counts to one.
++    ll.split('@').skip(1).any(|symbol| {
++        let name = symbol
++            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
++            .next()
++            .unwrap_or_default();
++        crate::air_intrinsics::air_image_intrinsic(name)
++    })
+ }
+ 
+ pub(super) fn detect_embedded_textures(
+@@ -139,6 +144,7 @@ pub(super) fn detect_embedded_textures(
+                 argument_index: member.argument_index(tex_node),
+                 dim: shape.dimension.to_spirv_dim(),
+                 arrayed: shape.arrayed,
++                multisampled: shape.multisampled,
+                 comp: shape.component.to_image_comp(),
+                 storage_format: shape.storage_format,
+                 array_length: shape.array_length,
+diff --git a/translator/translator/src/native/emit_tiers.rs b/translator/translator/src/native/emit_tiers.rs
+index 657dbeb6b..983756cbc 100644
+--- a/translator/translator/src/native/emit_tiers.rs
++++ b/translator/translator/src/native/emit_tiers.rs
+@@ -782,6 +782,22 @@ pub fn emit_vulkan_spirv_all_buffers_raw(san_ll: &str) -> Result<Vec<u8>, String
+     .into_bytes())
+ }
+ 
++fn raw_buffers_require_indirect_addresses(parsed: &LlModule) -> bool {
++    // Keep directly bound word-buffer/atomic cursors in their existing raw
++    // representation. Only modules that load an indirect buffer pointer and
++    // already require address-based dereferences need BDA in this retry tier.
++    let loads_buffer_pointer = parsed.functions.iter().any(|function| {
++        function.carrier_insts().any(|inst| {
++            matches!(inst.result_ty, Some(LlType::Ptr(1 | 2)))
++                && inst
++                    .load()
++                    .as_deref()
++                    .is_some_and(|load| matches!(load.ptr.ty, LlType::Ptr(2)))
++        })
++    });
++    loads_buffer_pointer && requires_device_address_model(parsed)
++}
++
+ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
+     san_ll: &str,
+     kern: Option<&meta::KernMeta>,
+@@ -792,15 +808,19 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
+ ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
+     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
+     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
++    let requires_device_addresses = raw_buffers_require_indirect_addresses(&parsed);
+     mark_all_device_buffers_raw(&mut parsed, false);
+-    finalize_all_buffers_raw_emission(
+-        Emitter::new(parsed).with_known_plan_rejections(
+-            known_ordinary_plan_rejections,
+-            known_ownership_plan_rejections,
+-        ),
+-        buffer_layouts,
+-        &san_ll,
+-    )
++    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
++        known_ordinary_plan_rejections,
++        known_ownership_plan_rejections,
++    );
++    // Raw-first retries must retain the primary construction's address model:
++    // a dereferenced buffer pointer is still an address, including constant
++    // buffers nested in WebGPU argument groups.
++    if requires_device_addresses {
++        emitter = emitter.with_bda_device_pointers();
++    }
++    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
+ }
+ 
+ pub fn emit_vulkan_spirv_all_buffers_raw_with_workgroup(san_ll: &str) -> Result<Vec<u8>, String> {
+@@ -827,15 +847,16 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar(
+ ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
+     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
+     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
++    let requires_device_addresses = raw_buffers_require_indirect_addresses(&parsed);
+     mark_all_device_buffers_raw(&mut parsed, true);
+-    finalize_all_buffers_raw_emission(
+-        Emitter::new(parsed).with_known_plan_rejections(
+-            known_ordinary_plan_rejections,
+-            known_ownership_plan_rejections,
+-        ),
+-        buffer_layouts,
+-        &san_ll,
+-    )
++    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
++        known_ordinary_plan_rejections,
++        known_ownership_plan_rejections,
++    );
++    if requires_device_addresses {
++        emitter = emitter.with_bda_device_pointers();
++    }
++    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
+ }
+ 
+ pub fn emit_vulkan_spirv_all_buffers_raw_relooper_feed(san_ll: &str) -> Result<Vec<u8>, String> {
+diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
+index f1d647625..b8f6793d5 100644
+--- a/translator/translator/src/native/emitter/body/core_inst.rs
++++ b/translator/translator/src/native/emitter/body/core_inst.rs
+@@ -2086,6 +2086,21 @@ impl Emitter {
+         result_ty: LlType,
+         instructions: &mut Vec<Instruction>,
+     ) -> Result<(), String> {
++        // AIR can copy an opaque texture's single-word payload as i64 before
++        // inttoptr. Its sole use is the already identified texture handle, so
++        // emit the normal resource load under that handle's name. Do this before
++        // raw-buffer lowering, which must retain the descriptor-field sidecar
++        // rather than turn this resource into a physical buffer address.
++        if result_ty == LlType::Int(64) {
++            if let Some(pointer_name) = self.opaque_resource_payload_loads.get(&name).cloned() {
++                return self.emit_load_resolved_inner(
++                    pointer_name,
++                    load,
++                    LlType::Ptr(1),
++                    instructions,
++                );
++            }
++        }
+         let result_type = self.type_id(&result_ty)?;
+         let result = self.result_id(&name, &result_ty)?;
+         // DIAGNOSTIC (NVMTL_DEVHANDLE_TRACE=1): the id is allocated HERE, before any branch below picks
+@@ -2397,24 +2412,6 @@ impl Emitter {
+         if self.emit_trailing_byte_array_value_load(result, &result_ty, &load.ptr, instructions)? {
+             return Ok(());
+         }
+-        if result_ty == LlType::Int(64)
+-            && self
+-                .pointer_pointee_for_value(&load.ptr.value)?
+-                .is_some_and(|pointee| matches!(pointee, LlType::Ptr(1)))
+-        {
+-            if let Some(pointer_name) = self.opaque_resource_payload_loads.get(&name).cloned() {
+-                let pointer_ty = LlType::Ptr(1);
+-                let pointer_type = self.type_id(&pointer_ty)?;
+-                let pointer = self.result_id(&pointer_name, &pointer_ty)?;
+-                instructions.push(Self::inst(
+-                    Op::Load,
+-                    Some(pointer_type),
+-                    Some(pointer),
+-                    vec![Operand::IdRef(ptr)],
+-                ));
+-                return Ok(());
+-            }
+-        }
+         if let Some(pointee) = self.pointer_pointee_for_value(&load.ptr.value)? {
+             let pointee = self.resolve_type(&pointee)?;
+             if !types_compatible(&pointee, &result_ty) {
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 2ab7902b9..8305d45b8 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -1467,19 +1467,29 @@ impl Emitter {
+         for inst in tir.blocks.iter().flat_map(|block| &block.insts) {
+             inst.visit_uses(|name| *use_counts.entry(name.to_string()).or_default() += 1);
+         }
+-        self.opaque_resource_payload_loads
+-            .extend(
+-                self.bda_inttoptr_sources
+-                    .iter()
+-                    .filter_map(|(pointer, source)| {
+-                        let LlValue::Local(integer) = &source.value else {
+-                            return None;
+-                        };
+-                        (self.opaque_resource_pointers.contains(pointer)
+-                            && use_counts.get(integer) == Some(&1))
+-                        .then(|| (integer.clone(), pointer.clone()))
+-                    }),
+-            );
++        // This resource-copy idiom also occurs in raw-first sampler retries
++        // without BDA; discovering it must not depend on the address model.
++        self.opaque_resource_payload_loads.extend(
++            tir.blocks
++                .iter()
++                .flat_map(|block| &block.insts)
++                .filter(|inst| {
++                    inst.opcode == "inttoptr" && matches!(inst.result_ty, Some(LlType::Ptr(1)))
++                })
++                .filter_map(|inst| {
++                    let pointer = inst.result.as_ref()?;
++                    let source = inst.operands.first()?.as_typed_value()?;
++                    if source.ty != LlType::Int(64) {
++                        return None;
++                    }
++                    let LlValue::Local(integer) = &source.value else {
++                        return None;
++                    };
++                    (self.opaque_resource_pointers.contains(pointer)
++                        && use_counts.get(integer) == Some(&1))
++                    .then(|| (integer.clone(), pointer.clone()))
++                }),
++        );
+         self.seed_network_storage(&tir, &body_blocks, &f.params);
+         for network in
+             crate::native::emitter::pointer_network::null_rooted_pointer_networks(&body_blocks)
+diff --git a/translator/translator/src/passes/stage_input/mod.rs b/translator/translator/src/passes/stage_input/mod.rs
+index 6d53cebae..319c145bf 100644
+--- a/translator/translator/src/passes/stage_input/mod.rs
++++ b/translator/translator/src/passes/stage_input/mod.rs
+@@ -2568,8 +2568,11 @@ pub(in crate::passes) fn bindless_heap_var(
+         binding,
+     );
+     ctx.interface_buffer_var(var);
++    let multisampled = type_def_of(ctx, image_ty).is_some_and(|ty| {
++        ty.operands.get(4) == Some(&Operand::LiteralBit32(1))
++    });
+     ctx.image_array_vars
+-        .insert(var, (image_ty, dims, comp, false));
++        .insert(var, (image_ty, dims, comp, multisampled));
+     ctx.bindless_heap_vars.insert(image_ty, var);
+     var
+ }
+@@ -2629,8 +2632,11 @@ pub(in crate::passes) fn bindless_storage_heap_var(
+         binding,
+     );
+     ctx.interface_buffer_var(var);
++    let multisampled = type_def_of(ctx, image_ty).is_some_and(|ty| {
++        ty.operands.get(4) == Some(&Operand::LiteralBit32(1))
++    });
+     ctx.image_array_vars
+-        .insert(var, (image_ty, dims, comp, false));
++        .insert(var, (image_ty, dims, comp, multisampled));
+     ctx.bindless_heap_vars.insert(image_ty, var);
+     var
+ }
+@@ -2667,11 +2673,11 @@ fn register_embedded_textures(
+                 tex.comp,
+             )?;
+             (
+-                ctx.ty_storage_image(tex.dim, tex.arrayed, format, tex.comp),
++                ctx.ty_storage_image_ms(tex.dim, tex.arrayed, format, tex.comp, tex.multisampled),
+                 state,
+             )
+         } else {
+-            (ctx.ty_image(tex.dim, tex.arrayed, tex.comp), None)
++            (ctx.ty_image_ms(tex.dim, tex.arrayed, tex.comp, tex.multisampled), None)
+         };
+         if crate::reflect::bindless_fixed_fields_on()
+             && tex.storage_format.is_none()
+@@ -2737,7 +2743,7 @@ fn register_embedded_textures(
+         ctx.interface_buffer_var(var);
+         if let Some(length) = tex.array_length {
+             ctx.image_array_vars
+-                .insert(var, (image_ty, (tex.dim, tex.arrayed), tex.comp, false));
++                .insert(var, (image_ty, (tex.dim, tex.arrayed), tex.comp, tex.multisampled));
+             ctx.register_runtime_storage_image_value(
+                 var,
+                 tex.synthetic_texture_index,
+@@ -2798,6 +2804,9 @@ fn register_embedded_textures(
+         ));
+         ctx.image_dims.insert(lid, (tex.dim, tex.arrayed));
+         ctx.image_comp.insert(lid, tex.comp);
++        if tex.multisampled {
++            ctx.image_multisampled.insert(lid);
++        }
+         if tex.storage_format.is_some() {
+             ctx.image_storage.insert(lid);
+             ctx.register_runtime_storage_image_value(
+diff --git a/translator/translator/src/reflect/mod.rs b/translator/translator/src/reflect/mod.rs
+index 9f7736f63..99aabc56e 100644
+--- a/translator/translator/src/reflect/mod.rs
++++ b/translator/translator/src/reflect/mod.rs
+@@ -3149,7 +3149,7 @@ fn append_embedded_resources(
+             texture_shape: Some(TextureShape {
+                 dimension: TextureDimension::from_spirv_dim(embedded.dim),
+                 arrayed: embedded.arrayed,
+-                multisampled: false,
++                multisampled: embedded.multisampled,
+                 component: TextureComponent::from_image_comp(embedded.comp),
+                 writable: embedded.storage_format.is_some(),
+                 array_ref: embedded.array_length.is_some(),
+diff --git a/translator/translator/src/reflect/tests.rs b/translator/translator/src/reflect/tests.rs
+index 831cd641e..c2197f718 100644
+--- a/translator/translator/src/reflect/tests.rs
++++ b/translator/translator/src/reflect/tests.rs
+@@ -997,6 +997,7 @@ fn kernel_reflection_threadgroup_buffer_has_no_descriptor() {
+         argument_index: 0,
+         dim: spirv::Dim::Dim2D,
+         arrayed: false,
++        multisampled: false,
+         comp: crate::passes::ImageComp::Float,
+         storage_format: None,
+         array_length: Some(2),
+diff --git a/translator/translator/tests/argument_buffer_image_queries.rs b/translator/translator/tests/argument_buffer_image_queries.rs
+new file mode 100644
+index 000000000..0783c877f
+--- /dev/null
++++ b/translator/translator/tests/argument_buffer_image_queries.rs
+@@ -0,0 +1,109 @@
++use metal2vulkan::passes::{Stage, TransformOptions};
++use metal2vulkan::{disassemble, reflect_sanitized, translate_sanitized_native};
++
++fn shader(body: &str, kind: &str, declarations: &str) -> String {
++    format!(
++        r#"target triple = "air64_v28-apple-macosx26.7.0"
++%Group = type {{ ptr addrspace(1) }}
++define <4 x float> @fs(ptr addrspace(2) %group) {{
++entry:
++  %field = getelementptr inbounds %Group, ptr addrspace(2) %group, i64 0, i32 0
++  %tex = load ptr addrspace(1), ptr addrspace(2) %field, align 8
++{body}
++}}
++{declarations}
++!air.fragment = !{{!0}}
++!0 = !{{ptr @fs, !1, !2}}
++!1 = !{{!3}}
++!3 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
++!2 = !{{!4}}
++!4 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_name", !"Group", !"air.arg_name", !"group"}}
++!5 = !{{i32 0, i32 8, i32 0, !"{kind}", !"tex", !"air.indirect_argument", !6}}
++!6 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"{kind}", !"air.arg_name", !"tex"}}
++"#
++    )
++}
++
++fn assembly(ll: &str) -> String {
++    let dir = std::env::temp_dir().join(format!("m2v_arg_image_query_{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let spv = translate_sanitized_native(ll, Stage::Fragment, &dir).expect("translate");
++    disassemble(&spv).expect("disassemble")
++}
++
++#[test]
++fn query_only_argument_texture_keeps_dimensions_and_mip_levels() {
++    let ll = shader(
++        r#"  %width = call i32 @air.get_width_texture_2d(ptr addrspace(1) %tex, i32 2)
++  %levels = call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %tex)
++  %wf = uitofp i32 %width to float
++  %lf = uitofp i32 %levels to float
++  %v0 = insertelement <4 x float> zeroinitializer, float %wf, i32 0
++  %v1 = insertelement <4 x float> %v0, float %lf, i32 1
++  ret <4 x float> %v1"#,
++        "texture2d<float, read>",
++        "declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)\ndeclare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))",
++    );
++    let asm = assembly(&ll);
++    assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
++    assert!(asm.contains("OpImageQueryLevels"), "{asm}");
++}
++
++#[test]
++fn query_only_multisample_argument_texture_keeps_size_and_sample_count() {
++    for kind in [
++        "texture2d_ms<float, read>",
++        "texture2d_ms_array<uint, read>",
++    ] {
++        let suffix = if kind.contains("array") {
++            "2d_ms_array"
++        } else {
++            "2d_ms"
++        };
++        let ll = shader(
++            &format!(r#"  %width = call i32 @air.get_width_texture_{suffix}(ptr addrspace(1) %tex)
++  %samples = call i32 @air.get_num_samples_texture_{suffix}(ptr addrspace(1) %tex)
++  %wf = uitofp i32 %width to float
++  %sf = uitofp i32 %samples to float
++  %v0 = insertelement <4 x float> zeroinitializer, float %wf, i32 0
++  %v1 = insertelement <4 x float> %v0, float %sf, i32 1
++  ret <4 x float> %v1"#), kind,
++            &format!("declare i32 @air.get_width_texture_{suffix}(ptr addrspace(1))\ndeclare i32 @air.get_num_samples_texture_{suffix}(ptr addrspace(1))"),
++        );
++        let asm = assembly(&ll);
++        assert!(asm.contains("OpImageQuerySize "), "{asm}");
++        assert!(asm.contains("OpImageQuerySamples"), "{asm}");
++        assert!(!asm.contains("OpImageQuerySizeLod"), "{asm}");
++        let reflection =
++            reflect_sanitized(&ll, Stage::Fragment, TransformOptions::default()).unwrap();
++        let shape = reflection
++            .bindings
++            .iter()
++            .find_map(|b| b.texture_shape.as_ref())
++            .unwrap();
++        assert!(shape.multisampled);
++        assert_eq!(shape.arrayed, kind.contains("array"));
++    }
++}
++
++#[test]
++fn four_sample_argument_texture_resolve_fetches_samples_instead_of_mip_levels() {
++    let mut body = String::new();
++    for i in 0..4 {
++        body.push_str(&format!("  %s{i} = call {{ <4 x float>, i8 }} @air.read_texture_2d_ms.v4f32(ptr addrspace(1) %tex, <2 x i32> zeroinitializer, i32 {i}, i32 1)\n  %c{i} = extractvalue {{ <4 x float>, i8 }} %s{i}, 0\n"));
++    }
++    body.push_str("  %a = fadd <4 x float> %c0, %c1\n  %b = fadd <4 x float> %c2, %c3\n  %sum = fadd <4 x float> %a, %b\n  %mean = fmul <4 x float> %sum, <float 0.25, float 0.25, float 0.25, float 0.25>\n  ret <4 x float> %mean");
++    let ll = shader(&body, "texture2d_ms<float, read>", "declare { <4 x float>, i8 } @air.read_texture_2d_ms.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)");
++    let asm = assembly(&ll);
++    let fetches: Vec<_> = asm
++        .lines()
++        .filter(|line| line.contains("OpImageFetch"))
++        .collect();
++    assert_eq!(fetches.len(), 4, "{asm}");
++    assert!(
++        fetches
++            .iter()
++            .all(|line| line.contains(" Sample ") && !line.contains(" Lod ")),
++        "{asm}"
++    );
++}
+diff --git a/translator/translator/tests/argument_buffer_integer_resource.rs b/translator/translator/tests/argument_buffer_integer_resource.rs
+new file mode 100644
+index 000000000..b451bba79
+--- /dev/null
++++ b/translator/translator/tests/argument_buffer_integer_resource.rs
+@@ -0,0 +1,227 @@
++use metal2vulkan::passes::Stage;
++use metal2vulkan::{disassemble, translate_sanitized_native};
++use std::collections::{HashMap, HashSet};
++
++// Reduced from Metal's optimized copy of two texture2d members. The second
++// handle is loaded from the wrapper itself, through an opaque-pointer bitcast.
++// The uniform pointer forces raw argument-buffer lowering, as in WebGPU.
++const SHADER: &str = r#"target triple = "air64_v28-apple-macosx26.7.0"
++%Args = type { ptr addrspace(2), %"struct.metal::texture2d", %"struct.metal::texture2d" }
++%"struct.metal::texture2d" = type { ptr addrspace(1) }
++
++define <4 x float> @fs(ptr addrspace(2) %args, ptr addrspace(2) %smp) {
++entry:
++  %uf = getelementptr inbounds %Args, ptr addrspace(2) %args, i64 0, i32 0
++  %uniform = load ptr addrspace(2), ptr addrspace(2) %uf, align 8
++  %offset = load <4 x float>, ptr addrspace(2) %uniform, align 16
++  %field0 = getelementptr inbounds %Args, ptr addrspace(2) %args, i64 0, i32 1, i32 0
++  %tex0 = load ptr addrspace(1), ptr addrspace(2) %field0, align 8
++  %field1 = getelementptr inbounds %Args, ptr addrspace(2) %args, i64 0, i32 2
++  %bytes1 = bitcast ptr addrspace(2) %field1 to ptr addrspace(2)
++  %raw1 = load i64, ptr addrspace(2) %bytes1, align 8
++  %tex1 = inttoptr i64 %raw1 to ptr addrspace(1)
++  %s0 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex0, ptr addrspace(2) %smp, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
++  %s1 = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex1, ptr addrspace(2) %smp, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
++  %c0 = extractvalue { <4 x float>, i8 } %s0, 0
++  %c1 = extractvalue { <4 x float>, i8 } %s1, 0
++  %textures = fadd <4 x float> %c0, %c1
++  %sum = fadd <4 x float> %textures, %offset
++  ret <4 x float> %sum
++}
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++
++!air.fragment = !{!0}
++!0 = !{ptr @fs, !1, !2}
++!1 = !{!3}
++!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!2 = !{!4, !8}
++!4 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
++!5 = !{i32 0, i32 8, i32 0, !"float4*", !"uniform", !"air.indirect_argument", !9, i32 8, i32 8, i32 0, !"texture2d<float, sample>", !"t0", !"air.indirect_argument", !6, i32 16, i32 8, i32 0, !"texture2d<float, sample>", !"t1", !"air.indirect_argument", !7}
++!6 = !{i32 0, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t0"}
++!7 = !{i32 1, !"air.texture", !"air.location_index", i32 7, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}
++!8 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++!9 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*", !"air.arg_name", !"uniform"}
++"#;
++
++fn translate(ll: &str) -> Result<Vec<u8>, String> {
++    let dir = std::env::temp_dir().join(format!("m2v_integer_resource_{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    translate_sanitized_native(ll, Stage::Fragment, &dir)
++}
++
++fn sampled_texture_offsets(ll: &str) -> Vec<u32> {
++    let spv = translate(ll).expect("translate the actual shader without a fallback");
++    let asm = disassemble(&spv).expect("disassemble");
++    let mut definitions = HashMap::new();
++    let mut bindings = HashMap::new();
++    let mut constants = HashMap::new();
++    for line in asm.lines() {
++        let fields: Vec<_> = line.split_whitespace().collect();
++        if fields.first() == Some(&"OpDecorate") && fields.get(2) == Some(&"Binding") {
++            bindings.insert(fields[1], fields[3].parse::<u32>().unwrap());
++        }
++        if fields.get(1) == Some(&"=") {
++            definitions.insert(fields[0], fields[2..].to_vec());
++            if fields.get(2) == Some(&"OpConstant") {
++                constants.insert(fields[0], fields[4].parse::<u32>().unwrap());
++            }
++        }
++    }
++    let mut sampled = Vec::new();
++    for definition in definitions.values() {
++        if definition.first() != Some(&"OpSampledImage") {
++            continue;
++        }
++        let load = &definitions[definition[2]];
++        assert_eq!(
++            load[0], "OpLoad",
++            "the sampled texture is a descriptor load:\n{asm}"
++        );
++        let image_slot = &definitions[load[2]];
++        assert_eq!(image_slot[0], "OpAccessChain", "{asm}");
++        assert_eq!(
++            bindings[image_slot[2]], 0,
++            "the texture heap is bound: {asm}"
++        );
++        let masked_slot = &definitions[image_slot[3]];
++        assert_eq!(masked_slot[0], "OpBitwiseAnd", "{asm}");
++        let handle_word = &definitions[masked_slot[2]];
++        assert_eq!(handle_word[0], "OpLoad", "{asm}");
++        let field = &definitions[handle_word[2]];
++        assert_eq!(field[0], "OpInBoundsAccessChain", "{asm}");
++        assert_eq!(bindings[field[2]], 1, "the argument buffer is bound: {asm}");
++        sampled.push(4 * constants[field[4]]);
++    }
++    sampled.sort_unstable();
++    assert_eq!(sampled.len(), 2, "both texture samples remain:\n{asm}");
++    assert_eq!(
++        sampled.iter().collect::<HashSet<_>>().len(),
++        2,
++        "the two texture fields retain distinct resource payloads:\n{asm}"
++    );
++    sampled
++}
++
++#[test]
++fn integer_copied_texture_keeps_the_same_bindings_as_a_pointer_load() {
++    let canonical = SHADER.replace(
++        "  %raw1 = load i64, ptr addrspace(2) %bytes1, align 8\n  %tex1 = inttoptr i64 %raw1 to ptr addrspace(1)",
++        "  %tex1 = load ptr addrspace(1), ptr addrspace(2) %bytes1, align 8",
++    );
++    assert_eq!(sampled_texture_offsets(SHADER), vec![8, 16]);
++    assert_eq!(
++        sampled_texture_offsets(SHADER),
++        sampled_texture_offsets(&canonical)
++    );
++}
++
++#[test]
++fn an_integer_load_of_the_inner_pointer_also_keeps_its_binding() {
++    let inner = SHADER.replace("i64 0, i32 2\n", "i64 0, i32 2, i32 0\n");
++    assert_eq!(
++        sampled_texture_offsets(&inner),
++        sampled_texture_offsets(SHADER)
++    );
++}
++
++#[test]
++fn a_texture_only_group_keeps_integer_handles_without_device_addressing() {
++    let ll = SHADER
++        .replace(
++            "  %uniform = load ptr addrspace(2), ptr addrspace(2) %uf, align 8\n",
++            "",
++        )
++        .replace(
++            "  %offset = load <4 x float>, ptr addrspace(2) %uniform, align 16\n",
++            "",
++        )
++        .replace("  %sum = fadd <4 x float> %textures, %offset\n", "")
++        .replace("ret <4 x float> %sum", "ret <4 x float> %textures");
++    let asm = disassemble(&translate(&ll).expect("translate without nested uniform pointers"))
++        .expect("disassemble");
++    assert!(!asm.contains("PhysicalStorageBuffer64"), "{asm}");
++    assert_eq!(sampled_texture_offsets(&ll), vec![8, 16]);
++}
++
++#[test]
++fn the_sampler_retry_retains_nested_uniform_buffer_addresses() {
++    // The real retry reads its samplers from an argument group, rather than
++    // receiving an already loaded sampler as a direct function parameter.
++    let ll = SHADER
++        .replace(
++            "%Args = type",
++            "%Samplers = type { ptr addrspace(2) }\n%Args = type",
++        )
++        .replace("ptr addrspace(2) %smp) {", "ptr addrspace(2) %samplers) {")
++        .replace(
++            "entry:\n",
++            "entry:\n  %sf = getelementptr inbounds %Samplers, ptr addrspace(2) %samplers, i64 0, i32 0\n  %smp = load ptr addrspace(2), ptr addrspace(2) %sf, align 8\n",
++        )
++        .replace(
++            "!8 = !{i32 1, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}",
++            "!8 = !{i32 1, !\"air.indirect_buffer\", !\"air.buffer_size\", i32 8, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.struct_type_info\", !10, !\"air.arg_type_name\", !\"Samplers\", !\"air.arg_name\", !\"samplers\"}",
++        )
++        + r#"
++!10 = !{i32 0, i32 8, i32 0, !"sampler", !"smp", !"air.indirect_argument", !11}
++!11 = !{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++"#;
++    let spv = metal2vulkan::with_argument_buffer_samplers(|| translate(&ll))
++        .expect("translate the raw-first sampler retry");
++    let asm = disassemble(&spv).expect("disassemble");
++    assert!(
++        asm.contains("PhysicalStorageBuffer64") && asm.contains("OpConvertUToPtr"),
++        "the nested uniform is dereferenced instead of replaced with zero:\n{asm}"
++    );
++}
++
++#[test]
++fn separate_uniform_and_texture_groups_keep_both_texture_samples() {
++    let split = SHADER
++        .replace(
++            "%Args = type { ptr addrspace(2),",
++            "%Uniforms = type { ptr addrspace(2) }\n%Args = type {",
++        )
++        .replace(
++            "ptr addrspace(2) %smp) {",
++            "ptr addrspace(2) %smp, ptr addrspace(2) %uniforms) {",
++        )
++        .replace(
++            "%uf = getelementptr inbounds %Args, ptr addrspace(2) %args",
++            "%uf = getelementptr inbounds %Uniforms, ptr addrspace(2) %uniforms",
++        )
++        .replace("i64 0, i32 1, i32 0\n", "i64 0, i32 0, i32 0\n")
++        .replace("i64 0, i32 2\n", "i64 0, i32 1\n")
++        .replace("!2 = !{!4, !8}", "!2 = !{!4, !8, !10}")
++        .replace(
++            "!\"air.buffer_size\", i32 24",
++            "!\"air.buffer_size\", i32 16",
++        )
++        .replace(
++            "i32 0, i32 8, i32 0, !\"float4*\", !\"uniform\", !\"air.indirect_argument\", !9, ",
++            "",
++        )
++        .replace(
++            "i32 8, i32 8, i32 0, !\"texture2d<float, sample>\", !\"t0\"",
++            "i32 0, i32 8, i32 0, !\"texture2d<float, sample>\", !\"t0\"",
++        )
++        .replace(
++            "i32 16, i32 8, i32 0, !\"texture2d<float, sample>\", !\"t1\"",
++            "i32 8, i32 8, i32 0, !\"texture2d<float, sample>\", !\"t1\"",
++        );
++    let split = split
++        + r#"
++!10 = !{i32 2, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !11, !"air.arg_type_name", !"Uniforms", !"air.arg_name", !"uniforms"}
++!11 = !{i32 0, i32 8, i32 0, !"float4*", !"uniform", !"air.indirect_argument", !9}
++"#;
++    assert_eq!(sampled_texture_offsets(&split), vec![0, 8]);
++}
++
++#[test]
++fn an_observed_integer_payload_is_not_silently_replaced_with_a_texture() {
++    let observed = SHADER
++        .replace("  %tex1 = inttoptr", "  %isnull = icmp eq i64 %raw1, 0\n  %tex1 = inttoptr")
++        .replace("  ret <4 x float> %sum", "  %result = select i1 %isnull, <4 x float> zeroinitializer, <4 x float> %sum\n  ret <4 x float> %result");
++    let error = translate(&observed)
++        .expect_err("an additionally observed payload still requires integer semantics");
++    assert!(error.contains("unknown SSA value %tex1"), "{error}");
++}

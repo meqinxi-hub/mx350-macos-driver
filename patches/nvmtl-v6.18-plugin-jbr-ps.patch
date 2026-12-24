@@ -1,0 +1,883 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 8dbba0129..2a75ea4ce 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -58,6 +58,10 @@ typedef int (*nvmtl_refl_fc_fn)(const char *ll, const char *stage,
+ static nvmtl_lower_fn xlate_lower;
+ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, uint32_t *, char *, size_t);
+ static nvmtl_lower_ex_fn xlate_lower_ex;
++typedef int (*nvmtl_rebase_storage16_fn)(const uint8_t *, size_t, uint8_t **, size_t *, uint32_t *);
++static nvmtl_rebase_storage16_fn xlate_rebase_storage16;
++typedef int (*nvmtl_rebase_storage_fn)(const uint8_t *, size_t, uint8_t **, size_t *, uint32_t *, uint32_t);
++static nvmtl_rebase_storage_fn xlate_rebase_storage;
+ typedef int (*nvmtl_to_uniform_fn)(const uint8_t *, size_t, uint8_t **, size_t *, char *, size_t);
+ static nvmtl_to_uniform_fn xlate_to_uniform;   /* the table of an unlowered module moved to a Uniform block */
+ static nvmtl_translate_fn xlate;
+@@ -163,6 +167,8 @@ static int nvmtl_xlate_ready(void) {
+                 xlate ? "" : " - it has NO nvmtl_translate"); }
+         xlate_lower = (nvmtl_lower_fn)dlsym(h, "nvmtl_lower_buffer_addresses");
+         xlate_lower_ex = (nvmtl_lower_ex_fn)dlsym(h, "nvmtl_lower_buffer_addresses_ex");
++        xlate_rebase_storage16 = (nvmtl_rebase_storage16_fn)dlsym(h, "nvmtl_rebase_storage16");
++        xlate_rebase_storage = (nvmtl_rebase_storage_fn)dlsym(h, "nvmtl_rebase_storage");
+         xlate_to_uniform = (nvmtl_to_uniform_fn)dlsym(h, "nvmtl_table_to_uniform");
+         if (!xlate_to_uniform) nvlog("translate: no nvmtl_table_to_uniform in this translator - a module that address lowering refuses is refused outright while the table is Uniform");
+         xlate_promote_uniform = (nvmtl_promote_uniform_fn)dlsym(h, "nvmtl_promote_gl_uniform");
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 393654cba..a5f245598 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -434,6 +434,7 @@ static int g_wide;
+ static PFN_vkCmdSetLineWidth pvkCmdSetLineWidth;
+ static int g_pstat;
+ static int g_compute_unchecked;   /* compute pipelines skip buffer bounds checks (see device creation) */
++static int g_robust_buffer;       /* robustBufferAccess is enabled for graphics and guarded compute fallbacks */
+ /* Spare mapped bytes after every buffer allocation once compute runs unchecked: a Metal kernel reading a little past a
+  * buffer's end (Apple GPUs tolerate it) then reads mapped memory instead of faulting the channel. Pool sub-allocations
+  * already have mapped neighbours; this covers the end of each standalone allocation and each pool block.
+@@ -592,16 +593,21 @@ static int nvmtl_storage_view_needed(uint32_t format, int requested, int native_
+ }
+ 
+ /* Every compute pipeline creation goes through here, so the no-bounds-check choice cannot miss a site. */
+-static VkResult nvmtl_create_compute_pipeline(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
+-                                              const VkAllocationCallbacks *allocator, VkPipeline *out)
++static VkResult nvmtl_create_compute_pipeline_g(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
++                                                const VkAllocationCallbacks *allocator, VkPipeline *out, int guard_storage)
+ {
+     VkComputePipelineCreateInfo ci = *info;
+     VkPipelineRobustnessCreateInfoEXT rob = { VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT, ci.pNext,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT };
+-    if (g_compute_unchecked) ci.pNext = &rob;
++    if (g_compute_unchecked && !guard_storage) ci.pNext = &rob;
+     return pvkCreateComputePipelines(dev, cache, 1, &ci, allocator, out);
+ }
++static VkResult nvmtl_create_compute_pipeline(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
++                                              const VkAllocationCallbacks *allocator, VkPipeline *out)
++{
++    return nvmtl_create_compute_pipeline_g(dev, cache, info, allocator, out, 0);
++}
+ #undef DECL
+ #define LOAD_I(f) do { p##f = (PFN_##f)pvkGetInstanceProcAddr(g_inst, #f); if (!p##f) { nvlog("vk: missing %s", #f); return -1; } } while (0);
+ #define LOAD_D(f) do { p##f = (PFN_##f)pvkGetDeviceProcAddr(g_dev, #f);   if (!p##f) { nvlog("vk: missing %s", #f); return -1; } } while (0);
+@@ -767,11 +773,11 @@ int nvmtl_vk_pipeline_stats(void *pipe, char *out, size_t n)
+     }
+     return 0;
+ }
+-static VkResult nvmtl_opaque_CreateComputePipelines(VkDevice dev, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *info, const VkAllocationCallbacks *allocator, void **out)
++static VkResult nvmtl_opaque_CreateComputePipelines_g(VkDevice dev, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *info, const VkAllocationCallbacks *allocator, void **out, int guard_storage)
+ {
+     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
+     VkPipeline handle = VK_NULL_HANDLE;
+-    VkResult result = nvmtl_create_compute_pipeline(dev, cache, info, allocator, &handle);
++    VkResult result = nvmtl_create_compute_pipeline_g(dev, cache, info, allocator, &handle, guard_storage);
+     if (result == VK_SUCCESS) *out = handle;
+     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
+     return result;
+@@ -1452,6 +1458,7 @@ static int nvmtl_vk_initialize(void)
+     // cost (GB7 raw_process compiles every uchar4 store into 4 branch-guarded byte stores with it on).
+     { const char *nr = getenv("NVMTL_NO_ROBUST"); if (nr && nr[0] == '1') enabled.robustBufferAccess = VK_FALSE; }
+ #endif
++    g_robust_buffer = enabled.robustBufferAccess == VK_TRUE;
+     nvlog("vk: robustBufferAccess %s", enabled.robustBufferAccess ? "ON (out-of-range buffer reads return zeros)" : supported.robustBufferAccess ? "OFF (NVMTL_NO_ROBUST=1, measurement only)" : "ABSENT - out-of-range buffer reads can fault the channel");
+     g_sampler_anisotropy = supported.samplerAnisotropy == VK_TRUE;
+     nvlog("vk: sampler anisotropy %d (max %g), mirror-clamp-to-edge %d", g_sampler_anisotropy,
+@@ -1663,12 +1670,16 @@ int nvmtl_vk_init(void) {
+ }
+ const char *nvmtl_vk_device_name(void) { return g_state == 1 ? g_name : "(vulkan down)"; }
+ void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm) {
+-    int up = g_state == 1;
+-    if (layers) *layers = up ? g_lim.maxImageArrayLayers : 0;
+-    if (shared_bytes) *shared_bytes = up ? g_lim.maxComputeSharedMemorySize : 0;
+-    if (wg) { wg[0] = up ? g_lim.maxComputeWorkGroupSize[0] : 0; wg[1] = up ? g_lim.maxComputeWorkGroupSize[1] : 0; wg[2] = up ? g_lim.maxComputeWorkGroupSize[2] : 0; }
+-    if (wg_inv) *wg_inv = up ? g_lim.maxComputeWorkGroupInvocations : 0;
+-    if (sm) *sm = up ? g_sm_count : 0;
++    const int initialized = atomic_load(&g_up_ns) != 0;
++    if (layers) *layers = initialized ? g_lim.maxImageArrayLayers : 0;
++    if (shared_bytes) *shared_bytes = initialized ? g_lim.maxComputeSharedMemorySize : 0;
++    if (wg) {
++        wg[0] = initialized ? g_lim.maxComputeWorkGroupSize[0] : 0;
++        wg[1] = initialized ? g_lim.maxComputeWorkGroupSize[1] : 0;
++        wg[2] = initialized ? g_lim.maxComputeWorkGroupSize[2] : 0;
++    }
++    if (wg_inv) *wg_inv = initialized ? g_lim.maxComputeWorkGroupInvocations : 0;
++    if (sm) *sm = initialized ? g_sm_count : 0;
+ }
+ 
+ void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align) {
+@@ -3093,7 +3104,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
+                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
+                  uint32_t lastdyn[2]; void *lasttab[2];
+                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
+-                 uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
++                 uint32_t lastgl[2]; uint32_t last_storage_bias[2][3]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
+                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
+                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
+@@ -4280,12 +4291,14 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
+ }
+ #define NVMTL_E78_HAS(m, i) (!(m) || (((m)[(i) >> 6] >> ((i) & 63)) & 1))
+ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
+-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform);
++                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform,
++                                             const uint32_t *storage_bias);
+ static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
+-{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL); }
++{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL, NULL); }
+ #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
+ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
+-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)
++                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform,
++                                             const uint32_t *storage_bias)
+ {
+     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
+     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
+@@ -4382,9 +4395,15 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
+         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
+         const VkDescriptorBufferInfo *pb = NULL; const VkDescriptorImageInfo *pi = NULL;
+         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
++            const uint32_t slot_bit = i < NVMTL_NBUF ? 1u << i : 0;
++            const bool rebased = storage_bias && sl &&
++                ((storage_bias[0] & slot_bit) ||
++                 ((storage_bias[1] & slot_bit) && !(sl->off & 1)) ||
++                 ((storage_bias[2] & slot_bit) && !(sl->off & 3)));
+             if (i == NVMTL_ADDRESS_BINDING) pb = &addressInfo;
+-            else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
+-                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
++            else if (sl && sl->kind == NVMTL_SLOT_BUF && ((sl->off % NVMTL_SSBO_ALIGN) == 0 || rebased)) {
++                bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off & ~(size_t)(NVMTL_SSBO_ALIGN - 1), VK_WHOLE_SIZE };
++                pb = &bi[i];
+             } else {
+                 if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                 pb = &dummyB;
+@@ -4466,9 +4485,11 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+         }
+         uniform = &uniformInfo;
+     }
++    const uint32_t no_bias[3] = {0};
++    const uint32_t *storage_bias = which == 0 ? p->storage_bias : no_bias;
+     if (!t || !nvmtl_enc78_on(NVMTL_E78_H3))
+         return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], p->gmask_ok ? p->gmask[which] : NULL,
+-            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform);
++            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform, storage_bias);
+     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
+     // The masks without the framebuffer-fetch set when they exist; otherwise the masks that count it, which are a
+     // superset and so always safe. Falling straight to "all" would write every descriptor on every draw of a pipeline
+@@ -4485,6 +4506,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+     const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
+     const int sametb = !memcmp(t->lasttb[which], tb, sizeof notb)
+         && t->lastgl[which] == p->gl_uniform_layout
++        && !memcmp(t->last_storage_bias[which], storage_bias, sizeof no_bias)
+         && (!uniform || (t->lastubuf[which] == uniform->buffer && t->lasturange[which] == uniform->range));
+     int live = sametb && t->last[which] && !t->dirty[which] && t->last_idx[which] < c->nsets
+                && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
+@@ -4531,11 +4553,12 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
+         }
+         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
+     }
+-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
++    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform, storage_bias);
+     if (!s) return s;
+     t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
+     memcpy(t->lasttb[which], tb, sizeof notb);
+     t->lastgl[which] = p->gl_uniform_layout;
++    memcpy(t->last_storage_bias[which], storage_bias, sizeof no_bias);
+     t->lastubuf[which] = uniform ? uniform->buffer : VK_NULL_HANDLE;
+     t->lasturange[which] = uniform ? uniform->range : 0;
+     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
+@@ -6158,6 +6181,24 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     }
+     cs = data.bytes; n = data.length;
+     if (nvmtl_vk_init()) return -1;
++    uint32_t storage_bias[3] = {0};
++    if (g_robust_buffer && g_lim.minStorageBufferOffsetAlignment == NVMTL_SSBO_ALIGN &&
++        (xlate_rebase_storage || xlate_rebase_storage16)) {
++        static BOOL include_image_formats;
++        static dispatch_once_t once;
++        dispatch_once(&once, ^{
++            include_image_formats = [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.adobe.Photoshop"];
++        });
++        uint8_t *rebased = NULL;
++        size_t rebased_size = 0;
++        int result = xlate_rebase_storage
++            ? xlate_rebase_storage(data.bytes, data.length, &rebased, &rebased_size, storage_bias, include_image_formats)
++            : xlate_rebase_storage16(data.bytes, data.length, &rebased, &rebased_size, &storage_bias[1]);
++        if (!result) {
++            data = [NSData dataWithBytes:rebased length:rebased_size];
++            xlate_free(rebased, rebased_size);
++        }
++    }
+     if (ensure_descriptors()) return -1;
+     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
+         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
+@@ -6171,6 +6212,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     out->stex_hi[0] = nvmtl_spirv_stex_hi(cs, n);
+     nvmtl_spirv_texel_mask(cs, n, out->tbm[0]); memset(out->tbm[1], 0, sizeof out->tbm[1]);
+     out->tbany = (out->tbm[0][0] | out->tbm[0][1] | out->tbm[0][2] | out->tbm[0][3]) != 0;
++    memcpy(out->storage_bias, storage_bias, sizeof storage_bias);
+     out->lin = nvmtl_spirv_has_specid(cs, n / 4, 3);
+     out->bmask_ok = (uint32_t)nvmtl_spirv_bmask(cs, n, out->bmask);
+     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
+@@ -6185,7 +6227,8 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
+         out->layout, VK_NULL_HANDLE, -1 };
+-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
++    VKCK(nvmtl_opaque_CreateComputePipelines_g(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe,
++                                               nvmtl_compute_has_storage_bias(out)), "vkCreateComputePipelines");
+     out->mod = mod;
+     return 0;
+ }
+@@ -6257,7 +6300,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
+         VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
+             (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
+-        VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found);
++        VkResult r = nvmtl_create_compute_pipeline_g(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found,
++                                                     nvmtl_compute_has_storage_bias(p));
+         if (r != VK_SUCCESS) {
+             if (found) pvkDestroyPipeline(g_dev, found, NULL);
+             nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
+@@ -7194,7 +7238,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
+ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
+ {
+     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
+-    VkDescriptorSet s[3] = { nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
++    VkDescriptorSet s[3] = { nvmtl_compute_has_storage_bias(p) ? nvmtl_snapshot_set_c(c, 0, p) : nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
+                              nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
+     if (!s[0] || !s[1]) { c->nobind = 1; return; }
+     c->nobind = 0;
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 7366d13db..e7dcb0a49 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -55,6 +55,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint64_t bmask[4]; uint32_t bmask_ok;
+     uint64_t gmask[2][4]; uint32_t gmask_ok;
+     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
++    uint32_t storage_bias[3];
+     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
+     uint64_t shape_identity;
+     uint32_t lin;
+@@ -69,6 +70,10 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
+     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
+ } nvk_pipeline;
++static inline int nvmtl_compute_has_storage_bias(const nvk_pipeline *p)
++{
++    return p->storage_bias[0] || p->storage_bias[1] || p->storage_bias[2];
++}
+ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
+ typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
+ #include "nvmtl_sampler_desc.h"
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+index 9e0d23708..af53e3776 100644
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -816,6 +816,7 @@ mod table_ubo;
+ mod g2_inline;
+ mod linearize;
+ mod uniform_cbuf;
++mod storage_offset;
+ 
+ // Pipeline-local GL optimization. The caller identifies the Metal slot from AIR;
+ // failure leaves its already compiled physical-address pipeline available.
+@@ -843,6 +844,46 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
+     }
+ }) }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn nvmtl_rebase_storage16(
++    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
++) -> i32 {
++    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
++        if mask.is_null() { return -1; }
++        let mut masks = [0; 3];
++        let result = nvmtl_rebase_storage(data, len, out, out_len, masks.as_mut_ptr(), 0);
++        if result == 0 { *mask = masks[1]; }
++        result
++    })
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn nvmtl_rebase_storage(
++    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
++    include_image_formats: u32,
++) -> i32 {
++    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
++        if data.is_null() || out.is_null() || out_len.is_null() || masks.is_null() {
++            return -1;
++        }
++        match storage_offset::rebase(
++            std::slice::from_raw_parts(data, len),
++            include_image_formats != 0,
++        ) {
++            Ok(Some((bytes, bindings))) => {
++                let mut bytes = bytes.into_boxed_slice();
++                *out = bytes.as_mut_ptr();
++                *out_len = bytes.len();
++                std::ptr::copy_nonoverlapping(bindings.as_ptr(), masks, bindings.len());
++                std::mem::forget(bytes);
++                0
++            }
++            Ok(None) => 1,
++            Err(_) => -1,
++        }
++    })
++}
++
+ #[cfg(test)]
+ mod gl_translation_tests {
+     use super::*;
+diff --git a/translator/wrapper/src/storage_offset.rs b/translator/wrapper/src/storage_offset.rs
+new file mode 100644
+index 000000000..25a0d5330
+--- /dev/null
++++ b/translator/wrapper/src/storage_offset.rs
+@@ -0,0 +1,401 @@
++// Rebase scalar compute accesses on an aligned storage descriptor.
++// The GPU still performs bounds checks through that descriptor.
++use crate::buffer_addresses::TABLE_BINDING;
++use rspirv::{
++    binary::Assemble,
++    dr::{Instruction, Operand},
++    spirv::*,
++};
++use std::collections::HashMap;
++
++fn id(operand: &Operand) -> Option<u32> {
++    match operand {
++        Operand::IdRef(value) => Some(*value),
++        _ => None,
++    }
++}
++
++pub fn rebase(bytes: &[u8], include_image_formats: bool) -> Result<Option<(Vec<u8>, [u32; 3])>, String> {
++    let mut module = rspirv::dr::load_bytes(bytes).map_err(|error| error.to_string())?;
++    let defs: HashMap<_, _> = module
++        .all_inst_iter()
++        .filter_map(|instruction| Some((instruction.result_id?, instruction.clone())))
++        .collect();
++    let decoration = |target, kind| {
++        module
++            .annotations
++            .iter()
++            .find_map(|ann| match ann.operands.as_slice() {
++                [Operand::IdRef(var), Operand::Decoration(dec), Operand::LiteralBit32(value)]
++                    if *var == target && *dec == kind =>
++                {
++                    Some(*value)
++                }
++                _ => None,
++            })
++    };
++    let pointee = |pointer| defs.get(&pointer)?.operands.get(1).and_then(id);
++    let globals = &module.types_global_values;
++    let table = globals.iter().find(|var| {
++        var.class.opcode == Op::Variable
++            && var.result_id.is_some_and(|v| {
++                decoration(v, Decoration::Binding) == Some(TABLE_BINDING)
++                    && decoration(v, Decoration::DescriptorSet) == Some(0)
++            })
++    });
++    let Some(table) = table else { return Ok(None) };
++    let table_id = table.result_id.unwrap();
++    let Some(Operand::StorageClass(storage)) = table.operands.first() else {
++        return Ok(None);
++    };
++    let storage = *storage;
++    let Some(table_elem) = table
++        .result_type
++        .and_then(pointee)
++        .and_then(|block| defs.get(&block)?.operands.first().and_then(id))
++        .and_then(|array| defs.get(&array)?.operands.first().and_then(id))
++    else {
++        return Ok(None);
++    };
++    let int_type = |value, width, signed| {
++        defs.get(&value).is_some_and(|def| {
++            def.class.opcode == Op::TypeInt
++                && def.operands == [Operand::LiteralBit32(width), Operand::LiteralBit32(signed)]
++        })
++    };
++    // Both table forms used by the plugin contain 64-bit entries. Leave
++    // older uvec2 tables and other table layouts to the existing path.
++    if !int_type(table_elem, 64, 0) {
++        return Ok(None);
++    }
++    let uint = globals
++        .iter()
++        .find_map(|i| i.result_id.filter(|v| int_type(*v, 32, 0)));
++    let Some(uint) = uint else { return Ok(None) };
++    let mut roots = HashMap::new();
++    for var in globals {
++        if var.class.opcode != Op::Variable
++            || var.operands.first() != Some(&Operand::StorageClass(StorageClass::StorageBuffer))
++        {
++            continue;
++        }
++        let root = var.result_id.unwrap();
++        let Some(binding) = decoration(root, Decoration::Binding) else {
++            continue;
++        };
++        if binding >= 32 || decoration(root, Decoration::DescriptorSet) != Some(0) {
++            continue;
++        }
++        let Some(block) = var
++            .result_type
++            .and_then(pointee)
++            .and_then(|ty| defs.get(&ty))
++        else {
++            continue;
++        };
++        let [Operand::IdRef(array)] = block.operands.as_slice() else {
++            continue;
++        };
++        let Some(array_def) = defs.get(array) else {
++            continue;
++        };
++        if block.class.opcode != Op::TypeStruct || array_def.class.opcode != Op::TypeRuntimeArray {
++            continue;
++        }
++        let Some(element) = array_def
++            .operands
++            .first()
++            .and_then(id)
++            .and_then(|ty| defs.get(&ty))
++        else {
++            continue;
++        };
++        if !matches!(element.class.opcode, Op::TypeInt | Op::TypeFloat) {
++            continue;
++        }
++        let shift = match (element.operands.first(), decoration(*array, Decoration::ArrayStride)) {
++            (Some(Operand::LiteralBit32(8)), Some(1)) if include_image_formats => 0,
++            (Some(Operand::LiteralBit32(16)), Some(2)) => 1,
++            (Some(Operand::LiteralBit32(32)), Some(4)) if include_image_formats => 2,
++            _ => continue,
++        };
++        let zero_member_offset = module.annotations.iter().any(|ann| {
++            ann.class.opcode == Op::MemberDecorate
++                && ann.operands == [
++                    Operand::IdRef(block.result_id.unwrap()),
++                    Operand::LiteralBit32(0),
++                    Operand::Decoration(Decoration::Offset),
++                    Operand::LiteralBit32(0),
++                ]
++        });
++        if zero_member_offset {
++            roots.insert(root, (binding, shift));
++        }
++    }
++    for instruction in module
++        .functions
++        .iter()
++        .flat_map(|function| &function.blocks)
++        .flat_map(|block| &block.instructions)
++    {
++        for (position, operand) in instruction.operands.iter().enumerate() {
++            let Some(root) = id(operand).filter(|root| roots.contains_key(root)) else {
++                continue;
++            };
++            let valid = position == 0
++                && matches!(
++                    instruction.class.opcode,
++                    Op::AccessChain | Op::InBoundsAccessChain
++                )
++                && instruction.operands.len() == 3
++                && instruction
++                    .operands
++                    .get(1)
++                    .and_then(id)
++                    .and_then(|v| defs.get(&v))
++                    .is_some_and(|def| {
++                        def.class.opcode == Op::Constant
++                            && def.operands == [Operand::LiteralBit32(0)]
++                    })
++                && instruction
++                    .operands
++                    .get(2)
++                    .and_then(id)
++                    .and_then(|v| defs.get(&v)?.result_type)
++                    .is_some_and(|ty| ty == uint || ty == table_elem);
++            if !valid {
++                roots.remove(&root);
++            }
++        }
++    }
++    if roots.is_empty() {
++        return Ok(None);
++    }
++
++    let mut next = module.header.as_ref().ok_or("no SPIR-V header")?.bound;
++    let mut fresh = || {
++        let value = next;
++        next += 1;
++        value
++    };
++    let boolean = globals
++        .iter()
++        .find(|i| i.class.opcode == Op::TypeBool)
++        .and_then(|i| i.result_id);
++    let pointer_args = vec![Operand::StorageClass(storage), Operand::IdRef(table_elem)];
++    let mut declarations = Vec::new();
++    let pointer = globals
++        .iter()
++        .find_map(|i| {
++            (i.class.opcode == Op::TypePointer && i.operands == pointer_args)
++                .then_some(i.result_id)
++                .flatten()
++        })
++        .unwrap_or_else(|| {
++            let pointer = fresh();
++            declarations.push(Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(pointer),
++                pointer_args,
++            ));
++            pointer
++        });
++    let boolean = boolean.unwrap_or_else(|| {
++        let ty = fresh();
++        declarations.push(Instruction::new(Op::TypeBool, None, Some(ty), vec![]));
++        ty
++    });
++    let mut constants = HashMap::new();
++    for constant in roots
++        .values()
++        .map(|&(binding, _)| binding)
++        .chain([0, 1, 2, 15, 0x3fff_fff0, 0x3fff_ffff, 0x7fff_fff0, 0x7fff_ffff, 0xffff_fff0, 0xffff_ffff])
++    {
++        constants.entry(constant).or_insert_with(|| {
++            let result = fresh();
++            declarations.push(Instruction::new(
++                Op::Constant,
++                Some(uint),
++                Some(result),
++                vec![Operand::LiteralBit32(constant)],
++            ));
++            result
++        });
++    }
++    let mut emit = |code: &mut Vec<Instruction>, op, ty, operands| {
++        let result = fresh();
++        code.push(Instruction::new(op, Some(ty), Some(result), operands));
++        result
++    };
++    let u32_id = |value| Operand::IdRef(constants[&value]);
++    let mut masks = [0; 3];
++    for block in module
++        .functions
++        .iter_mut()
++        .flat_map(|function| &mut function.blocks)
++    {
++        let mut rewritten = Vec::new();
++        for mut instruction in std::mem::take(&mut block.instructions) {
++            if let Some(&(binding, shift)) = instruction
++                .operands
++                .first()
++                .and_then(id)
++                .and_then(|root| roots.get(&root))
++            {
++                let r = Operand::IdRef;
++                let original = id(&instruction.operands[2]).unwrap();
++                let original_type = defs[&original].result_type.unwrap();
++                let max_index = u32::MAX >> shift;
++                let index_limit = u32_id(max_index & !15);
++                let (limit, index) = if original_type == uint {
++                    (index_limit, original)
++                } else {
++                    let limit = emit(&mut rewritten, Op::UConvert, table_elem, vec![index_limit]);
++                    (
++                        r(limit),
++                        emit(&mut rewritten, Op::UConvert, uint, vec![r(original)]),
++                    )
++                };
++                // Guard the index before narrowing or adding the bias. An
++                // excessive index stays out of bounds in the aligned view.
++                let valid = emit(
++                    &mut rewritten,
++                    Op::ULessThan,
++                    boolean,
++                    vec![r(original), limit],
++                );
++                let at = emit(
++                    &mut rewritten,
++                    Op::AccessChain,
++                    pointer,
++                    vec![r(table_id), u32_id(0), u32_id(binding)],
++                );
++                let address = emit(&mut rewritten, Op::Load, table_elem, vec![r(at)]);
++                let low = emit(&mut rewritten, Op::UConvert, uint, vec![r(address)]);
++                let low = emit(
++                    &mut rewritten,
++                    Op::BitwiseAnd,
++                    uint,
++                    vec![r(low), u32_id(15)],
++                );
++                let bias = emit(
++                    &mut rewritten,
++                    Op::ShiftRightLogical,
++                    uint,
++                    vec![r(low), u32_id(shift)],
++                );
++                let adjusted = emit(&mut rewritten, Op::IAdd, uint, vec![r(index), r(bias)]);
++                let adjusted = emit(
++                    &mut rewritten,
++                    Op::Select,
++                    uint,
++                    vec![r(valid), r(adjusted), u32_id(max_index)],
++                );
++                instruction.class = Instruction::new(Op::AccessChain, None, None, vec![]).class;
++                instruction.operands[2] = r(adjusted);
++                masks[shift as usize] |= 1 << binding;
++            }
++            rewritten.push(instruction);
++        }
++        block.instructions = rewritten;
++    }
++    if masks == [0; 3] {
++        return Ok(None);
++    }
++    module.types_global_values.extend(declarations);
++    module.header.as_mut().unwrap().bound = next;
++    Ok(Some((
++        module
++            .assemble()
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect(),
++        masks,
++    )))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use spirv_tools::{assembler::Assembler, val::Validator};
++
++    fn shader(width: u32, offset: u32) -> Vec<u8> {
++        let capability = match width {
++            8 => "OpCapability StorageBuffer8BitAccess",
++            16 => "OpCapability StorageBuffer16BitAccess",
++            _ => "",
++        };
++        let stride = width / 8;
++        let source = format!(
++            r#"OpCapability Shader
++OpCapability Int64
++{capability}
++OpMemoryModel Logical GLSL450
++OpEntryPoint GLCompute %main "main" %output %table
++OpExecutionMode %main LocalSize 1 1 1
++OpDecorate %pixels ArrayStride {stride}
++OpDecorate %output_block Block
++OpMemberDecorate %output_block 0 Offset {offset}
++OpDecorate %output DescriptorSet 0
++OpDecorate %output Binding 4
++OpDecorate %addresses ArrayStride 8
++OpDecorate %table_block Block
++OpMemberDecorate %table_block 0 Offset 0
++OpDecorate %table DescriptorSet 0
++OpDecorate %table Binding {TABLE_BINDING}
++%void = OpTypeVoid
++%u32 = OpTypeInt 32 0
++%u64 = OpTypeInt 64 0
++%zero = OpConstant %u32 0
++%index = OpConstant %u32 3
++%pixels = OpTypeRuntimeArray {scalar}
++%output_block = OpTypeStruct %pixels
++%output_ptr = OpTypePointer StorageBuffer %output_block
++%pixel_ptr = OpTypePointer StorageBuffer {scalar}
++%addresses = OpTypeRuntimeArray %u64
++%table_block = OpTypeStruct %addresses
++%table_ptr = OpTypePointer StorageBuffer %table_block
++%output = OpVariable %output_ptr StorageBuffer
++%table = OpVariable %table_ptr StorageBuffer
++%fn = OpTypeFunction %void
++%main = OpFunction %void None %fn
++%entry = OpLabel
++%at = OpInBoundsAccessChain %pixel_ptr %output %zero %index
++%pixel = OpLoad {scalar} %at Aligned {stride}
++OpStore %at %pixel Aligned {stride}
++OpReturn
++OpFunctionEnd"#,
++            scalar = if width == 32 { "%u32" } else { "%scalar" },
++        );
++        let source = if width == 32 {
++            source
++        } else {
++            source.replace("%zero =", &format!("%scalar = OpTypeInt {width} 0\n%zero ="))
++        };
++        spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
++            .assemble(&source, Default::default())
++            .unwrap()
++            .as_bytes()
++            .to_vec()
++    }
++
++    #[test]
++    fn rebases_byte_word_and_dword_descriptors() {
++        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
++        for (shift, width) in [8, 16, 32].into_iter().enumerate() {
++            let input = shader(width, 0);
++            assert_eq!(rebase(&input, false).unwrap().is_some(), width == 16);
++            let (output, masks) = rebase(&input, true).unwrap().unwrap();
++            let mut expected = [0; 3];
++            expected[shift] = 1 << 4;
++            assert_eq!(masks, expected);
++            let words: Vec<u32> = output
++                .chunks_exact(4)
++                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
++                .collect();
++            validator.validate(&words, None).unwrap();
++        }
++        assert!(rebase(&shader(32, 16), true).unwrap().is_none());
++    }
++}
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index d30d0bbba..a1a4c579c 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -2667,6 +2667,24 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
+     nvlog_every("pipeline key: %s %s spv-fnv %08x air %s%s%s pipe %p", stage, fn->_fname.UTF8String ?: "-", x, air,
+           fn->_specName.length ? " fc " : "", fn->_specName.length ? fn->_specName.UTF8String : "", pipe);
+ }
++static BOOL nvmtl_jbr_mask_pipeline(NVMTLFunction *vs, NVMTLFunction *fs, MTLVertexDescriptor *vd) {
++    NSString *v = vs->_fname, *f = fs->_fname;
++    if (![v hasPrefix:@"vert_txt"] || !vs->_lib || vs->_lib != fs->_lib) return NO;
++    BOOL pair = ([v isEqualToString:@"vert_txt_col"] && [f isEqualToString:@"frag_txt_col"]) ||
++                ([v isEqualToString:@"vert_txt_tp"] && [f isEqualToString:@"frag_txt_tp"]) ||
++                ([v isEqualToString:@"vert_txt_grad"] && ([f isEqualToString:@"frag_txt_grad"] ||
++                  [f isEqualToString:@"frag_txt_lin_grad"] || [f isEqualToString:@"frag_txt_rad_grad"]));
++    if (!pair || ![vs->_lib isKindOfClass:[NVMTLLibrary class]]) return NO;
++    NSDictionary *stages = ((NVMTLLibrary *)vs->_lib)->_stages;
++    if (!stages[@"frag_gmc_text"] || !stages[@"vert_txt_col"] || !stages[@"frag_txt_col"] ||
++        !stages[@"vert_txt_grad"] || !stages[@"frag_txt_rad_grad"]) return NO;
++    MTLVertexAttributeDescriptor *pos = vd.attributes[0], *uv = vd.attributes[1];
++    return vd.layouts[0].stride == 16 && vd.layouts[0].stepRate == 1 &&
++           vd.layouts[0].stepFunction == MTLVertexStepFunctionPerVertex &&
++           pos.bufferIndex == 0 && pos.offset == 0 && pos.format == MTLVertexFormatFloat2 &&
++           uv.bufferIndex == 0 && uv.offset == 8 && uv.format == MTLVertexFormatFloat2;
++}
++
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
+     if (err) *err = nil;
+     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
+@@ -2735,6 +2753,8 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
+     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
+     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
++    if (cvk && d.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm && [vf->_fname hasPrefix:@"vert_txt_"])
++        ps->_jbrMaskQuads = nvmtl_jbr_mask_pipeline(vf, ff, d.vertexDescriptor);
+     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,
+         blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
+     if (blend.enabled || blend.write_mask != 0xf) nvlog("pipeline: blend %u rgb(%u,%u,op %u) alpha(%u,%u,op %u) vkmask %x", blend.enabled,
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index a5fe8cf10..8648cfa40 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -134,7 +134,7 @@ extern id gNVMTLMainDevice;
+   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
+ @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
+   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
+-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
++  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; BOOL _jbrMaskQuads;
+   NVMTLFunction *_descVert, *_descFrag; /* _descriptor's functions, read once instead of two property sends per draw */ } @end
+ @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
+   // _resSets: the residency sets this queue was given. A set retains its allocations, so holding the
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 00d62b709..684cb69e6 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -6556,6 +6556,28 @@ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUIn
+     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
+ }
+ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
++typedef struct { float x, y, u, v; } nvmtl_jbr_vertex;
++_Static_assert(sizeof(nvmtl_jbr_vertex) == 16, "JBR vertex ABI");
++static void nvmtl_center_jbr_full_tiles(uint8_t *dst, size_t len) {
++    nvmtl_jbr_vertex q[6];
++    if (len > 4096 || len % sizeof(q)) return;
++    for (size_t off = 0; off < len; off += sizeof(q)) {
++        memcpy(q, dst + off, sizeof(q));
++        unsigned i = 0;
++        while (i < 6 && q[i].u == 224.0f / 256.0f && q[i].v == 128.0f / 160.0f) ++i;
++        if (i != 6) continue;
++        float x0 = q[0].x, y0 = q[0].y, x1 = q[2].x, y1 = q[2].y;
++        if (!(x1 > x0 && y1 > y0 && y1 - y0 <= 32.0f && isfinite(x1 - x0)) ||
++            q[1].x != x1 || q[1].y != y0 || q[3].x != x1 || q[3].y != y1 ||
++            q[4].x != x0 || q[4].y != y1 || q[5].x != x0 || q[5].y != y0) continue;
++        for (i = 0; i < 6; ++i) {
++            q[i].u = 224.5f / 256.0f;
++            q[i].v = 128.5f / 160.0f;
++        }
++        memcpy(dst + off, q, sizeof(q));
++    }
++}
++
+ - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
+     size_t roff = 0;
+     NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
+@@ -6564,7 +6586,12 @@ - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUIn
+         nb = [NVMTLBuffer new];
+         if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
+     }
+-    if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
++    if (nb->_b.map) {
++        uint8_t *dst = (uint8_t *)nb->_b.map + roff;
++        memcpy(dst, bytes, len);
++        if (set == NVMTL_SET_VERTEX && i == 0 && _ps && _ps->_jbrMaskQuads)
++            nvmtl_center_jbr_full_tiles(dst, len);
++    }
+     if (nvmtl_hz_bind_buffer(&_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
+     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
+     if (!ring) {
+diff --git a/tools/JbrMaskProbe.java b/tools/JbrMaskProbe.java
+new file mode 100644
+index 000000000..96d9865e6
+--- /dev/null
++++ b/tools/JbrMaskProbe.java
+@@ -0,0 +1,42 @@
++import java.awt.*;
++import java.awt.image.BufferedImage;
++import java.awt.image.VolatileImage;
++
++public class JbrMaskProbe {
++    public static void main(String[] args) {
++        GraphicsConfiguration gc = GraphicsEnvironment.getLocalGraphicsEnvironment()
++                .getDefaultScreenDevice().getDefaultConfiguration();
++        if (!gc.getClass().getName().equals("sun.java2d.metal.MTLGraphicsConfig"))
++            throw new IllegalStateException("Need Java2D Metal, got " + gc);
++        VolatileImage target = gc.createCompatibleVolatileImage(324, 48, Transparency.OPAQUE);
++        try {
++            for (int attempt = 0; attempt < 3; attempt++) {
++                if (target.validate(gc) == VolatileImage.IMAGE_INCOMPATIBLE ||
++                        !target.getCapabilities().isAccelerated())
++                    throw new IllegalStateException("Need an accelerated surface");
++                Graphics2D g = target.createGraphics();
++                try {
++                    g.setColor(Color.BLACK);
++                    g.fillRect(0, 0, 324, 48);
++                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
++                    g.setColor(Color.WHITE);
++                    g.fillRoundRect(10, 6, 304, 34, 16, 16);
++                } finally {
++                    g.dispose();
++                }
++                BufferedImage image = target.getSnapshot();
++                if (target.contentsLost()) continue;
++                int missing = 0;
++                for (int x = 12; x < 312; x++)
++                    if (image.getRGB(x, 18) != Color.WHITE.getRGB()) missing++;
++                if (missing != 0 || image.getRGB(0, 18) != Color.BLACK.getRGB())
++                    throw new AssertionError("Bad mask fill, missing interior pixels: " + missing);
++                System.out.println("PASS: Metal rounded rectangle fill");
++                return;
++            }
++            throw new IllegalStateException("Surface lost on every attempt");
++        } finally {
++            target.flush();
++        }
++    }
++}
