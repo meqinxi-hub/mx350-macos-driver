@@ -259,6 +259,7 @@ constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 }
 
 static volatile bool gIfbHdmiLive = false;
+static IOService *gIfbNubFBs[2] = {};    // dual-head: [0]=eDP Pipe A, [1]=HDMI Pipe B
 static uint8_t  gIfbHdmiEdid[256] = {};
 static uint32_t gIfbHdmiEdidBlocks = 0;
 
@@ -751,7 +752,12 @@ public:
         if (ordinal && fCurReady) { curPtes(true); if (fCurPlaneOn) curApplyPlane(true); else setCursorState(fCurX, fCurY, fCurVisible); }
         if (ordinal) {
             blSetDisplayPower(true);
-            if (fHdmiWasOnSleep) { fHdmiWasOnSleep = false; (void)hdmiSet(1); }
+            if (fHdmiWasOnSleep) {
+                fHdmiWasOnSleep = false;
+                if (hdmiSet(1) > 0 && fHdmiOn) {
+                    if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) h1->hdmiNotifyHead1(true);
+                }
+            }
         }
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         ifb_trail("sp-done");
@@ -932,7 +938,6 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_sample, CTLTYPE_STRING | CTLFLAG_RD | CT
 // intelfb-0013: the Intel GPU whose panel this driver shows, kept by NMIntelFBClaim when the framebuffer sits under NVRM
 static IOPCIDevice *gIfbPCI = nullptr;
 static IOService *gIfbNubFB = nullptr;   // intelfb-0014: head 0 framebuffer on the nub
-static IOService *gIfbNubFBs[2] = {};    // dual-head: [0]=eDP Pipe A, [1]=HDMI Pipe B
 static uint32_t gIfbK5[NVK5_TIMING_WORDS];   // intelfb-0015: head 0 timing
 static uint32_t gIfbK5s[2][NVK5_TIMING_WORDS];
 static NMIntelFB::HdmiTiming gIfbHdmiTim = {};
@@ -3142,12 +3147,19 @@ int NMIntelFB::hdmiSet(int mode)
     for (int l = 1; l < 8; l++) wr(kPlaneWm(fHdmiPipe, l), 0u);
     wr(kPlaneWmTrans(fHdmiPipe), pWm0);
     wr(kPlaneBufCfg(fHdmiPipe), (469u << 16) | 254u);
-    wr(PLANE_STRIDE(fHdmiPipe), (fRowBytes / 64u) & 0x7FFu);
+    uint32_t planeW = fWidth, planeH = fHeight, planeStride = fRowBytes;
+    uint32_t curSurf = (fRamMode > 0) ? (fRamGgtt[fFront] | fSurfLow) : (fSurf | fSurfLow);
+    if (gIfbHdmiOwnedByHead1) {
+        if (NMIntelFB *h1 = OSDynamicCast(NMIntelFB, gIfbNubFBs[1])) {
+            planeW = h1->fWidth; planeH = h1->fHeight; planeStride = h1->fRowBytes;
+            if (h1->fRamMode > 0) curSurf = h1->fRamGgtt[h1->fFront] | h1->fSurfLow;
+        }
+    }
+    wr(PLANE_STRIDE(fHdmiPipe), (planeStride / 64u) & 0x7FFu);
     wr(kPlanePos(fHdmiPipe), 0u);
-    wr(PLANE_SIZE(fHdmiPipe), ((fHeight - 1u) << 16) | (fWidth - 1u));
+    wr(PLANE_SIZE(fHdmiPipe), ((planeH - 1u) << 16) | (planeW - 1u));
     wr(kPlaneOffset(fHdmiPipe), 0u);
     wr(PLANE_CTL(fHdmiPipe), (1u << 31) | (4u << 24));   // Enable, Gen9 XRGB8888, linear
-    const uint32_t curSurf = (fRamMode > 0) ? (fRamGgtt[fFront] | fSurfLow) : (fSurf | fSurfLow);
     wr(PLANE_SURF(fHdmiPipe), curSurf);
 
     // 8. Enable Transcoder B
@@ -3216,7 +3228,11 @@ void NMIntelFB::hdmiNotifyHead1(bool connected)
     gIfbHdmiLive = connected;
     if (connected && fRegs && fPipe >= 0) {
         for (unsigned b = 0; b < (unsigned)fRamMode; b++) ramPtes(b, true);
-        if (fRamMode > 0) wr(PLANE_SURF(fPipe), fRamGgtt[fFront] | fSurfLow);
+        if (fRamMode > 0) {
+            wr(PLANE_STRIDE(fPipe), (fRowBytes / 64u) & 0x7FFu);
+            wr(PLANE_SIZE(fPipe), ((fHeight - 1u) << 16) | (fWidth - 1u));
+            wr(PLANE_SURF(fPipe), fRamGgtt[fFront] | fSurfLow);
+        }
         if (fCurReady) {
             curPtes(true);
             curApplyPlane(true);
