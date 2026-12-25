@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Based on NMIntelFB from nullmoth/nvidia-macos-driver (Copyright (c) 2026 NullMoth Systems).
+// Modifications Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
+//   (Gen9 Comet Lake 2K HDMI GMBUS/DPLL2, Hardware Gamma LUT, 128x128 HW cursor,
+//    triple-buffer RAM scanout, S3 backlight fade-in, and 0.2.3 one-shot boot guard).
+//
 // NMIntelFB: framebuffer for the built-in panel of laptops whose panel is wired to an Intel GPU macOS has no driver for
 // (display versions 12-20: Tiger Lake, Rocket Lake, Alder Lake, Raptor Lake, Meteor Lake, Arrow Lake, Lunar Lake).
 //

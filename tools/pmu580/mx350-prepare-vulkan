@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
 # Boot-time firmware staging for MX350 PascalGPU (v6.14: one-shot guarded PMU-580 ACR-v1).
 LOG=/var/log/mx350-vulkan-prepare.log
 exec >>"$LOG" 2>&1

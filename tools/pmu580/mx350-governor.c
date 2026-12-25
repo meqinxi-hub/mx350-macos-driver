@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
+ *
  * mx350-governor.c - Safe NAFLL-only dynamic GPC2CLK auto-governor for PascalGPU V6.11f+.
  *
  * NEVER touches MCLK (zero FB_PAUSE, zero BAR1 conflict, zero screen corruption).

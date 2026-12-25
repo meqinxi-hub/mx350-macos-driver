@@ -4,7 +4,7 @@
 >
 > - 本项目为**非官方、纯开源、非商业性质**的独立技术研究与学习项目，与 **Apple Inc.** 及 **NVIDIA Corporation** 无任何隶属、合作、授权或背书关系。文中提及的 macOS、Metal、NVIDIA、GeForce、Pascal、Intel 等名称均为其各自权利人的注册商标，仅作兼容性说明使用。
 > - 本仓库及所有 GitHub Releases **不提供任何 macOS 系统镜像、闭源软件、NVIDIA 官方闭源驱动或专有固件下载**；GPU 启动所需微码需由用户自行从 `linux-firmware` 或官方公开驱动包中提取并放于本地，仓库内仅保留 SHA-256 校验白名单。
-> - 本项目自身代码采用 [MIT License](LICENSE) 开源；集成/编译的 Mesa 26.3 NVK、NullMoth、LLVM、Vulkan-Loader、SPIRV-Tools、zlib 等第三方开源组件均完整保留其原始开源协议与版权声明，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+> - 本项目自身代码及修改采用 [GNU GPL-3.0 License](LICENSE)（`GPL-3.0-only`）开源：**任何基于本仓库的二次修改、重新打包或分发均须保留原始版权声明与仓库出处，并同步公开修改后的源码**；集成/编译的 Mesa 26.3 NVK、NullMoth、PascalPost、LLVM、Vulkan-Loader、SPIRV-Tools、zlib 等第三方开源组件均完整保留其原始开源协议与版权声明，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 

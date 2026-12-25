@@ -1,6 +1,6 @@
 # Third-Party Licenses & Firmware Policy
 
-This repository (`mx350-macos-driver`) is an independent, non-commercial open-source project released under the **MIT License** (see `LICENSE`).
+This repository (`mx350-macos-driver`, https://github.com/meqinxi-hub/mx350-macos-driver) is an independent, non-commercial open-source project released under the **GNU General Public License v3.0 (`GPL-3.0-only`)** (see `LICENSE`). Any modification, repackaging, or redistribution of this project or its binaries must preserve the original copyright notices and license terms and make corresponding modified source code available under GPL-3.0.
 
 ## 1. No Proprietary Firmware or Closed-Source Binaries Included
 
@@ -42,9 +42,15 @@ OTHER DEALINGS IN THE SOFTWARE.
 - **License**: MIT License
 - **Source**: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/nouveau
 
+### PascalPost (Original Base of `kexts/PascalGPU/PascalGPU.cpp`)
+- **Original Author**: Stefano Mastrodonato
+- Subsequent MX350 / GP107 modifications (580 PMU LS RTOS, NAFLL/Vcore scaling, GDDR5 MCLK training, 16-channel PFIFO Runlist, `VK_EXT_external_memory_host` Selector 19, S3 sleep/wake) are Copyright © 2026 `meqinxi-hub` and licensed under `GPL-3.0-only`.
+
 ### NullMoth (`nvidia-macos-driver` — `NVMTLDriver`, `libnvmtl_translate`, `NMIntelFB`, `PG106Accel`)
+- **Copyright**: Copyright © 2026 NullMoth Systems and contributors.
+- **License**: Upstream `nullmoth/nvidia-macos-driver` is licensed under `GPL-3.0-only` (note: `kexts/PG106Accel/pg106-accel.cpp` preserves its original `PolyForm-Noncommercial-1.0.0` file header from its upstream snapshot).
 - **Source**: https://github.com/nullmoth/nvidia-macos-driver
-- Patches in `patches/` and user-space Metal-over-Vulkan builds follow upstream open-source licensing and attribution.
+- Subsequent MX350 / Intel Gen9 modifications (`meqinxi-hub`) preserve all upstream copyright headers and attribution.
 
 ### LLVM Project (`air-runtime/libLLVM.dylib`)
 - **License**: Apache License v2.0 with LLVM Exceptions (`Apache-2.0 WITH LLVM-exception`)

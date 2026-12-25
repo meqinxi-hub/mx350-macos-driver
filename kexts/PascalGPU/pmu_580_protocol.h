@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
+ *
  * pmu_580_protocol.h - GP10x PMU LS RTOS 580.x ABI used by Pascal board
  *                      FIRMWARE loading, super-surface FBQ RPC and the
  *                      board-object clock/voltage path (NAFLL, VIN, VFE).

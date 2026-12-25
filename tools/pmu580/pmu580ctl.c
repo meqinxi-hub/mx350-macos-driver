@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
+ *
  * pmu580ctl.c - Admin CLI for PascalGPU V6.6b PMU 580 LS RTOS (selectors 2, 4, 18).
  *
  * Usage:

@@ -2,6 +2,9 @@
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * MX350 / PascalGPU modifications (movntiq copy, 6-slot LRU, triple-buffer telemetry,
+ * IOAccelPascalBridge) Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver).
  */
 
 // PG106Accel: the IOAccelerator for the Pascal GP106 (GTX 1060 Mobile) that the PG106 kext drives.

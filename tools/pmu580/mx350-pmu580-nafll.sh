@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
 # Boot-time 580 PMU NAFLL init + GPC2 1442.812 MHz lock for MX350.
 # Kill switch: touch /var/db/mx350-pmu580-nafll-off
 LOG=/var/log/mx350-pmu580-nafll.log

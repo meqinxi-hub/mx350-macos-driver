@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
 # Enable NMIntelFB's Gen9 triple-buffered RAM scanout (debug.nmintelfb_ram=3) once the panel kext has registered
 # the sysctl. Kill switch: create /var/db/mx350-ram-scanout-off and reboot (or sysctl debug.nmintelfb_ram=0 live).
 LOG=/var/log/mx350-ram-scanout.log

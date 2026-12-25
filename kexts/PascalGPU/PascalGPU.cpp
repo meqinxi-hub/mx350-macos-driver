@@ -1,4 +1,10 @@
-// PascalGPU 0.43.0 (was PascalPost 0.42.0; renamed, no functional change). Based on PascalPost by Stefano Mastrodonato.
+// SPDX-License-Identifier: GPL-3.0-only
+// Based on PascalPost by Stefano Mastrodonato.
+// Modifications Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
+//   (GP107/MX350 580 PMU LS RTOS, NAFLL/Vcore scaling, GDDR5 MCLK training,
+//    16-channel PFIFO Runlist, host-page import Selector 19, and S3 sleep/wake).
+//
+// PascalGPU 0.46.0-v7.0 (originally PascalPost 0.42.0).
 //
 // PRIMO KEXT CHE SCRIVE SULLA GPU. Si attiva solo con il boot-arg -ppost: senza, probe() rifiuta il
 // dispositivo e lo prende PascalProbe (punteggio più basso). Tutto quello che scrive è volatile

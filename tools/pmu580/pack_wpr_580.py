@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
 """pack_wpr_580.py - Build GP107/MX350 580.196.11 WPR blob (PMU + SEC2 v2 + FECS + GPCCS).
 
 Follows nouveau gp102_acr_wpr_layout / gp102_acr_wpr_build / nvkm_acr_lsfw_load_sig_image_desc_v2
