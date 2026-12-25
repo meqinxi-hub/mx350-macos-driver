@@ -16,6 +16,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -91,6 +92,14 @@ static uint32_t read_temp_c(io_service_t gpu) {
     return (uint32_t)t;
 }
 
+static bool read_live_flips(uint64_t *out) {
+    int64_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("debug.nmintelfb_flips", &v, &sz, NULL, 0) != 0 || v < 0) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
 static kern_return_t call_op(io_connect_t conn, uint64_t op, uint64_t arg, uint64_t out[4]) {
     uint64_t in[2] = { op, arg };
     uint32_t cnt = 4;
@@ -133,13 +142,15 @@ int main(int argc, char **argv) {
 
     uint64_t prevFlips = 0, prevWait = 0, prevH0 = 0, prevH1 = 0, prevChangeNs = now_ns();
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait, &prevH0, &prevH1);
-    int highTicks = 0, downTicks = 0, idleTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0;
-    double lastFps = 0.0, lastBusyPct = 0.0;
+    uint64_t prevLiveFlips = 0, prevLiveNs = now_ns();
+    bool haveLive = read_live_flips(&prevLiveFlips);
+    int highTicks = 0, downTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0, statsTicks = 0;
+    double lastFps = 0.0, lastBusyPct = 0.0, liveFps = 0.0;
     int lastHeads = 1;
     uint64_t prevMonoSec = now_ns() / 1000000000ull, prevUpSec = uptime_sec();
 
     while (!g_stop && !kill_switch_active()) {
-        sleep(1); // 1000 ms poll (matches PG106Accel 2000 ms publishStats cleanly)
+        usleep(200000); // 200 ms poll for instant drag/animation boost via live debug.nmintelfb_flips
         if (g_stop || kill_switch_active()) break;
 
         // Detect S3 sleep/wake via MONOTONIC_RAW vs UPTIME_RAW divergence (>= 2s sleep gap)
@@ -156,15 +167,16 @@ int main(int argc, char **argv) {
                 nafllRetryTicks = 0;
                 highTicks = 0;
                 downTicks = 0;
-                idleTicks = 0;
                 havePrev = false;
+                haveLive = read_live_flips(&prevLiveFlips);
+                prevLiveNs = now_ns();
             }
         }
         prevMonoSec = curMonoSec;
         prevUpSec = curUpSec;
 
         // Re-try attaching PG106Accel if it appeared late after boot
-        if (!accel && ++retryAccelTicks >= 5) {
+        if (!accel && ++retryAccelTicks >= 25) {
             retryAccelTicks = 0;
             accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PG106Accel"));
             if (accel) {
@@ -182,7 +194,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "mx350-governor: PS-nafll-lut-ready=No while PMU ready, op=5 (nafll-init) kr=0x%x\n",
                             (unsigned)nkr);
                     fflush(stderr);
-                    nafllRetryTicks = 10;
+                    nafllRetryTicks = 50;
                 } else {
                     nafllRetryTicks--;
                 }
@@ -196,111 +208,115 @@ int main(int argc, char **argv) {
         }
 
         // Refresh live BAR0 NV_THERM_TEMP / Vcore / LUT telemetry every 2s via op=0 (~5 us)
-        if (++telemTicks >= 2) {
+        if (++telemTicks >= 10) {
             telemTicks = 0;
             uint64_t tin[2] = { 0, 0 }, tout[4] = {};
             uint32_t toutCnt = 4;
             (void)IOConnectCallScalarMethod(conn, 18, tin, 2, tout, &toutCnt);
         }
 
-        uint64_t flips = prevFlips, waitUs = prevWait, h0 = prevH0, h1 = prevH1;
-        bool ok = accel && read_accel_stats(accel, &flips, &waitUs, &h0, &h1);
-        uint32_t tempC = read_temp_c(gpu);
         uint64_t tNow = now_ns();
 
-        // Only recompute rates when PG106AccelStats actually advances (or after >2.5s quiet).
-        // Normalize dual-head totals by active display heads (max(dh0, dh1) FPS & per-head busy%).
-        bool statsUpdated = false;
-        double dtSec = (double)(tNow - prevChangeNs) / 1e9;
-        if (ok && havePrev && flips >= prevFlips && waitUs >= prevWait && h0 >= prevH0 && h1 >= prevH1) {
-            if (flips != prevFlips || waitUs != prevWait) {
-                if (dtSec >= 0.25) {
-                    uint64_t dh0 = h0 - prevH0, dh1 = h1 - prevH1;
-                    int activeHeads = (dh0 > 0 ? 1 : 0) + (dh1 > 0 ? 1 : 0);
-                    if (activeHeads < 1) activeHeads = 1;
-                    uint64_t maxHeadFlips = (dh0 >= dh1) ? dh0 : dh1;
-                    if (maxHeadFlips == 0) maxHeadFlips = flips - prevFlips;
-                    lastFps = (double)maxHeadFlips / dtSec;
-                    lastBusyPct = (double)(waitUs - prevWait) / (dtSec * 10000.0 * (double)activeHeads);
-                    lastHeads = activeHeads;
-                    statsUpdated = true;
+        // Fast 200 ms real-time flip rate from NMIntelFB atomic counter (no 2s IORegistry lag)
+        uint64_t curLiveFlips = 0;
+        if (read_live_flips(&curLiveFlips)) {
+            if (haveLive && curLiveFlips >= prevLiveFlips) {
+                double ldt = (double)(tNow - prevLiveNs) / 1e9;
+                if (ldt >= 0.1) {
+                    double rawLiveFps = (double)(curLiveFlips - prevLiveFlips) / ldt;
+                    liveFps = rawLiveFps / (double)(lastHeads >= 1 ? lastHeads : 1);
                 }
+            }
+            prevLiveFlips = curLiveFlips;
+            prevLiveNs = tNow;
+            haveLive = true;
+        }
+
+        // Poll PG106AccelStats every 1s (5 ticks) for per-head busy% & head count
+        if (++statsTicks >= 5) {
+            statsTicks = 0;
+            uint64_t flips = prevFlips, waitUs = prevWait, h0 = prevH0, h1 = prevH1;
+            bool ok = accel && read_accel_stats(accel, &flips, &waitUs, &h0, &h1);
+            double dtSec = (double)(tNow - prevChangeNs) / 1e9;
+            if (ok && havePrev && flips >= prevFlips && waitUs >= prevWait && h0 >= prevH0 && h1 >= prevH1) {
+                if (flips != prevFlips || waitUs != prevWait) {
+                    if (dtSec >= 0.25) {
+                        uint64_t dh0 = h0 - prevH0, dh1 = h1 - prevH1;
+                        int activeHeads = (dh0 > 0 ? 1 : 0) + (dh1 > 0 ? 1 : 0);
+                        if (activeHeads < 1) activeHeads = 1;
+                        uint64_t maxHeadFlips = (dh0 >= dh1) ? dh0 : dh1;
+                        if (maxHeadFlips == 0) maxHeadFlips = flips - prevFlips;
+                        lastFps = (double)maxHeadFlips / dtSec;
+                        lastBusyPct = (double)(waitUs - prevWait) / (dtSec * 10000.0 * (double)activeHeads);
+                        lastHeads = activeHeads;
+                    }
+                    prevFlips = flips;
+                    prevWait = waitUs;
+                    prevH0 = h0;
+                    prevH1 = h1;
+                    prevChangeNs = tNow;
+                } else if (dtSec >= 2.5) {
+                    lastFps = 0.0;
+                    lastBusyPct = 0.0;
+                }
+            } else {
                 prevFlips = flips;
                 prevWait = waitUs;
                 prevH0 = h0;
                 prevH1 = h1;
                 prevChangeNs = tNow;
-            } else if (dtSec >= 2.5) {
-                lastFps = 0.0;
-                lastBusyPct = 0.0;
+                havePrev = ok;
             }
-        } else {
-            prevFlips = flips;
-            prevWait = waitUs;
-            prevH0 = h0;
-            prevH1 = h1;
-            prevChangeNs = tNow;
-            havePrev = ok;
         }
 
+        uint32_t tempC = read_temp_c(gpu);
         int maxTier = 4;
         if (tempC >= 82)      maxTier = 0;
         else if (tempC >= 78) maxTier = 1;
         else if (tempC >= 75) maxTier = 2;
         else if (tempC >= 72) maxTier = 3;
 
-        // Compute target tier from normalized per-head load
-        int targetTier = 0;
+        // Effective FPS uses the faster of live 200 ms flip rate and 2s PG106AccelStats
+        double effFps = (liveFps > lastFps) ? liveFps : lastFps;
+
+        // Compute target tier: keep Tier 1 (797 MHz @ 800 mV, same minimum voltage as Tier 0) as idle floor
+        // while cool (<78 C) so initial window drags start at 2x speed, and burst straight to Tier 3/4 within 200 ms.
+        int targetTier = (maxTier >= 1) ? 1 : 0;
         if (maxTier == 0) {
             targetTier = 0;
-        } else if (lastBusyPct >= 45.0 || lastFps >= 48.0) {
-            if (statsUpdated) highTicks++;
-            targetTier = (highTicks >= 2 || lastBusyPct >= 70.0) ? 4 : 3;
-        } else if (lastBusyPct >= 24.0 || lastFps >= 30.0) {
+        } else if (lastBusyPct >= 42.0 || effFps >= 36.0) {
+            highTicks++;
+            targetTier = (highTicks >= 2 || lastBusyPct >= 65.0 || effFps >= 48.0) ? 4 : 3;
+        } else if (lastBusyPct >= 20.0 || effFps >= 18.0) {
             highTicks = 0;
             targetTier = 2;
-        } else if (lastBusyPct >= 6.0 || lastFps >= 6.0) {
-            highTicks = 0;
-            targetTier = 1;
         } else {
             highTicks = 0;
-            targetTier = 0;
+            targetTier = 1;
         }
 
-        // Apply bidirectional hysteresis + >=4s dwell before stepping down (thermal caps stay immediate)
+        // Instant step-up (zero lag); smooth 3s (15 x 200 ms) dwell before stepping down (thermal caps stay immediate)
         int wantTier = (curTier < 0) ? (targetTier < 1 ? 1 : targetTier) : curTier;
         if (curTier >= 0) {
             if (targetTier > curTier) {
                 wantTier = targetTier;
                 downTicks = 0;
-                idleTicks = 0;
             } else if (targetTier < curTier) {
-                if (targetTier == 0) {
-                    downTicks = 0;
-                    if (++idleTicks >= 5) { // 5s quiet -> park at Tier 0 (405 MHz GPCCLK, 800 mV)
-                        wantTier = 0;
-                        idleTicks = 0;
-                    }
-                } else {
-                    idleTicks = 0;
-                    // Lower hysteresis thresholds before stepping down a tier
-                    bool belowDown = false;
-                    if (curTier == 4)      belowDown = (lastBusyPct < 35.0 && lastFps < 40.0);
-                    else if (curTier == 3) belowDown = (lastBusyPct < 28.0 && lastFps < 34.0);
-                    else if (curTier == 2) belowDown = (lastBusyPct < 15.0 && lastFps < 20.0);
-                    else                   belowDown = true;
-                    if (belowDown) {
-                        if (++downTicks >= 4) {
-                            wantTier = targetTier;
-                            downTicks = 0;
-                        }
-                    } else {
+                bool belowDown = false;
+                if (curTier == 4)      belowDown = (lastBusyPct < 32.0 && effFps < 30.0);
+                else if (curTier == 3) belowDown = (lastBusyPct < 24.0 && effFps < 22.0);
+                else if (curTier == 2) belowDown = (lastBusyPct < 12.0 && effFps < 12.0);
+                else                   belowDown = true;
+                if (belowDown) {
+                    if (++downTicks >= 15) { // 3.0s quiet before stepping down
+                        wantTier = targetTier;
                         downTicks = 0;
                     }
+                } else {
+                    downTicks = 0;
                 }
             } else {
                 downTicks = 0;
-                idleTicks = 0;
             }
         }
         if (wantTier > maxTier) {
@@ -313,8 +329,8 @@ int main(int argc, char **argv) {
             kr = call_op(conn, 4, kGpc2Tier[wantTier], out);
             if (kr == KERN_SUCCESS) {
                 if (verbose) {
-                    printf("mx350-governor: GPC2 Tier %d->%d (%u kHz, fps=%.1f, busy=%.1f%%, heads=%d, T=%uC)\n",
-                           curTier, wantTier, kGpc2Tier[wantTier], lastFps, lastBusyPct, lastHeads, tempC);
+                    printf("mx350-governor: GPC2 Tier %d->%d (%u kHz, fps=%.1f/live=%.1f, busy=%.1f%%, heads=%d, T=%uC)\n",
+                           curTier, wantTier, kGpc2Tier[wantTier], lastFps, liveFps, lastBusyPct, lastHeads, tempC);
                     fflush(stdout);
                 }
                 curTier = wantTier;
@@ -323,7 +339,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "mx350-governor: op=4 (%u kHz) failed kr=0x%x, backing off 5s\n",
                         kGpc2Tier[wantTier], (unsigned)kr);
                 fflush(stderr);
-                errBackoff = 5;
+                errBackoff = 25;
             }
         }
     }

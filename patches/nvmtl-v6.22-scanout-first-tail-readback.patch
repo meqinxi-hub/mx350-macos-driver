@@ -1,0 +1,399 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index b09f22e..8825b50 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -25,6 +25,9 @@ @interface NVMTLSubmissionPart : NSObject {
+     BOOL claimed;
+     NSArray<NVMTLBuffer *> *copyInputs;
+     BOOL copyInputsPrepared, hasHostCopies;
++    int tailStageSlot;
++    void *tailStageMap;
++    NSMutableDictionary<NSValue *, NSArray<NSNumber *> *> *tailReads;
+ }
+ @end
+ static _Atomic unsigned gsub_inflight;
+@@ -373,6 +376,11 @@ static void nvmtl_busy_mark_done(NVMTLCommandBuffer *cb) {
+ }
+ 
+ @implementation NVMTLSubmissionPart
++- (instancetype)init {
++    self = [super init];
++    if (self) tailStageSlot = -1;
++    return self;
++}
+ - (void)dealloc {
+     if (inflight) {
+         nvlog("commit: G-SUB BUG - a part submitted ahead reached dealloc unfinished; finishing it now");
+@@ -382,10 +390,78 @@ - (void)dealloc {
+             return;
+         }
+     }
++    if (tailStageSlot >= 0) { nvmtl_vk_tail_stage_release(tailStageSlot); tailStageSlot = -1; tailStageMap = NULL; }
+     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
+ }
+ @end
+ 
++static BOOL nvmtl_tail_readback_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_TAIL_READBACK");
++        if (e && *e) on = (*e != '0') ? 1 : 0;
++        else { const char *me = getprogname(); on = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
++    }
++    return on == 1;
++}
++static void nvmtl_attach_tail_reads(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part, NSUInteger partIdx) {
++    if (!nvmtl_tail_readback_on() || nvmtl_vk_surface_share_on()) return;
++    if (!part || !part->commands.cb || part->commands.dead || part->commands.in_rp) return;
++    if (!part->surfaces.count || part->tailStageSlot >= 0) return;
++    NSMutableSet *laterKeys = [NSMutableSet new];
++    for (NSUInteger pi = partIdx + 1; pi < cb->_parts.count; pi++) {
++        NVMTLSubmissionPart *np = cb->_parts[pi];
++        if (![np isKindOfClass:[NVMTLSubmissionPart class]]) continue;
++        for (NVMTLTexture *nt in np->surfaces) {
++            NVMTLTexture *nr = nvmtl_tex_root(nt);
++            if (nr && nr->_surf) [laterKeys addObject:[NSValue valueWithNonretainedObject:nr]];
++        }
++    }
++    NSMutableArray<NVMTLTexture *> *elig = [NSMutableArray new];
++    NSMutableSet *seen = [NSMutableSet new];
++    size_t totalBytes = 0;
++    for (NVMTLTexture *t in part->surfaces) {
++        NVMTLTexture *tr = nvmtl_tex_root(t);
++        if (!tr || !tr->_surf || tr->_vramOn || tr->_y422Surf || !tr->_i.img) continue;
++        if (tr->_i.bw > 1 || tr->_i.bh > 1 || ![tr nvmtlSurfaceCopyable]) continue;
++        NSValue *k = [NSValue valueWithNonretainedObject:tr];
++        if ([laterKeys containsObject:k] || [seen containsObject:k]) continue;
++        const uint32_t sid = (uint32_t)IOSurfaceGetID(tr->_surf);
++        BOOL multiHold = NO;
++        @synchronized (nvmtl_ws_lock()) {
++            if (nvmtl_ws_pending_holds && [nvmtl_ws_pending_holds countForObject:@(sid)] > 1) multiHold = YES;
++        }
++        if (multiHold) continue;
++        const size_t bpp = tr->_i.bpp ? tr->_i.bpp : 4;
++        const size_t bytes = (size_t)tr->_i.w * bpp * (size_t)tr->_i.h;
++        if (!bytes) continue;
++        const size_t aligned = (bytes + 255u) & ~(size_t)255u;
++        if (totalBytes + aligned > (36u << 20)) continue;
++        [seen addObject:k];
++        [elig addObject:tr];
++        totalBytes += aligned;
++    }
++    if (!elig.count || !totalBytes) return;
++    void *smap = NULL;
++    const int slot = nvmtl_vk_tail_stage_acquire(totalBytes, &smap);
++    if (slot < 0 || !smap) return;
++    NSMutableDictionary<NSValue *, NSArray<NSNumber *> *> *map = [NSMutableDictionary dictionaryWithCapacity:elig.count];
++    size_t off = 0;
++    for (NVMTLTexture *tr in elig) {
++        size_t tight = 0; uint32_t rows = 0;
++        if (nvmtl_vk_cmd_tail_image_read(&part->commands, &tr->_i, slot, off, &tight, &rows) == 0 && tight && rows) {
++            map[[NSValue valueWithNonretainedObject:tr]] = @[@(off), @(tight), @(rows)];
++            const size_t bytes = tight * (size_t)rows;
++            off += (bytes + 255u) & ~(size_t)255u;
++        }
++    }
++    if (!map.count) { nvmtl_vk_tail_stage_release(slot); return; }
++    nvmtl_vk_cmd_tail_read_barrier(&part->commands);
++    part->tailStageSlot = slot;
++    part->tailStageMap = smap;
++    part->tailReads = map;
++}
++
+ static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
+ static BOOL nvmtl_pumping;
+ static void nvmtl_pump_buffers(void);
+@@ -731,9 +807,11 @@ - (BOOL)nvmtlSubmitAhead {
+         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+         [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
++        nvmtl_attach_tail_reads(self, part, _nextSubmit);
+         const int r = nvmtl_vk_submit_begin(&part->commands, f);
+         _nextSubmit++;
+         if (r) {
++            if (part->tailStageSlot >= 0) { nvmtl_vk_tail_stage_release(part->tailStageSlot); part->tailStageSlot = -1; part->tailStageMap = NULL; part->tailReads = nil; }
+             nvmtl_vk_inflight_free(f);
+             part->aheadFailed = r;
+             return NO;
+@@ -807,6 +885,7 @@ - (BOOL)nvmtlAdvancePart {
+             nvmtl_inflight *f = nvmtl_vk_inflight_new();
+             if (!f) result = nvmtl_vk_submit_wait(&part->commands);
+             else {
++                nvmtl_attach_tail_reads(self, part, _nextPart);
+                 result = nvmtl_vk_submit_begin(&part->commands, f);
+                 if (!result) {
+                     @synchronized ([NVMTLCommandBuffer class]) {
+@@ -863,48 +942,84 @@ - (BOOL)nvmtlAdvancePart {
+                 }
+             }
+             NSMutableSet *doneKeys = [NSMutableSet new];
+-            NSMutableSet *readySids = (holds && !holds->early) ? [NSMutableSet new] : nil;
+-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+-                NVMTLTexture *tr = nvmtl_tex_root(texture);
+-                if (tr && tr->_surf) {
+-                    const uint32_t sid = (uint32_t)IOSurfaceGetID(tr->_surf);
+-                    if (readySids && ![laterHoldSids containsObject:@(sid)]) [readySids addObject:@(sid)];
+-                    id k = nvmtl_surface_out_key(tr, shareOn);
+-                    if (k) {
+-                        if ([laterKeys containsObject:k] || [doneKeys containsObject:k]) continue;
+-                        [doneKeys addObject:k];
+-                    }
+-                    BOOL deferOut = NO;
+-                    @synchronized (nvmtl_ws_lock()) {
+-                        NSNumber *sk = @(sid);
+-                        if (nvmtl_ws_pending_holds && [nvmtl_ws_pending_holds countForObject:sk] > 1) {
+-                            if (!nvmtl_ws_lateOut) nvmtl_ws_lateOut = [NSMutableDictionary new];
+-                            NSMutableArray *arr = nvmtl_ws_lateOut[sk];
+-                            if (!arr) nvmtl_ws_lateOut[sk] = arr = [NSMutableArray new];
+-                            NVMTLDeferredPublication *d = [NVMTLDeferredPublication new];
+-                            d->texture = texture; d->dirtied = NO; d->owner = self;
+-                            [arr addObject:d];
+-                            deferOut = YES;
++            NSArray *landed = nvmtl_ws_part_landed(self, _nextPart, settled);
++            // Scanout-First: publish presented display IOSurfaces and immediately release their PG106Accel
++            // pgaWaitSurface kernel mark before publishing non-presented offscreen IOSurfaces.
++            NSMutableArray *presList = nil, *otherList = nil;
++            if (holds && !holds->early && landed.count > 1) {
++                presList = [NSMutableArray new]; otherList = [NSMutableArray new];
++                for (NVMTLTexture *texture in landed) {
++                    NVMTLTexture *tr = nvmtl_tex_root(texture);
++                    if (tr && tr->_surf && nvmtl_surface_is_presented((uint32_t)IOSurfaceGetID(tr->_surf), NULL))
++                        [presList addObject:texture];
++                    else
++                        [otherList addObject:texture];
++                }
++            }
++            NSArray *passes[2] = { presList ? presList : landed, presList ? otherList : nil };
++            for (int pass = 0; pass < 2; pass++) {
++                NSArray *curList = passes[pass];
++                if (!curList.count) continue;
++                NSMutableSet *readySids = (holds && !holds->early) ? [NSMutableSet new] : nil;
++                for (NVMTLTexture *texture in curList) {
++                    NVMTLTexture *tr = nvmtl_tex_root(texture);
++                    if (tr && tr->_surf) {
++                        const uint32_t sid = (uint32_t)IOSurfaceGetID(tr->_surf);
++                        if (readySids && ![laterHoldSids containsObject:@(sid)]) [readySids addObject:@(sid)];
++                        id k = nvmtl_surface_out_key(tr, shareOn);
++                        if (k) {
++                            if ([laterKeys containsObject:k] || [doneKeys containsObject:k]) continue;
++                            [doneKeys addObject:k];
++                        }
++                        BOOL deferOut = NO;
++                        @synchronized (nvmtl_ws_lock()) {
++                            NSNumber *sk = @(sid);
++                            if (nvmtl_ws_pending_holds && [nvmtl_ws_pending_holds countForObject:sk] > 1) {
++                                if (!nvmtl_ws_lateOut) nvmtl_ws_lateOut = [NSMutableDictionary new];
++                                NSMutableArray *arr = nvmtl_ws_lateOut[sk];
++                                if (!arr) nvmtl_ws_lateOut[sk] = arr = [NSMutableArray new];
++                                NVMTLDeferredPublication *d = [NVMTLDeferredPublication new];
++                                d->texture = texture; d->dirtied = NO; d->owner = self;
++                                [arr addObject:d];
++                                deferOut = YES;
++                            }
++                        }
++                        if (deferOut) continue;
++                        NSMutableSet *flushedLate = [NSMutableSet new];
++                        if (!nvmtl_ws_flush_late_sid(sid, self, flushedLate)) published = NO;
++                        if (k && [flushedLate containsObject:k]) continue;
++                        NSArray<NSNumber *> *trInfo = (part->tailReads && part->tailStageMap)
++                            ? part->tailReads[[NSValue valueWithNonretainedObject:tr]] : nil;
++                        if (trInfo.count == 3) {
++                            const size_t toff = (size_t)[trInfo[0] unsignedLongLongValue];
++                            const size_t ttight = (size_t)[trInfo[1] unsignedLongLongValue];
++                            const uint32_t trows = [trInfo[2] unsignedIntValue];
++                            if (![texture nvmtlSurfaceOutFromStage:(const uint8_t *)part->tailStageMap + toff tight:ttight rows:trows])
++                                published = NO;
++                            continue;
+                         }
+                     }
+-                    if (deferOut) continue;
+-                    // Flush any earlier overlapping command buffer's deferred write for this surface before ours.
+-                    NSMutableSet *flushedLate = [NSMutableSet new];
+-                    if (!nvmtl_ws_flush_late_sid(sid, self, flushedLate)) published = NO;
+-                    if (k && [flushedLate containsObject:k]) continue;
++                    if (![texture nvmtlSurfaceOut]) published = NO;
+                 }
+-                if (![texture nvmtlSurfaceOut]) published = NO;
+-            }
+-            if (readySids.count) {
+-                for (NSNumber *sn in readySids) {
+-                    const uint32_t sid = sn.unsignedIntValue;
+-                    if (!nvmtl_ws_flush_late_sid(sid, self, nil)) published = NO;
+-                    nvmtl_ws_release(holds, sid, settled);
++                if (readySids.count) {
++                    for (NSNumber *sn in readySids) {
++                        const uint32_t sid = sn.unsignedIntValue;
++                        if (!nvmtl_ws_flush_late_sid(sid, self, nil)) published = NO;
++                        nvmtl_ws_release(holds, sid, settled);
++                    }
+                 }
+             }
++            if (part->tailStageSlot >= 0) {
++                nvmtl_vk_tail_stage_release(part->tailStageSlot);
++                part->tailStageSlot = -1; part->tailStageMap = NULL; part->tailReads = nil;
++            }
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
++        if (part->tailStageSlot >= 0) {
++            nvmtl_vk_tail_stage_release(part->tailStageSlot);
++            part->tailStageSlot = -1; part->tailStageMap = NULL; part->tailReads = nil;
++        }
+         if (!published) {
+             // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).
+             if (result == -3) {
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 54fda87..2b6e44e 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1966,6 +1966,49 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+     return YES;
+     }
+ }
++- (BOOL)nvmtlSurfaceOutFromStage:(const void *)stagePtr tight:(size_t)tight rows:(uint32_t)rows {
++    NVMTLTexture *r = _parent ? _parent : self;
++    if (!r->_surf || !stagePtr || !tight || !rows) return [self nvmtlSurfaceOut];
++    (void)nvmtl_sid_note(r);
++    @synchronized (nvmtl_surface_sync(r)) {
++    r->_lastOutNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    if (nvmtl_surfin_shadow(r->_surf)) nvmtl_surfin_shadow_set(r->_surf, nil);
++    if (![r nvmtlSurfaceCopyable]) return NO;
++    uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
++    uint32_t lockSeed = 0;
++    atomic_store_explicit(&r->_outInProgress, true, memory_order_release);
++    if (IOSurfaceLock(r->_surf, lockopt, &lockSeed) != kIOReturnSuccess) {
++        atomic_store_explicit(&r->_outInProgress, false, memory_order_release);
++        nvlog("G13 surface-out (tail): IOSurfaceLock FAILED");
++        return NO;
++    }
++    void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
++    size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
++    int rc = -1;
++    if (base && row >= tight) {
++        if (row == tight) memcpy(base, stagePtr, tight * (size_t)rows);
++        else {
++            const uint8_t *src = (const uint8_t *)stagePtr;
++            for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)base + (size_t)y * row, src + (size_t)y * tight, tight);
++        }
++        rc = 0;
++    }
++    if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
++    uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
++    atomic_store_explicit(&r->_outInProgress, false, memory_order_release);
++    if (nvmtl_plane_seed_on() && !lockopt && unlocked == kIOReturnSuccess && IOSurfaceGetPlaneCount(r->_surf) > 1) {
++        const uint64_t cookie = nvmtl_plane_cookie(r->_surf, YES);
++        os_unfair_lock_lock(&g_ps_lock);
++        nvmtl_ps_record(&g_ps, (uint32_t)IOSurfaceGetID(r->_surf), cookie, (uint32_t)r->_plane, lockSeed, seed, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++        os_unfair_lock_unlock(&g_ps_lock);
++    }
++    if (rc || unlocked != kIOReturnSuccess) return [self nvmtlSurfaceOut];
++    r->_surfSeed = seed; r->_surfSynced = YES;
++    r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
++    if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
++    return YES;
++    }
++}
+ - (NSUInteger)width  { return MAX(1u, [self nvi]->w >> _baseLevel); }
+ - (NSUInteger)height { return MAX(1u, [self nvi]->h >> _baseLevel); }
+ - (NSUInteger)depth  { nvk_image *i = [self nvi]; return i->mtl_type == 7 ? MAX(1u, i->layers >> _baseLevel) : 1; }
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 2c5a21b..2d05aab 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2144,6 +2144,83 @@ static int nvmtl_vk_stage(nvk_queue *q, size_t size, nvk_buffer *out)
+     return 0;
+ }
+ 
++#define NVMTL_TAIL_STAGE_SLOTS 4
++#define NVMTL_TAIL_STAGE_MAX   (36u << 20)
++typedef struct { nvk_buffer buf; int in_use; } nvmtl_tail_stage_slot;
++static pthread_mutex_t g_tail_stage_lock = PTHREAD_MUTEX_INITIALIZER;
++static nvmtl_tail_stage_slot g_tail_stage[NVMTL_TAIL_STAGE_SLOTS];
++
++int nvmtl_vk_tail_stage_acquire(size_t need, void **out_map)
++{
++    if (!need || need > NVMTL_TAIL_STAGE_MAX || g_state != 1) return -1;
++    int slot = -1;
++    pthread_mutex_lock(&g_tail_stage_lock);
++    for (int i = 0; i < NVMTL_TAIL_STAGE_SLOTS; i++) {
++        if (!g_tail_stage[i].in_use && g_tail_stage[i].buf.buf && g_tail_stage[i].buf.size >= need) {
++            g_tail_stage[i].in_use = 1; slot = i; break;
++        }
++    }
++    if (slot < 0) {
++        for (int i = 0; i < NVMTL_TAIL_STAGE_SLOTS; i++) {
++            if (!g_tail_stage[i].in_use) { g_tail_stage[i].in_use = 1; slot = i; break; }
++        }
++    }
++    pthread_mutex_unlock(&g_tail_stage_lock);
++    if (slot < 0) return -1;
++    if (!g_tail_stage[slot].buf.buf || g_tail_stage[slot].buf.size < need) {
++        nvk_buffer fresh = {0};
++        if (nvmtl_vk_buffer_create(need, 1, &fresh) || !fresh.map) {
++            if (fresh.buf) nvmtl_vk_buffer_destroy(&fresh);
++            pthread_mutex_lock(&g_tail_stage_lock);
++            g_tail_stage[slot].in_use = 0;
++            pthread_mutex_unlock(&g_tail_stage_lock);
++            return -1;
++        }
++        if (g_tail_stage[slot].buf.buf) nvmtl_vk_buffer_destroy(&g_tail_stage[slot].buf);
++        g_tail_stage[slot].buf = fresh;
++    }
++    if (out_map) *out_map = g_tail_stage[slot].buf.map;
++    return slot;
++}
++void nvmtl_vk_tail_stage_release(int slot)
++{
++    if (slot < 0 || slot >= NVMTL_TAIL_STAGE_SLOTS) return;
++    pthread_mutex_lock(&g_tail_stage_lock);
++    g_tail_stage[slot].in_use = 0;
++    pthread_mutex_unlock(&g_tail_stage_lock);
++}
++int nvmtl_vk_cmd_tail_image_read(nvk_cmdbuf *c, nvk_image *img, int stage_slot, size_t stage_off,
++                                 size_t *out_tight, uint32_t *out_rows)
++{
++    if (!c || !c->cb || c->dead || c->in_rp || !img || !img->img ||
++        stage_slot < 0 || stage_slot >= NVMTL_TAIL_STAGE_SLOTS) return -1;
++    nvmtl_vk_image_upload_barrier(img);
++    const size_t bpp = img->bpp ? img->bpp : 4;
++    const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
++    const size_t tight = (size_t)cols * bpp;
++    const size_t bytes = tight * rows;
++    nvk_buffer *stage = &g_tail_stage[stage_slot].buf;
++    if (!stage->buf || !stage->map || stage_off + bytes > stage->size) return -1;
++    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
++    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
++        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                         0, 0, NULL, 0, NULL, 1, &toSrc);
++    img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    VkBufferImageCopy bic = { (VkDeviceSize)stage_off, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
++    pvkCmdCopyImageToBuffer(c->cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage->buf, 1, &bic);
++    if (out_tight) *out_tight = tight;
++    if (out_rows) *out_rows = rows;
++    return 0;
++}
++void nvmtl_vk_cmd_tail_read_barrier(nvk_cmdbuf *c)
++{
++    if (!c || !c->cb || c->dead || c->in_rp) return;
++    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
++}
+ 
+ int nvmtl_vk_format_is_storage(uint32_t vkfmt)
+ {
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index e7dcb0a..0021fc0 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -577,3 +577,8 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
+ int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
+ uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);
+ int nvmtl_vk_accel_surface_wait(void);
++int nvmtl_vk_tail_stage_acquire(size_t need, void **out_map);
++void nvmtl_vk_tail_stage_release(int slot);
++int nvmtl_vk_cmd_tail_image_read(nvk_cmdbuf *c, nvk_image *img, int stage_slot, size_t stage_off,
++                                 size_t *out_tight, uint32_t *out_rows);
++void nvmtl_vk_cmd_tail_read_barrier(nvk_cmdbuf *c);

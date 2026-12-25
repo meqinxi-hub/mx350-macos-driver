@@ -35,9 +35,34 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Milestone (`v6.20`) / 最新进展
+## Latest Milestone (`v6.22`) / 最新进展
 
-- **V6.20 (`NMIntelFB 0.2.1` + Mesa `26.3.0-rc3` ZCULL + `NVMTLDriver` Mixed-Linear Fix) — Native External 2K (`2560×1440 @ 60Hz`), GP107 Hardware ZCULL & Zero-Ghosting Window Dragging**
+- **V6.22 (`NVMTLDriver` Scanout-First + Single-Submit Tail Readback + `mx350-governor` 200 ms Instant Boost) — 60 Hz Sub-16.67 ms Frame Budget on Dual 1080p + 2K**
+  - **200 ms Instant Boost Governor (`tools/pmu580/mx350-governor.c`)**:
+    - Raises the cool (`<78 °C`) idle floor from Tier 0 (`405 MHz`) to **Tier 1 (`797 MHz` GPCCLK, same `800 mV` minimum voltage)** for 2× initial drag responsiveness with virtually unchanged idle power (`49–54 °C`).
+    - Reads real-time atomic `sysctl debug.nmintelfb_flips` every **`200 ms`** (eliminating the `2000 ms` `PG106AccelStats` IORegistry polling lag), snapping directly to **Tier 3/4 (`1300–1468 MHz` / `2936 MHz` GPC2CLK)** within `200 ms` of window dragging or animation bursts.
+  - **Scanout-First Publication & Single-Submit Tail Readback (`patches/nvmtl-v6.22-scanout-first-tail-readback.patch`)**:
+    - **Scanout-First (`NVMTLEventSync.m`)**: Publishes presented display `IOSurface`s (`nvmtl_surface_is_presented`) and immediately releases their `PG106Accel::pgaWaitSurface` kernel mark before publishing non-presented offscreen surfaces, removing offscreen readbacks from the display flip critical path.
+    - **Single-Submit Tail Readback (`nvmtl_vk.c`, `NVMTLObjects.m`, `NVMTLEventSync.m`)**: Uses a 4-slot cached-sysmem staging ring (`0 MB` VRAM / `0 MB` BAR1) to append `vkCmdCopyImageToBuffer` directly to the tail of `WindowServer`'s render command buffer before `vkQueueSubmit`, collapsing render + readback into **one `vkQueueSubmit + nvWait`** (eliminating the 2nd kernel round-trip and inter-process `PascalGPU` `fNvCur` context-switch stalls; `NVMTL_TAIL_READBACK=0` disables).
+  - **Live Verified Metrics (MacBookPro16,2 · macOS 26.7.3 · Dual 1080p eDP + 2K HDMI)**:
+    - Active `ram_wait_us`: **`37.33 ms` → `19.07 ms` (v6.21) → `16.38 ms/frame` (-56%, inside the 60 Hz 16.67 ms budget)** while driving 2K external (`105` frames/3s) + 1080p internal.
+    - Live VRAM BOs: **`581` (1,306 pre-crash) → `264 BOs / 458 MB` (-55%)**, `0` drops, `0` GPU faults, `0` crashes, `49–54 °C`.
+  - See [docs/v6.22-instant-governor-tail-readback.md](docs/v6.22-instant-governor-tail-readback.md) for full details.
+
+### Previous V6.21 Milestone
+
+- **V6.21 (`NVMTLDriver` + `config/nvrm610.conf`) — Black-Box & Menu-Bar Icon Root-Cause Cure, 54% Lower Frame Wait & 96 MB BAR1 Stability Cap**
+  - **Root-Cause Black-Box & Menu-Bar Fix (`patches/nvmtl-v6.21-blackbox-smoothness-bar1-fix.patch`)**:
+    - Unified `nvmtlNewSurfaceTexture:` & `nvmtl_wsk_get/put` private `IOSurface` cache keys to `(sid, plane, w, h, canonical_srgb_base_fmt)` and checked `wsk` for both read and write wrappers so linear/sRGB and `fbo=1`/`fbo=0` wrappers of the same `IOSurface` plane share **one `VkImage`** (eliminating stale/black private backing splits while keeping `SURFSKIP` gated on `nvmtl_vk_surface_share_on()`).
+    - Restored exact root-`NVMTLTexture` `SurfaceOut` coalescing, contiguous `memcpy` readback fast path, and default `NVMTL_BIGBUF_SIGNATURE=1` (skipping redundant `33 MB/frame` 4K wallpaper BAR1 uploads).
+  - **BAR1 Exhaustion Crash Prevention (`config/nvrm610.conf` + `NVMTLObjects.m`)**:
+    - Restored `NVMTL_WS_PRIVATE_KEEP_MB=64` and capped `WindowServer`'s `NVMTL_SHARED_VRAM_BUDGET_MB` to **`96 MB`** (leaving `160 MB` of MX350's `256 MB` physical BAR1 free for `nvk_CreateDescriptorPool` and apps), preventing `COREANIMATION: pipeline: Vulkan is not up in this process` crashes.
+    - Cut cumulative `ram_wait_us` by **54%** (`36.29 ms` → **`16.67 ms/frame`**) and post-boot BOs from `581` → `296`.
+  - See [docs/v6.21-blackbox-smoothness-bar1-fix.md](docs/v6.21-blackbox-smoothness-bar1-fix.md) for full details.
+
+### Previous V6.20 Milestone
+
+- **V6.20 (`NMIntelFB 0.2.1/0.2.2` + Mesa `26.3.0-rc3` ZCULL + `NVMTLDriver` Mixed-Linear Fix) — Native External 2K (`2560×1440 @ 60Hz`), GP107 Hardware ZCULL & Zero-Ghosting Window Dragging**
   - **Native External 2K HDMI (`kexts/NMIntelFB/intelfb.cpp`, `0.2.1`)**:
     - Reverse-engineered Apple's `AppleIntelCFLGraphicsFramebuffer` (`hwDoI2CRequestAction`) to fix missing `kGmbusCycleWait` (`bit 25`) in Comet Lake PCH-LP GMBUS EDID reads (`pin=1, edid=1`, real `DELL D2421DS` EDID read cleanly).
     - Unlocked native EDID DTDs up to **`2560×1600 @ 60Hz` (`≤ 297 MHz` HDMI 1.4 limit)**, fixed `PIPESRC_B` / Head 1 `PLANE_STRIDE_B` / `PLANE_SIZE_B` takeover, and bumped Pipe B watermark to `128` DDB blocks (`nmintelfb_hdmi_1080p=1` fallback). Live-verified dual extended **`1920×1080` + `2560×1440 @ 60Hz` (`241.5 MHz`)** with perfect 1:1 pacing (`H0=2,066 / H1=2,067`, `0` drops).
