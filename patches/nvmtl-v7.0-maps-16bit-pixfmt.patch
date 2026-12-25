@@ -1,0 +1,23 @@
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -1272,6 +1272,11 @@
+     case MTLPixelFormatRG16Uint:         *vk = 81 ;            *bpp = 4;  return 0;
+     case MTLPixelFormatRG16Sint:         *vk = 82 ;            *bpp = 4;  return 0;
+     case MTLPixelFormatRG16Float:        *vk = 83 ;          *bpp = 4;  return 0;
++    // 16-bit packed formats used by VectorKit (Apple Maps Flyover/3D tiles) and legacy Metal apps:
++    // Metal B5G6R5Unorm (LSB B,G,R MSB) == Vulkan R5G6B5_UNORM_PACK16 (4, Pascal NIL CTBAD)
++    // Metal BGR5A1Unorm (LSB B,G,R,A MSB) == Vulkan A1R5G5B5_UNORM_PACK16 (8, Pascal NIL CTBAD)
++    case (MTLPixelFormat)40:             *vk = 4  ;               *bpp = 2;  return 0; // MTLPixelFormatB5G6R5Unorm
++    case (MTLPixelFormat)43:             *vk = 8  ;               *bpp = 2;  return 0; // MTLPixelFormatBGR5A1Unorm
+     case MTLPixelFormatRGBA8Unorm:       *vk = 37 ;         *bpp = 4;  return 0;
+     case MTLPixelFormatRGBA8Unorm_sRGB:  *vk = 43 ;          *bpp = 4;  return 0;
+     case MTLPixelFormatRGBA8Snorm:       *vk = 38 ;         *bpp = 4;  return 0;
+@@ -1322,7 +1327,7 @@
+     }
+     static MTLPixelFormat seen[32]; static int nseen;
+     int dup = 0; for (int i = 0; i < nseen; i++) if (seen[i] == f) dup = 1;
+-    if (!dup) { if (nseen < 32) seen[nseen++] = f; nvlog("pixel format %lu is NOT carried by this driver yet (compressed / depth-stencil / packed YUV) — nil", (unsigned long)f); }
++    if (!dup) { if (nseen < 32) seen[nseen++] = f; nvlog("FAILED: pixel format %lu is NOT carried by this driver yet (compressed / depth-stencil / packed YUV) — nil", (unsigned long)f); }
+     return -1;
+ }
+ int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8) { return nvmtl_pixfmt(f, vk, bpp, a8); }

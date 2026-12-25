@@ -187,7 +187,8 @@ static void ifb_beat(void *, wait_result_t)
             ifb_nv_set("nullmoth-intelfb-beat", b);
         }
         static bool alive;
-        if (!alive && ns >= 120ull * 1000000000ull) {
+        // 0.2.3: disarm boot guard after 20s of healthy operation (was 120s, which falsely tripped on quick reboots)
+        if (!alive && ns >= 20ull * 1000000000ull) {
             alive = true;
             ifb_trail("alive");
             ifb_nv_set("nullmoth-intelfb-attaching", nullptr);
@@ -991,9 +992,14 @@ static bool ifb_pci_ok(IOPCIDevice *pci, uint8_t *ver)
            PE_parse_boot_argn("pga_panel", nullptr, 0) ? 1 : 0);
     fVer = displayVersion(dev);
     if (!fVer) { IFBLOG("probe: display version unknown for 8086:%04x", dev); return false; }
-    if (ifb_nv_has("nullmoth-intelfb-attaching")) {
-        IFBLOG("the last start never returned (boot guard) - leaving the firmware screen; sudo nvram -d nullmoth-intelfb-attaching");
-        ifb_nv_set("nullmoth-intelfb-trail", "guard: the last start never returned");
+    uint32_t noGuard = 0;
+    PE_parse_boot_argn("ifb_noguard", &noGuard, sizeof noGuard);
+    if (!noGuard && ifb_nv_has("nullmoth-intelfb-attaching")) {
+        // 0.2.3: one-shot boot guard — leave this boot on firmware screen for recovery, then auto-clear
+        // so the very next reboot automatically restores NMIntelFB + dGPU without manual nvram -d.
+        IFBLOG("the last start never returned (one-shot boot guard) - leaving firmware screen and auto-clearing guard for next boot");
+        ifb_nv_set("nullmoth-intelfb-trail", "guard: one-shot firmware fallback (auto-cleared)");
+        ifb_nv_set("nullmoth-intelfb-attaching", nullptr);
         return false;
     }
     if (ifb_knob("nullmoth-intelfb", 1) == 0) { IFBLOG("off: nullmoth-intelfb=0"); return false; }
@@ -1272,6 +1278,8 @@ bool NMIntelFB::startReal(IOService *provider)
 void NMIntelFB::stop(IOService *provider)
 {
     fStopping = true;
+    // 0.2.3: normal shutdown/restart cleanly disarms boot guard even if uptime < 20s
+    if (!fIsHdmi) ifb_nv_set("nullmoth-intelfb-attaching", nullptr);
 #ifdef NMINTELFB_VIRTUAL
     if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
 #endif

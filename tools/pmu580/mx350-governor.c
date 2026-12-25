@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait, &prevH0, &prevH1);
     uint64_t prevLiveFlips = 0, prevLiveNs = now_ns();
     bool haveLive = read_live_flips(&prevLiveFlips);
-    int highTicks = 0, downTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0, statsTicks = 0;
+    int downTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0, statsTicks = 0;
     double lastFps = 0.0, lastBusyPct = 0.0, liveFps = 0.0;
     int lastHeads = 1;
     uint64_t prevMonoSec = now_ns() / 1000000000ull, prevUpSec = uptime_sec();
@@ -165,7 +165,6 @@ int main(int argc, char **argv) {
                 curTier = -1;
                 errBackoff = 0;
                 nafllRetryTicks = 0;
-                highTicks = 0;
                 downTicks = 0;
                 havePrev = false;
                 haveLive = read_live_flips(&prevLiveFlips);
@@ -279,23 +278,24 @@ int main(int argc, char **argv) {
         // Effective FPS uses the faster of live 200 ms flip rate and 2s PG106AccelStats
         double effFps = (liveFps > lastFps) ? liveFps : lastFps;
 
-        // Compute target tier: keep Tier 1 (797 MHz @ 800 mV, same minimum voltage as Tier 0) as idle floor
-        // while cool (<78 C) so initial window drags start at 2x speed, and burst straight to Tier 3/4 within 200 ms.
-        int targetTier = (maxTier >= 1) ? 1 : 0;
+        // Compute target tier on-demand (silent + responsive):
+        // - True quiet/reading (<4 fps && <8% busy): Tier 0 (405 MHz @ 0.800 V) after 10s dwell -> lowest idle heat/fan.
+        // - Light UI / typing (<22 fps && <35% busy): Tier 1 (797 MHz @ 0.800 V) -> 2x snappy start, ~67% less heat than Tier 4.
+        // - Active drag / scroll / animation: instant 200 ms boost to Tier 3 (1300 MHz @ 0.975 V) or Tier 4 (1468 MHz @ 1.025 V).
+        int targetTier = 0;
         if (maxTier == 0) {
             targetTier = 0;
-        } else if (lastBusyPct >= 42.0 || effFps >= 36.0) {
-            highTicks++;
-            targetTier = (highTicks >= 2 || lastBusyPct >= 65.0 || effFps >= 48.0) ? 4 : 3;
-        } else if (lastBusyPct >= 20.0 || effFps >= 18.0) {
-            highTicks = 0;
-            targetTier = 2;
-        } else {
-            highTicks = 0;
+        } else if (lastBusyPct >= 55.0 || effFps >= 40.0) {
+            targetTier = 4;
+        } else if (lastBusyPct >= 35.0 || effFps >= 22.0) {
+            targetTier = 3;
+        } else if (lastBusyPct >= 8.0 || effFps >= 4.0) {
             targetTier = 1;
+        } else {
+            targetTier = 0;
         }
 
-        // Instant step-up (zero lag); smooth 3s (15 x 200 ms) dwell before stepping down (thermal caps stay immediate)
+        // Instant step-up (zero lag); 4.0s dwell from Tier 3/4 -> Tier 1, and 10.0s true quiet before dropping Tier 1 -> Tier 0.
         int wantTier = (curTier < 0) ? (targetTier < 1 ? 1 : targetTier) : curTier;
         if (curTier >= 0) {
             if (targetTier > curTier) {
@@ -303,13 +303,15 @@ int main(int argc, char **argv) {
                 downTicks = 0;
             } else if (targetTier < curTier) {
                 bool belowDown = false;
-                if (curTier == 4)      belowDown = (lastBusyPct < 32.0 && effFps < 30.0);
-                else if (curTier == 3) belowDown = (lastBusyPct < 24.0 && effFps < 22.0);
-                else if (curTier == 2) belowDown = (lastBusyPct < 12.0 && effFps < 12.0);
-                else                   belowDown = true;
+                int needTicks = 20; // 4.0s
+                if (curTier == 4)      { belowDown = (lastBusyPct < 45.0 && effFps < 32.0); needTicks = 20; }
+                else if (curTier == 3) { belowDown = (lastBusyPct < 25.0 && effFps < 16.0); needTicks = 20; }
+                else if (curTier == 2) { belowDown = (lastBusyPct < 12.0 && effFps < 10.0); needTicks = 20; }
+                else if (curTier == 1) { belowDown = (lastBusyPct < 5.0  && effFps < 2.0);  needTicks = 50; } // 10.0s true idle -> Tier 0
+                else                   { belowDown = true; }
                 if (belowDown) {
-                    if (++downTicks >= 15) { // 3.0s quiet before stepping down
-                        wantTier = targetTier;
+                    if (++downTicks >= needTicks) {
+                        wantTier = (curTier >= 3 && targetTier == 0) ? 1 : targetTier;
                         downTicks = 0;
                     }
                 } else {
@@ -322,7 +324,6 @@ int main(int argc, char **argv) {
         if (wantTier > maxTier) {
             wantTier = maxTier; // thermal cap always immediate
             downTicks = 0;
-            highTicks = 0;
         }
 
         if (wantTier != curTier) {

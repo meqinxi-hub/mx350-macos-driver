@@ -534,7 +534,8 @@ private:
 public:
     // 0.42.0: every native client (cid 1..kNvClients) has its own GPU address space; handles, mappings
     // and pushes are checked against the caller's cid
-    uint32_t nvOpenCtx();                                   // 0 = no free context
+    // 0.46.0 (v7.0): Per-Client Hardware Channels + PFIFO Runlist (supports pga_hwch=1/2/16)
+    uint32_t nvOpenCtx(bool isWindowServer = false);        // 0 = no free context
     IOReturn nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint64_t out[2]);
     IOReturn nvBoImportHost(uint32_t cid, task_t task, uint64_t addr, uint64_t size, uint64_t flags, uint64_t out[2]);
     IOReturn nvBoFree(uint32_t cid, uint64_t handle);
@@ -550,10 +551,23 @@ private:
     // bound: some PTE of this BO may exist that no successful TLB invalidate has removed (0.41.0)
     struct NvBo { IOMemoryDescriptor *md; IODMACommand *dma; uint64_t size, vramPhys; uint32_t gen, maps, cid, vramStart, vramChunks; bool used, isVram, isImported, bound; };
     struct NvMap { uint64_t va, size, off; uint32_t bo, cid; int32_t prevCid, nextCid; bool used; };
-    // 0.42.0: per-client address space = the PD0 tables behind PD1 entries [kNvPd1Lo, kNvPd1Hi). Only the
-    // current context (fNvCur) is written into kGdPd1; switching waits for the GPU to be idle.
+    // 0.42.0: per-client address space = the PD0 tables behind PD1 entries [kNvPd1Lo, kNvPd1Hi).
+    // 0.46.0 (v7.0): each hardware channel NvChan[0..kNvMaxHwCh-1] owns an independent INST_BLK,
+    // PD3..PD0, GRCTX, Pool, Attrib, GPFIFO, USERD, PB, and Sem, scheduled by PFIFO Runlist 0.
+    static constexpr uint32_t kNvMaxHwCh = 16;
+    static constexpr uint32_t kNvChBase = 0x05100000;       // 15 extra GR channels * 2 MiB = 30 MiB (0x05100000..0x06EFFFFF in BAR1)
+    static constexpr uint32_t kNvChStride = 0x00200000;
+    struct NvChan {
+        uint32_t chid = 0, tsg = 0;
+        uint32_t inst = 0, pd3 = 0, pd2 = 0, pd1 = 0, pd0 = 0, pt = 0;
+        uint32_t pb = 0, sem = 0, pool = 0, attrib = 0, ctx = 0, gpfifo = 0, userd = 0;
+        uint32_t put = 0, seq = 0, cur = 0, stateCtx = 0, hold = 0;
+        uint64_t holdStartNs = 0, holdIdleNs = 0, stallNs = 0, stallLastNs = 0;
+        uint32_t refs = 0;
+        bool     hwUp = false;
+    };
     enum NvCtxState : uint8_t { kNvCtxFree = 0, kNvCtxActive = 1, kNvCtxFaulted = 2, kNvCtxClosing = 3 };
-    struct NvCtx { bool used = false; uint8_t state = 0; uint16_t faultCount = 0; uint32_t gen = 0; int32_t mapHead = -1; uint32_t pd0[kNvPd1Hi - kNvPd1Lo] = {}; };   // gen: fOpenGen of its last submit
+    struct NvCtx { bool used = false; uint8_t state = 0; uint8_t ch = 0; uint16_t faultCount = 0; uint32_t gen = 0; int32_t mapHead = -1; uint32_t pd0[kNvPd1Hi - kNvPd1Lo] = {}; };   // gen: fOpenGen of its last submit
     void nvMapLink(uint32_t cid, int32_t m) {
         int32_t h = fNvCtx[cid].mapHead;
         fNvMap[m].prevCid = -1; fNvMap[m].nextCid = h;
@@ -575,6 +589,8 @@ private:
     NvMap *fNvMap = nullptr;
     NvCtx fNvCtx[kNvClients + 1] = {};
     uint32_t fNvPoolUsed[kNvPoolTables / 32] = {};
+    NvChan fNvCh[kNvMaxHwCh] = {};
+    uint32_t fNvRlCur = 0, fNvHwChActive = 0, fNvSwitchCount = 0;
     uint32_t fNvCur = 0, fNvStateCtx = 0;
     // 0.42.0 review: a client splitting one command buffer over several submits holds the channel
     // (flag bit 2) so no other context runs in between; fNvStallNs: since when the current context has
@@ -604,13 +620,18 @@ private:
     void nvSync();
     bool nvVram();
     bool nvIdle(uint32_t tmoMs);
-    bool nvTlb();
+    bool nvChanIdle(NvChan &ch, uint32_t tmoMs);
+    bool nvTlb(uint32_t pd3 = 0);
     int nvSlot(uint32_t cid, uint64_t handle) const;
     uint32_t nvTable();
     void nvTableFree(uint32_t t);
     void nvCtxFree(uint32_t cid);
-    bool nvSwitch(uint32_t cid);
-    void nvLivePd1(uint32_t cid);
+    void nvChanInitLayout();
+    void nvChanPtSet(uint32_t ptBase, uint32_t va, uint32_t pa, uint32_t flags);
+    bool nvRunlistCommit();
+    bool nvChanEnsureHw(uint32_t chIdx);
+    bool nvSwitch(NvChan &ch, uint32_t cid);
+    void nvLivePd1(NvChan &ch, uint32_t cid);
     uint32_t nvPt(uint32_t cid, uint64_t va, bool alloc);
     void nvClear(uint32_t cid, uint64_t va, uint64_t size);
     void nvFail(const char *why);
@@ -3363,8 +3384,11 @@ bool PascalGPU::goldenTest() {
     return !fail && head;
 }
 
-// ===== 0.21.0 (ANALISI_28): primo canale sul motore GR, runlist 0 =====
-static constexpr uint32_t kGcRl = kGdBase + 0x8000, kGcUserd = kGdBase + 0x9000;
+// ===== 0.21.0 (ANALISI_28) + 0.46.0 (v7.0): GR hardware channels & ping-pong Runlist 0 =====
+// Relocated USERD (16 KiB = 32 chids * 0x200) and ping-pong Runlist 0 buffers to free BAR1 0x0E000000.
+static constexpr uint32_t kGcUserd = 0x0E000000;            // 0x0E000000..0x0E003FFF (chids 0..31)
+static constexpr uint32_t kGcRl = 0x0E004000, kGcRl1 = 0x0E005000;   // double-buffered 4 KiB Runlist 0
+static constexpr uint32_t kGcBar1Min = 0x0E010000;
 static constexpr uint32_t kGcGpfifoOrder = 14u, kGcGpfifoEntries = 1u << kGcGpfifoOrder, kGcGpfifoMask = kGcGpfifoEntries - 1u;
 static constexpr uint32_t kGcGpfifoBytes = kGcGpfifoEntries * 8u; // 16384 entries = 128 KiB (32 pages, aligns with Nouveau 7.5)
 static constexpr uint32_t kGcGpfifo = kGdBase + 0x500000;         // 0x03500000..0x0351FFFF (free between kMtPa and kJbBase)
@@ -3724,12 +3748,25 @@ bool PascalGPU::cxStop() {
 
 bool PascalGPU::chanStop() {
     bool cxOk = cxStop();                                   // 0.26.0: prima il canale di copia
-    mask32(NV_PCCSR_CTRL + kGcChid * 8, 0x800, 0x800);
-    wr32(NV_PFIFO_PREEMPT, 0x01000000u | kGcTsg);
-    bool ok = waitReg(NV_PFIFO_PREEMPT, 0x00100000, false, 500000);
+    bool ok = true;
+    // 0.46.0 (v7.0): disable and preempt every active hardware GR channel
+    for (uint32_t i = 0; i < kNvMaxHwCh; i++) {
+        if (!fNvCh[i].hwUp && i != 0) continue;
+        const uint32_t chid = fNvCh[i].hwUp ? fNvCh[i].chid : kGcChid;
+        const uint32_t tsg = fNvCh[i].hwUp ? fNvCh[i].tsg : kGcTsg;
+        mask32(NV_PCCSR_CTRL + chid * 8, 0x800, 0x800);
+        wr32(NV_PFIFO_PREEMPT, 0x01000000u | tsg);
+        ok = waitReg(NV_PFIFO_PREEMPT, 0x00100000, false, 500000) && ok;
+    }
     wr32(NV_PFIFO_RL_SUBMIT, (kGcRunl << 20) | 0);
     ok = waitReg(NV_PFIFO_RL_INFO + kGcRunl * 8, 0x00100000, false, 100000) && ok;
-    wr32(NV_PCCSR_INST + kGcChid * 8, 0);
+    for (uint32_t i = 0; i < kNvMaxHwCh; i++) {
+        if (!fNvCh[i].hwUp && i != 0) continue;
+        const uint32_t chid = fNvCh[i].hwUp ? fNvCh[i].chid : kGcChid;
+        wr32(NV_PCCSR_INST + chid * 8, 0);
+        fNvCh[i].hwUp = false;
+    }
+    fNvHwChActive = 0;
     wr32(NV_PFIFO_RL_BASE, 0);
     wr32(NV_PFIFO_USERD_BAR1, fSavedUserd);
     const bool stopped = ok && rd32(NV_PCCSR_INST + kGcChid * 8) == 0;
@@ -4174,6 +4211,9 @@ void PascalGPU::grchTest(bool cp) {
         // Proven 0.22 Lenovo path: GPU-readable GPFIFO/pushbuffer pages are
         // read-only + privileged (0x41).  Plain RW (0x01) stalls at GR kick.
         for (uint32_t o = 0; o < kGcGpfifoBytes; o += 4) vW(kGcGpfifo + o, 0);
+        // 0.46.0 (v7.0): explicitly zero relocated USERD (16 KiB) and ping-pong Runlist 0 (8 KiB)
+        if (fBar1->getLength() < kGcBar1Min) fail = "BAR1 troppo piccola per USERD/RL";
+        else for (uint32_t o = 0; o < 0x6000; o += 4) vW(kGcUserd + o, 0);
         for (uint32_t o = 0; o < kGcGpfifoBytes; o += 0x1000) gdPtSet(kGcGpfifoVa + o, kGcGpfifo + o, 0x41);
         gdPtSet(kGcPbVa, kGcPb, 0x41);
         gdPtSet(kGcSemVa, kGcSem, 1);
@@ -4488,6 +4528,132 @@ bool PascalGPU::nvTables() {
     return true;
 }
 
+// 0.46.0 (v7.0): configurable hardware GR channel count (boot-arg pga_hwch=1..16; default 16).
+// 1 = legacy single shared GR channel; 2 = WindowServer ChID 0 + Apps ChID 2; 16 = full dynamic Per-Client pool.
+static uint32_t gPgaHwCh = 16;
+
+void PascalGPU::nvChanInitLayout() {
+    NvChan &c0 = fNvCh[0];
+    c0.chid = kGcChid; c0.tsg = kGcTsg;
+    c0.inst = kGdInst; c0.pd3 = kGdPd3; c0.pd2 = kGdPd2; c0.pd1 = kGdPd1; c0.pd0 = kGdPd0; c0.pt = kGdPt;
+    c0.pb = kGcPb; c0.sem = kGcSem; c0.pool = kGdPool; c0.attrib = kGdAttrib; c0.ctx = kGdCtx; c0.gpfifo = kGcGpfifo;
+    c0.userd = kGcUserd + kGcChid * 0x200u;
+    for (uint32_t i = 1; i < kNvMaxHwCh; i++) {
+        NvChan &ch = fNvCh[i];
+        const uint32_t base = kNvChBase + (i - 1u) * kNvChStride;
+        ch.chid = i + 1u;                                   // skip chid 1 (kCxChid = LCE2 copy engine)
+        ch.tsg  = i + 1u;
+        ch.inst   = base + 0x000000u;
+        ch.pd3    = base + 0x001000u;
+        ch.pd2    = base + 0x002000u;
+        ch.pd1    = base + 0x003000u;
+        ch.pd0    = base + 0x004000u;
+        ch.pt     = base + 0x005000u;                       // 3 * 4 KiB PTs (VA 0x0..0x5FFFFF)
+        ch.pb     = base + 0x008000u;
+        ch.sem    = base + 0x009000u;
+        ch.pool   = base + 0x010000u;                       // 128 KiB (0x20000)
+        ch.attrib = base + 0x030000u;                       // 1180 KiB (0x127000)
+        ch.ctx    = base + 0x160000u;                       // 396 KiB (0x63000)
+        ch.gpfifo = base + 0x1D0000u;                       // 128 KiB (0x20000)
+        ch.userd  = kGcUserd + ch.chid * 0x200u;
+    }
+}
+
+void PascalGPU::nvChanPtSet(uint32_t ptBase, uint32_t va, uint32_t pa, uint32_t flags) {
+    ptSet(ptBase + ((va >> 21) & 3u) * 0x1000u, (va >> 12) & 0x1ffu, pa, flags);
+}
+
+bool PascalGPU::nvRunlistCommit() {
+    // Double-buffered ping-pong Runlist 0 (kGcRl / kGcRl1): never overwrite the live buffer PFIFO is reading.
+    fNvRlCur ^= 1u;
+    const uint32_t rl = fNvRlCur ? kGcRl1 : kGcRl;
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < kNvMaxHwCh; i++) {
+        if (!fNvCh[i].hwUp) continue;
+        const uint32_t off = active * 16u;
+        vW(rl + off + 0x0u, (1u << 26) | (128u << 18) | (3u << 14) | 0x2000u | fNvCh[i].tsg);
+        vW(rl + off + 0x4u, 0);
+        vW(rl + off + 0x8u, fNvCh[i].chid);
+        vW(rl + off + 0xcu, fNvCh[i].inst >> 12);
+        active++;
+    }
+    OSSynchronizeIO();
+    (void)vR(rl);
+    wr32(NV_PFIFO_RL_BASE, rl >> 12);
+    wr32(NV_PFIFO_RL_SUBMIT, (kGcRunl << 20) | (active * 2u));
+    const bool ok = waitReg(NV_PFIFO_RL_INFO + kGcRunl * 8, 0x00100000, false, 100000);
+    if (ok) {
+        fNvHwChActive = active;
+        putK("nv", "hw-channels-active", active);
+    }
+    return ok;
+}
+
+bool PascalGPU::nvChanEnsureHw(uint32_t chIdx) {
+    if (chIdx >= kNvMaxHwCh) return false;
+    NvChan &ch = fNvCh[chIdx];
+    if (ch.hwUp) return true;
+    if (chIdx == 0) return false;                           // ch 0 is brought up by grchTest()
+    const uint32_t nMmio = (uint32_t)(sizeof kGrMmio / sizeof kGrMmio[0]);
+    // 1. Zero control tables, PB, Sem, Pool, Attrib, GPFIFO, USERD
+    for (uint32_t o = 0; o < 0xA000u; o += 4) vW(ch.inst + o, 0);
+    for (uint32_t o = 0; o < 0x20000u; o += 4) vW(ch.pool + o, 0);
+    for (uint32_t o = 0; o < 0x127000u; o += 4) vW(ch.attrib + o, 0);
+    for (uint32_t o = 0; o < kGcGpfifoBytes; o += 4) vW(ch.gpfifo + o, 0);
+    for (uint32_t o = 0; o < 0x200u; o += 4) vW(ch.userd + o, 0);
+    // 2. Build private VMM root (PD3 -> PD2 -> PD1 -> PD0 -> 3 kernel PTs)
+    vW(ch.pd3, gp100Pde(ch.pd2));
+    vW(ch.pd2, gp100Pde(ch.pd1));
+    vW(ch.pd1, gp100Pde(ch.pd0));
+    for (uint32_t i = 0; i < 3; i++) vW(ch.pd0 + i * 16u + 8u, gp100Pde(ch.pt + i * 0x1000u));
+    // 3. Clone FECS golden GR context (0x62400 B) and patch MMIO list header (same as grchTest)
+    for (uint32_t o = 0; o < 0x62400u; o += 4) vW(ch.ctx + o, vR(kGdCtx + kGdReserved + o));
+    for (uint32_t o = 0x62400u; o < 0x63000u; o += 4) vW(ch.ctx + o, 0);
+    static const struct { uint32_t off, val; } cf[] = {
+        { 0xf4, 0 }, { 0xf8, 0 }, { 0x14, kGcMmioVa }, { 0x18, 0 }, { 0x1c, 1 }, { 0x20, 0 }, { 0x28, 0 }, { 0x2c, 0 } };
+    for (const auto &c : cf) vW(ch.ctx + c.off, c.val);
+    vW(ch.ctx + 0x10u, nMmio);
+    // 4. Map shared RO bundle/MMIO + per-channel pool/attrib/ctx/GPFIFO/PB/Sem
+    for (uint32_t o = 0; o < 0x3000u; o += 0x1000u) nvChanPtSet(ch.pt, 0x016000u + o, kGdBundle + o, 0x21u);
+    nvChanPtSet(ch.pt, kGcMmioVa, kGcMmio, 0x21u);
+    for (uint32_t o = 0; o < 0x20000u; o += 0x1000u) nvChanPtSet(ch.pt, 0x230000u + o, ch.pool + o, 0x21u);
+    for (uint32_t o = 0; o < 0x127000u; o += 0x1000u) nvChanPtSet(ch.pt, 0x250000u + o, ch.attrib + o, 0x21u);
+    for (uint32_t o = 0; o < 0x63000u; o += 0x1000u) nvChanPtSet(ch.pt, kGdCtxVa + o, ch.ctx + o, 0x21u);
+    for (uint32_t o = 0; o < kGcGpfifoBytes; o += 0x1000u) nvChanPtSet(ch.pt, kGcGpfifoVa + o, ch.gpfifo + o, 0x41u);
+    nvChanPtSet(ch.pt, kGcPbVa, ch.pb, 0x41u);
+    nvChanPtSet(ch.pt, kGcSemVa, ch.sem, 0x01u);
+    // 5. Populate INST_BLK (VMM PDB + GR ctx + RAMFC)
+    vW(ch.inst + 0x200u, ch.pd3 | (1u << 10) | (1u << 11));
+    vW(ch.inst + 0x204u, 0);
+    vW(ch.inst + 0x208u, 0xffffffffu);
+    vW(ch.inst + 0x20cu, 0x0001ffffu);
+    vW(ch.inst + 0x210u, kGdCtxVa | 4u);
+    vW(ch.inst + 0x214u, 0);
+    const struct { uint32_t off, val; } ramfc[] = {
+        { 0x08, ch.userd }, { 0x0c, 0 }, { 0x10, 0x0000face }, { 0x30, 0xfffff902 },
+        { 0x48, kGcGpfifoVa }, { 0x4c, kGcGpfifoOrder << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
+        { 0x9c, 0x00000100 }, { 0xac, 0x0000001f }, { 0xb8, 0xf8000000 }, { 0xe4, 0 },
+        { 0xe8, ch.chid }, { 0xf8, 0x10003080 }, { 0xfc, 0x10000010 } };
+    for (const auto &r : ramfc) vW(ch.inst + r.off, r.val);
+    OSSynchronizeIO();
+    if (!nvTlb(ch.pd3)) return false;
+    // 6. Bind CCSR, commit ping-pong Runlist 0, and enable channel
+    mask32(NV_PCCSR_CTRL + ch.chid * 8u, 0x000f0000u, kGcRunl << 16);
+    wr32(NV_PCCSR_INST + ch.chid * 8u, 0x80000000u | (ch.inst >> 12));
+    ch.hwUp = true;
+    ch.put = 0; ch.seq = 0; ch.cur = 0; ch.stateCtx = 0; ch.hold = 0;
+    ch.holdStartNs = 0; ch.holdIdleNs = 0; ch.stallNs = 0; ch.stallLastNs = 0;
+    if (!nvRunlistCommit()) {
+        wr32(NV_PCCSR_INST + ch.chid * 8u, 0);
+        ch.hwUp = false;
+        return false;
+    }
+    mask32(NV_PCCSR_CTRL + ch.chid * 8u, 0x400u, 0x400u);
+    PSLOG("nv: brought up HW GR channel slot %u (chid=%u tsg=%u inst=0x%08x pd3=0x%08x)",
+          chIdx, ch.chid, ch.tsg, ch.inst, ch.pd3);
+    return true;
+}
+
 // bindings belong to one open session: after a close/reset/reopen goldenMem has wiped PD1 and the
 // channel was stopped (VRAM may have been power-cycled), so every client's tables and mappings are
 // forgotten (call with fV valid). The fence sequence continues from the value in memory, so a stale
@@ -4502,13 +4668,23 @@ void PascalGPU::nvSync() {
     for (uint32_t i = 0; i < kNvBoSlots; i++) fNvBo[i].maps = 0;
     for (uint32_t c = 1; c <= kNvClients; c++) { fNvCtx[c].mapHead = -1; bzero(fNvCtx[c].pd0, sizeof fNvCtx[c].pd0); }
     bzero(fNvPoolUsed, sizeof fNvPoolUsed);
+    nvChanInitLayout();
+    for (uint32_t i = 0; i < kNvMaxHwCh; i++) {
+        fNvCh[i].hwUp = (i == 0);
+        fNvCh[i].put = (i == 0) ? fJobPut : 0;
+        fNvCh[i].seq = (i == 0) ? vR(kGcSem + kNvSemOff) : 0;
+        fNvCh[i].cur = 0; fNvCh[i].stateCtx = 0; fNvCh[i].hold = 0;
+        fNvCh[i].holdStartNs = 0; fNvCh[i].holdIdleNs = 0; fNvCh[i].stallNs = 0; fNvCh[i].stallLastNs = 0;
+    }
+    fNvRlCur = 0; fNvHwChActive = 1; fNvSwitchCount = 0;
+    putK("nv", "hw-channels-active", 1);
     fNvCur = 0; fNvStateCtx = 0; fNvHold = 0; fNvStallNs = 0; fNvHoldIdleNs = 0;
-    fNvSeq = vR(kGcSem + kNvSemOff);
+    fNvSeq = fNvCh[0].seq;
     fNvGen = fOpenGen;
 }
 
 bool PascalGPU::nvVram() {
-    if (fSession != 1 || fGone || !fMmio || !fJobMap || fJobMap->getLength() < kNvPoolEnd) return false;
+    if (fSession != 1 || fGone || !fMmio || !fJobMap || fJobMap->getLength() < kGcBar1Min) return false;
     fV = (volatile uint32_t *)fJobMap->getVirtualAddress();
     return true;
 }
@@ -4517,27 +4693,41 @@ void PascalGPU::nvFail(const char *why) {
     char t[400]; t[0] = 0;
     jobErrors(t, sizeof t);
     strK("nv", "errors", t); strK("nv", "result", why);
-    if (fNvCur && fNvCur <= kNvClients) {
-        fNvCtx[fNvCur].state = kNvCtxFaulted;
-        fNvCtx[fNvCur].faultCount++;
+    uint32_t faultChid = 0xffffffffu, faultCid = fNvCur;
+    uint32_t flt = rd32(NV_PFIFO_MMU_FAULT_ID);
+    if (flt) {
+        uint32_t u = (uint32_t)__builtin_ctz(flt);
+        uint32_t instPage = rd32(NV_PFIFO_FAULT_INFO + u * 0x10u) & 0x0fffffffu;
+        for (uint32_t i = 0; i < kNvMaxHwCh; i++) {
+            if (fNvCh[i].hwUp && (fNvCh[i].inst >> 12) == instPage) {
+                faultChid = fNvCh[i].chid;
+                if (fNvCh[i].cur) faultCid = fNvCh[i].cur;
+                break;
+            }
+        }
+    }
+    if (faultCid && faultCid <= kNvClients) {
+        fNvCtx[faultCid].state = kNvCtxFaulted;
+        fNvCtx[faultCid].faultCount++;
     }
     fNvFaultCount++;
-    putK("nv", "fault-ctx", fNvCur);                       // 0.44.0: isolate faulting context state
+    putK("nv", "fault-ctx", faultCid);
+    putK("nv", "fault-chid", faultChid);
     putK("nv", "fault-count", fNvFaultCount);
     bool st = chanStop();
     strK("nv", "stopped", st ? "Yes" : "No");
     fSession = 2; fCodeValid = false;
-    PSLOG("nv: %s (ctx %u) (%s)", why, fNvCur, t);
+    PSLOG("nv: %s (ctx %u chid %u) (%s)", why, faultCid, faultChid, t);
 }
 
-// all submitted work retired: kernel fence reached, GPFIFO drained, GR engine not busy (twice, 20 us apart).
-// The fence alone could be forged by a user push; GP_GET (USERD, not in any VMM) and the engine status cannot.
-bool PascalGPU::nvIdle(uint32_t tmoMs) {
+// 0.46.0 (v7.0): per-channel idle wait (does NOT wait on other hardware channels' GR activity)
+bool PascalGPU::nvChanIdle(NvChan &ch, uint32_t tmoMs) {
     const uint64_t t0 = nowNs();
     uint32_t stable = 0;
+    const bool singleHw = (fNvHwChActive <= 1u);
     for (uint32_t i = 0;; i++) {
-        bool idle = (int32_t)(vR(kGcSem + kNvSemOff) - fNvSeq) >= 0 && vR(kGcUserd + 0x88) == fJobPut &&
-                    !(rd32(NV_PFIFO_ENGN_STAT + 0 * 8) & 0x80000000u);
+        bool idle = (int32_t)(vR(ch.sem + kNvSemOff) - ch.seq) >= 0 && vR(ch.userd + 0x88u) == ch.put &&
+                    (!singleHw || !(rd32(NV_PFIFO_ENGN_STAT + 0 * 8) & 0x80000000u));
         stable = idle ? stable + 1 : 0;
         if (stable >= 2) return true;
         if (nowNs() - t0 > (uint64_t)tmoMs * 1000000ull) return false;
@@ -4545,11 +4735,14 @@ bool PascalGPU::nvIdle(uint32_t tmoMs) {
     }
 }
 
-bool PascalGPU::nvTlb() {
+bool PascalGPU::nvIdle(uint32_t tmoMs) { return nvChanIdle(fNvCh[0], tmoMs); }
+
+bool PascalGPU::nvTlb(uint32_t pd3) {
+    if (!pd3) pd3 = kGdPd3;
     OSSynchronizeIO();
-    (void)vR(kGdPd3);
+    (void)vR(pd3);
     waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);
-    wr32(NV_MMU_INV_PDB, (kGdPd3 >> 12) << 4);
+    wr32(NV_MMU_INV_PDB, (pd3 >> 12) << 4);
     wr32(NV_MMU_INV_PDB_HI, 0);
     wr32(NV_MMU_INV_TRIGGER, 0x80000001);
     return waitReg(NV_MMU_CTRL, 0x00008000, true, 2000);
@@ -4597,36 +4790,31 @@ void PascalGPU::nvCtxFree(uint32_t cid) {
     }
 }
 
-// write a context's PD1 entries (cid 0: none) into the live kGdPd1
-void PascalGPU::nvLivePd1(uint32_t cid) {
+// write a context's PD1 entries (cid 0: none) into channel ch's live PD1
+void PascalGPU::nvLivePd1(NvChan &ch, uint32_t cid) {
     for (uint32_t e = 0; e < kNvPd1Hi - kNvPd1Lo; e++) {
         const uint32_t pd0 = cid ? fNvCtx[cid].pd0[e] : 0;
-        const uint32_t at = kGdPd1 + (kNvPd1Lo + e) * 8;
-        vW(at + 4, 0); vW(at, pd0 ? gp100Pde(pd0) : 0);
+        const uint32_t at = ch.pd1 + (kNvPd1Lo + e) * 8u;
+        vW(at + 4u, 0); vW(at, pd0 ? gp100Pde(pd0) : 0);
     }
 }
 
-// make cid the address space the GR channel runs in: the previous context's work is retired first (its
-// translations are then flushed, so its pages may be unbound without the GPU), then PD1 + TLB
-// 0.42.0 review: only a short wait here (fCmdLock is held; the caller returns Busy and Mesa retries).
-// If the current context keeps the channel busy for kNvStallMs while others wait, its push is
-// considered hung and the session is failed closed (reset needed) instead of livelocking everyone.
-// Residual risk (documented): the fence is in the shared channel VM, so a deliberately malicious GPU
-// program can forge it; isolation between clients is against accidents, not a hostile GPU program.
-bool PascalGPU::nvSwitch(uint32_t cid) {
-    if (fNvCur == cid) return true;
-    if (!nvIdle(kNvSwitchMs)) {
-        // one continuous wait only: a gap of more than 1 s between failed attempts starts over
+// Software context switch on a shared channel (never runs on 1:1 dedicated hardware channels)
+bool PascalGPU::nvSwitch(NvChan &ch, uint32_t cid) {
+    if (ch.cur == cid) return true;
+    if (ch.cur != 0 && !nvChanIdle(ch, kNvSwitchMs)) {
         const uint64_t now = nowNs();
-        if (!fNvStallNs || now - fNvStallLastNs > 1000000000ull) fNvStallNs = now;
-        fNvStallLastNs = now;
-        if (now - fNvStallNs > (uint64_t)kNvStallMs * 1000000ull) { nvFail("contesto bloccato: nessun cambio possibile"); fNvStallNs = 0; }
+        if (!ch.stallNs || now - ch.stallLastNs > 1000000000ull) ch.stallNs = now;
+        ch.stallLastNs = now;
+        if (now - ch.stallNs > (uint64_t)kNvStallMs * 1000000ull) { nvFail("contesto bloccato: nessun cambio possibile"); ch.stallNs = 0; }
         return false;
     }
-    fNvStallNs = 0;
-    nvLivePd1(cid);
-    if (!nvTlb()) { nvFail("TLB nel cambio di contesto"); return false; }
-    fNvCur = cid;
+    ch.stallNs = 0;
+    nvLivePd1(ch, cid);
+    if (!nvTlb(ch.pd3)) { nvFail("TLB nel cambio di contesto"); return false; }
+    if (ch.cur != 0) fNvSwitchCount++;
+    ch.cur = cid;
+    if (&ch == &fNvCh[0]) fNvCur = cid;
     return true;
 }
 
@@ -4634,10 +4822,11 @@ bool PascalGPU::nvSwitch(uint32_t cid) {
 uint32_t PascalGPU::nvPt(uint32_t cid, uint64_t va, bool alloc) {
     const uint32_t e = (uint32_t)((va >> 29) & 0x1ff);
     if (!cid || cid > kNvClients || e < kNvPd1Lo || e >= kNvPd1Hi) return 0;
+    NvChan &ch = fNvCh[fNvCtx[cid].ch];
     uint32_t &pd0 = fNvCtx[cid].pd0[e - kNvPd1Lo];
     if (!pd0) {
         if (!alloc || !(pd0 = nvTable())) return 0;
-        if (cid == fNvCur) { const uint32_t at = kGdPd1 + e * 8; vW(at + 4, 0); vW(at, gp100Pde(pd0)); }
+        if (ch.hwUp && cid == ch.cur) { const uint32_t at = ch.pd1 + e * 8u; vW(at + 4u, 0); vW(at, gp100Pde(pd0)); }
     }
     if (pd0 < kNvPool || pd0 >= kNvPoolEnd) return 0;      // never write through a kernel table
     const uint32_t pd0e = pd0 + (uint32_t)((va >> 21) & 0xff) * 16 + 8;
@@ -4741,12 +4930,36 @@ void PascalGPU::nvDrainQuar() {
     }
 }
 
-uint32_t PascalGPU::nvOpenCtx() {
+uint32_t PascalGPU::nvOpenCtx(bool isWindowServer) {
     if (!fCmdLock) return 0;
     IOLockLock(fCmdLock);
     uint32_t cid = 0;
     for (uint32_t c = 1; c <= kNvClients && !cid; c++)
-        if (!fNvCtx[c].used) { cid = c; fNvCtx[c].used = true; fNvCtx[c].state = kNvCtxActive; fNvCtx[c].faultCount = 0; fNvCtx[c].mapHead = -1; bzero(fNvCtx[c].pd0, sizeof fNvCtx[c].pd0); }
+        if (!fNvCtx[c].used) {
+            cid = c;
+            fNvCtx[c].used = true;
+            fNvCtx[c].state = kNvCtxActive;
+            fNvCtx[c].faultCount = 0;
+            fNvCtx[c].mapHead = -1;
+            bzero(fNvCtx[c].pd0, sizeof fNvCtx[c].pd0);
+            // 0.46.0 (v7.0): channel routing policy
+            // pga_hwch=1: all share ch 0; pga_hwch=2: WS->ch 0, Apps->ch 1;
+            // pga_hwch>2 (default 16): WS->ch 0, Apps->free 1:1 dedicated ch [1..N-2], overflow->ch N-1.
+            uint8_t chosen = 0;
+            const uint32_t maxCh = (gPgaHwCh >= 1u && gPgaHwCh <= kNvMaxHwCh) ? gPgaHwCh : kNvMaxHwCh;
+            if (maxCh == 1u || isWindowServer) {
+                chosen = 0;
+            } else if (maxCh == 2u) {
+                chosen = 1;
+            } else {
+                chosen = (uint8_t)(maxCh - 1u);             // shared overflow pool if all dedicated slots busy
+                for (uint32_t i = 1u; i < maxCh - 1u; i++) {
+                    if (fNvCh[i].refs == 0) { chosen = (uint8_t)i; break; }
+                }
+            }
+            fNvCtx[c].ch = chosen;
+            fNvCh[chosen].refs++;
+        }
     IOLockUnlock(fCmdLock);
     return cid;
 }
@@ -4933,8 +5146,13 @@ IOReturn PascalGPU::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t
     else if (!nvVram()) r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen;
     if (r == kIOReturnSuccess) {
         nvSync();
-        s = nvSlot(cid, handle);
-        if (s < 0) r = kIOReturnBadArgument;
+        if (!nvChanEnsureHw(fNvCtx[cid].ch)) r = kIOReturnNotReady;
+        else {
+            NvChan &ch = fNvCh[fNvCtx[cid].ch];
+            if (ch.cur == 0) ch.cur = cid;                  // 1:1 channel owns PD1 immediately -> 0 software switches
+            s = nvSlot(cid, handle);
+            if (s < 0) r = kIOReturnBadArgument;
+        }
     }
     if (r == kIOReturnSuccess) {
         NvBo &b = fNvBo[s];
@@ -4971,7 +5189,8 @@ IOReturn PascalGPU::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t
         if (r != kIOReturnSuccess) nvClear(cid, va, done);
         // a context that is not current is not walked by the GPU; its TLB entries were flushed when it
         // was switched out and the next switch flushes again
-        if (cid == fNvCur && !nvTlb()) {
+        NvChan &ch = fNvCh[fNvCtx[cid].ch];
+        if (cid == ch.cur && !nvTlb(ch.pd3)) {
             // translations of this range may be cached: keep the BO counted as reachable (0.41.0)
             nvClear(cid, va, done);
             b.bound = true; fNvMayUse = true;
@@ -5003,14 +5222,18 @@ IOReturn PascalGPU::nvUnbind(uint32_t cid, uint64_t va, uint64_t size) {
         for (int32_t k = fNvCtx[cid].mapHead; k >= 0 && m < 0; k = fNvMap[k].nextCid)
             if (fNvMap[k].va == va && fNvMap[k].size == size) m = (int)k;
         if (m < 0) r = kIOReturnBadArgument;
-        else if (cid == fNvCur && !nvIdle(2000)) r = kIOReturnBusy;   // the GPU may still use the pages
+        else {
+            NvChan &ch = fNvCh[fNvCtx[cid].ch];
+            if (ch.hwUp && cid == ch.cur && !nvChanIdle(ch, 2000)) r = kIOReturnBusy;   // only drain this channel
+        }
     }
     if (r == kIOReturnSuccess) {
         nvClear(cid, va, size);
         NvBo &ub = fNvBo[fNvMap[m].bo];
         ub.maps--;
         nvMapUnlink(m);
-        if (cid == fNvCur && !nvTlb()) { nvFail("TLB dopo vm-unbind"); r = kIOReturnNotReady; }
+        NvChan &ch = fNvCh[fNvCtx[cid].ch];
+        if (ch.hwUp && cid == ch.cur && !nvTlb(ch.pd3)) { nvFail("TLB dopo vm-unbind"); r = kIOReturnNotReady; }
         else if (!ub.maps) ub.bound = false;               // GPU idle (or not in this context) and no translation left
     }
     fV = nullptr;
@@ -5025,8 +5248,9 @@ IOReturn PascalGPU::nvBoFree(uint32_t cid, uint64_t handle) {
     int s = fNvBo ? nvSlot(cid, handle) : -1;
     if (s < 0) r = kIOReturnBadArgument;
     else if (fNvBo[s].maps && fNvGen == fOpenGen && fSession == 1 && nvVram()) {
-        // still bound in the live session: unbind first (GPU idle if current, PTEs cleared, TLB invalidated)
-        if (cid == fNvCur && !nvIdle(2000)) r = kIOReturnBusy;
+        // still bound in the live session: unbind first (drain only this channel, clear PTEs, flush this PDB)
+        NvChan &ch = fNvCh[fNvCtx[cid].ch];
+        if (ch.hwUp && cid == ch.cur && !nvChanIdle(ch, 2000)) r = kIOReturnBusy;
         else {
             for (int32_t k = fNvCtx[cid].mapHead; k >= 0; ) {
                 int32_t nxt = fNvMap[k].nextCid;
@@ -5034,8 +5258,8 @@ IOReturn PascalGPU::nvBoFree(uint32_t cid, uint64_t handle) {
                 k = nxt;
             }
             fNvBo[s].maps = 0;
-            if (cid == fNvCur && !nvTlb()) nvFail("TLB dopo bo-free");
-            else { fNvBo[s].bound = false; nvRelease((uint32_t)s, true); }   // translations gone, GPU idle
+            if (ch.hwUp && cid == ch.cur && !nvTlb(ch.pd3)) nvFail("TLB dopo bo-free");
+            else { fNvBo[s].bound = false; nvRelease((uint32_t)s, true); }   // translations gone, channel idle
         }
         fV = nullptr;
     }
@@ -5084,71 +5308,68 @@ IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uin
     }
     char t[400]; t[0] = 0;
     if (r == kIOReturnSuccess && jobErrors(t, sizeof t)) { strK("nv", "errors", t); r = kIOReturnNotReady; }
-    // 0.42.0 review: also a submit of the holder itself without bit 3 (another nvkmd ctx on the same
-    // connection, e.g. the upload queue, or a stale hold after an aborted exec) must wait: it would
-    // otherwise run in the middle of the split command buffer and drop the hold
-    if (r == kIOReturnSuccess && fNvHold && (fNvHold != cid || !(sg[0].flags & 8u))) {
-        // another client is in the middle of a split command buffer: wait for its last batch. The hold
-        // lapses once its work has been retired for kNvHoldMs without a next batch, or after kNvStallMs
-        // in all; its continuation is then refused (below) instead of running on foreign GR state.
+    if (r == kIOReturnSuccess && !nvChanEnsureHw(fNvCtx[cid].ch)) r = kIOReturnNotReady;
+    NvChan &ch = fNvCh[fNvCtx[cid].ch];
+    // 0.46.0 (v7.0): hold, stateCtx, cur, put, seq are all per hardware channel!
+    // One app holding a split command buffer never blocks WindowServer or any other hardware channel.
+    if (r == kIOReturnSuccess && ch.hold && (ch.hold != cid || !(sg[0].flags & 8u))) {
         const uint64_t now = nowNs();
-        const bool retired = (int32_t)(vR(kGcSem + kNvSemOff) - fNvSeq) >= 0;
-        if (!retired) fNvHoldIdleNs = 0;
-        else if (!fNvHoldIdleNs) fNvHoldIdleNs = now;
-        if (now - fNvHoldStartNs > (uint64_t)kNvStallMs * 1000000ull ||
-            (fNvHoldIdleNs && now - fNvHoldIdleNs > (uint64_t)kNvHoldMs * 1000000ull)) fNvHold = 0;
+        const bool retired = (int32_t)(vR(ch.sem + kNvSemOff) - ch.seq) >= 0;
+        if (!retired) ch.holdIdleNs = 0;
+        else if (!ch.holdIdleNs) ch.holdIdleNs = now;
+        if (now - ch.holdStartNs > (uint64_t)kNvStallMs * 1000000ull ||
+            (ch.holdIdleNs && now - ch.holdIdleNs > (uint64_t)kNvHoldMs * 1000000ull)) ch.hold = 0;
         else r = kIOReturnBusy;
     }
-    // flags bit 3 (segment 0): continuation of a split command buffer; valid only while cid still holds
-    if (r == kIOReturnSuccess && (sg[0].flags & 8u) && fNvHold != cid) r = kIOReturnAborted;
-    if (r == kIOReturnSuccess && !nvSwitch(cid)) r = fSession == 1 ? kIOReturnBusy : kIOReturnNotReady;
-    const bool skip = restore && fNvStateCtx == cid;
+    if (r == kIOReturnSuccess && (sg[0].flags & 8u) && ch.hold != cid) r = kIOReturnAborted;
+    if (r == kIOReturnSuccess && !nvSwitch(ch, cid)) r = fSession == 1 ? kIOReturnBusy : kIOReturnNotReady;
+    const bool skip = restore && ch.stateCtx == cid;
     const uint32_t first = skip ? 1 : 0, cnt = n - first;
     if (r == kIOReturnSuccess) {
-        // room: cnt + 1 GPFIFO entries (GP_GET from USERD) and at most kNvInflight - 1 older fences pending
-        const uint32_t seq = fNvSeq + 1 ? fNvSeq + 1 : 1;
+        // room: cnt + 1 GPFIFO entries (GP_GET from this channel's USERD) and <= kNvInflight - 1 pending.
+        // Wait at most 2 ms under fCmdLock before returning kIOReturnBusy so other channels are never starved.
+        const uint32_t seq = ch.seq + 1 ? ch.seq + 1 : 1;
         const uint64_t t0 = nowNs();
         for (uint32_t i = 0;; i++) {
-            uint32_t get = vR(kGcUserd + 0x88) & kGcGpfifoMask, room = (get - fJobPut - 1) & kGcGpfifoMask;
-            if (room >= cnt + 1 && (int32_t)(vR(kGcSem + kNvSemOff) - (seq - kNvInflight)) >= 0) break;
+            uint32_t get = vR(ch.userd + 0x88u) & kGcGpfifoMask, room = (get - ch.put - 1u) & kGcGpfifoMask;
+            if (room >= cnt + 1 && (int32_t)(vR(ch.sem + kNvSemOff) - (seq - kNvInflight)) >= 0) break;
             if (rd32(NV_PFIFO_MMU_FAULT_ID) || rd32(0x400100) || rd32(0x400108)) { nvFail("errore GPU in attesa di spazio"); r = kIOReturnNotReady; break; }
-            if (nowNs() - t0 > 2000000000ull) { r = kIOReturnBusy; if (fNvHold == cid) fNvHoldIdleNs = 0; break; }
-            if (i < 20) IODelay(40); else IOSleep(1);
+            if (nowNs() - t0 > 2000000ull) { r = kIOReturnBusy; if (ch.hold == cid) ch.holdIdleNs = 0; break; }
+            IODelay(20);
         }
     }
     if (r == kIOReturnSuccess) {
-        if (!++fNvSeq) fNvSeq = 1;                          // 0 is never a valid fence (nvWait rejects it)
-        const uint32_t seq = fNvSeq, slot = kNvTrailer + (seq & 31) * 0x20;
+        if (!++ch.seq) ch.seq = 1;                          // 0 is never a valid fence (nvWait rejects it)
+        const uint32_t seq = ch.seq, slot = kNvTrailer + (seq & 31) * 0x20;
         fNvUsedGen = fOpenGen;                              // GR state now belongs to native clients
-        // 0.42.0 review: GR state is cid's only if its preamble runs now or the state already was cid's;
-        // a submit without preamble on another context's state leaves it owned by nobody
-        fNvStateCtx = (restore || fNvStateCtx == cid) ? cid : 0;
-        if (sg[0].flags & 4u) {                            // more batches of this command buffer follow
-            if (fNvHold != cid || !(sg[0].flags & 8u)) fNvHoldStartNs = nowNs();   // first batch of an exec
-            fNvHold = cid;
-        } else fNvHold = 0;
-        fNvHoldIdleNs = 0;
+        ch.stateCtx = (restore || ch.stateCtx == cid) ? cid : 0;
+        if (sg[0].flags & 4u) {
+            if (ch.hold != cid || !(sg[0].flags & 8u)) ch.holdStartNs = nowNs();
+            ch.hold = cid;
+        } else ch.hold = 0;
+        ch.holdIdleNs = 0;
         fNvCtx[cid].gen = fOpenGen;
         const uint32_t w[] = { pbHdr(0, 0x010, 4), 0, kGcSemVa + kNvSemOff, seq, 0x2u /* RELEASE, WFI, 16 byte */ };
-        for (uint32_t i = 0; i < 5; i++) vW(kGcPb + slot + i * 4, w[i]);
+        for (uint32_t i = 0; i < 5; i++) vW(ch.pb + slot + i * 4, w[i]);
         for (uint32_t i = first; i < n; i++) {
-            vW(kGcGpfifo + fJobPut * 8, (uint32_t)sg[i].va);
-            // flags bit 0 (NVK no_prefetch): GP_ENTRY1 bit 31, wait for earlier work before fetching
-            vW(kGcGpfifo + fJobPut * 8 + 4, (uint32_t)((sg[i].va >> 32) & 0xff) | (sg[i].ndw << 10) | ((sg[i].flags & 1u) << 31));
-            fJobPut = (fJobPut + 1) & kGcGpfifoMask;
+            vW(ch.gpfifo + ch.put * 8, (uint32_t)sg[i].va);
+            vW(ch.gpfifo + ch.put * 8 + 4, (uint32_t)((sg[i].va >> 32) & 0xff) | (sg[i].ndw << 10) | ((sg[i].flags & 1u) << 31));
+            ch.put = (ch.put + 1u) & kGcGpfifoMask;
         }
-        vW(kGcGpfifo + fJobPut * 8, kGcPbVa + slot);
-        vW(kGcGpfifo + fJobPut * 8 + 4, 5u << 10);
-        fJobPut = (fJobPut + 1) & kGcGpfifoMask;
+        vW(ch.gpfifo + ch.put * 8, kGcPbVa + slot);
+        vW(ch.gpfifo + ch.put * 8 + 4, 5u << 10);
+        ch.put = (ch.put + 1u) & kGcGpfifoMask;
+        if (&ch == &fNvCh[0]) { fJobPut = ch.put; fNvSeq = ch.seq; }
         OSSynchronizeIO();
-        (void)vR(kGcGpfifo);
-        vW(kGcUserd + 0x8c, fJobPut);
+        (void)vR(ch.gpfifo);
+        vW(ch.userd + 0x8cu, ch.put);
         OSSynchronizeIO();
-        (void)vR(kGcUserd + 0x8c);
+        (void)vR(ch.userd + 0x8cu);
         out[0] = seq;
         if (((++fNvTempTick) & 0xffu) == 1u) {
             const int tc = gpuTemp();
             if (tc >= 0 && tc != fNvLastTempC) { fNvLastTempC = tc; put32("PS-temp-c", (uint32_t)tc); }
+            putK("nv", "switches", fNvSwitchCount);
         }
     }
     fV = nullptr;
@@ -5174,10 +5395,11 @@ IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t 
         else if (!fNvMap || !nvVram()) { r = fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen; stop = true; }
         else {
             nvSync();
+            NvChan &ch = fNvCh[fNvCtx[cid].ch];
             if (i == 0) gen0 = fNvCtx[cid].gen;            // generation of cid's last submit
             if (fOpenGen != gen0) { out[0] = 2; stop = true; }   // 0.42.0 review: session reopened, work was aborted
-            else if (i == 0 && (int32_t)((uint32_t)seq - fNvSeq) > 0) { r = kIOReturnBadArgument; stop = true; }   // never submitted
-            else if ((int32_t)(vR(kGcSem + kNvSemOff) - (uint32_t)seq) >= 0) { out[0] = 0; fJobDone++; stop = true; }
+            else if (i == 0 && (int32_t)((uint32_t)seq - ch.seq) > 0) { r = kIOReturnBadArgument; stop = true; }   // never submitted
+            else if ((int32_t)(vR(ch.sem + kNvSemOff) - (uint32_t)seq) >= 0) { out[0] = 0; fJobDone++; stop = true; }
             else if ((i == 0 || (i & 7) == 0 || i >= 20) && (rd32(NV_PFIFO_MMU_FAULT_ID) || rd32(0x400100) || rd32(0x400108))) { nvFail("errore GPU nel push"); out[0] = 2; stop = true; }
             else if (nowNs() - t0 >= tmoMs * 1000000ull) stop = true;
         }
@@ -5193,25 +5415,26 @@ IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t 
     return r;
 }
 
-// the client is gone: retire its work, remove its address space, release (or quarantine) its BOs
+// the client is gone: retire its work on its hardware channel, remove its address space, release BOs
 void PascalGPU::nvClientClosed(uint32_t cid) {
     if (!cid || cid > kNvClients || !fCmdLock) return;
     IOLockLock(fCmdLock);
     fNvCtx[cid].state = kNvCtxClosing;
+    NvChan &ch = fNvCh[fNvCtx[cid].ch];
     bool safe = true;                                       // its translations provably unreachable
     if (fNvBo && fNvMap) {
         safe = false;
         if (fNvGen == fOpenGen && fSession == 1 && nvVram()) {
             nvSync();
-            if (fNvCur == cid) {
-                const bool idle = nvIdle(2000);
+            if (ch.hwUp && ch.cur == cid) {
+                const bool idle = nvChanIdle(ch, 2000);
                 if (!idle) nvFail("GPU occupata: canale fermato prima di togliere le mappe");
-                nvLivePd1(0);
-                const bool tlb = nvTlb();
+                nvLivePd1(ch, 0);
+                const bool tlb = nvTlb(ch.pd3);
                 if (!tlb && fSession == 1) nvFail("TLB nella rimozione delle mappe");
-                fNvCur = 0;
+                ch.cur = 0;
                 safe = idle && tlb;
-            } else safe = true;                             // switched out: drained, TLB flushed since
+            } else safe = true;                             // switched out or channel never brought up
             if (safe) nvCtxFree(cid);                       // else its tables stay allocated until the next session
         }
         while (fNvCtx[cid].mapHead >= 0) nvMapUnlink(fNvCtx[cid].mapHead);
@@ -5224,13 +5447,16 @@ void PascalGPU::nvClientClosed(uint32_t cid) {
         }
         fV = nullptr;
     }
-    if (fNvStateCtx == cid) fNvStateCtx = 0;               // a later client with this cid must restore
-    if (fNvHold == cid) fNvHold = 0;
-    if (fNvCur == cid) fNvCur = 0;
+    if (ch.stateCtx == cid) ch.stateCtx = 0;               // a later client on this channel must restore
+    if (ch.hold == cid) ch.hold = 0;
+    if (ch.cur == cid) ch.cur = 0;
+    if (&ch == &fNvCh[0] && fNvCur == cid) fNvCur = 0;
+    if (ch.refs > 0) ch.refs--;
     if (safe) {
         bzero(fNvCtx[cid].pd0, sizeof fNvCtx[cid].pd0);
         fNvCtx[cid].state = kNvCtxFree;
         fNvCtx[cid].used = false;
+        fNvCtx[cid].ch = 0;
     } else {
         // 0.44.0: quarantine slot & page tables if GPU could still walk them
         fNvCtx[cid].state = kNvCtxFaulted;
@@ -5245,6 +5471,7 @@ protected:
     volatile UInt32 fClaimed = 0;                           // 0.42.0 review: CAS, so teardown runs once
 private:
     bool fAdmin = false;
+    bool fIsWindowServer = false;
     task_t fTask = nullptr;
     volatile UInt32 fCid = 0;                               // 0.42.0: native context, taken on first use
     // 0.42.0 review: calls in flight (externalMethod, clientMemoryForType) and the closing flag. Teardown
@@ -5305,14 +5532,14 @@ bool PascalGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     // VM ranges, and never expose MMIO or reset operations.
     fAdmin = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     bool allowed = fAdmin || clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
-    if (!allowed && owningTask) {
+    fIsWindowServer = false;
+    if (owningTask) {
         // WindowServer runs as _windowserver (uid 88), not a console user, and opens this client
-        // through NVK to enumerate the GPU for the display pipe.  Allow it by process name; every
-        // other client keeps the admin/local-user rule above.  It stays non-admin, so only the
-        // bounded selectors 6..16 (minus 10) are reachable.
+        // through NVK to enumerate the GPU for the display pipe.  Allow it by process name and
+        // mark fIsWindowServer so it receives dedicated hardware GR ChID 0 in v7.0+.
         char nm[32] = {};
         proc_name(task_pid(owningTask), nm, (int)sizeof nm);
-        if (strcmp(nm, "WindowServer") == 0) allowed = true;
+        if (strcmp(nm, "WindowServer") == 0) { allowed = true; fIsWindowServer = true; }
     }
     if (!allowed) return false;
     fTask = owningTask;
@@ -5350,7 +5577,7 @@ uint32_t PascalGPUUserClient::cid() {
     const UInt32 cur = fCid;
     if (cur == 0xffffffffu) return 0;
     if (cur) return cur;
-    uint32_t c = fOwner->nvOpenCtx();
+    uint32_t c = fOwner->nvOpenCtx(fIsWindowServer);
     if (!c) return 0;
     if (!OSCompareAndSwap(0, c, &fCid)) fOwner->nvClientClosed(c);   // another thread won: give it back
     return fCid == 0xffffffffu ? 0 : fCid;
@@ -5788,9 +6015,14 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.45.0-v6.23");
+    setProperty("PS-version", "0.46.0-v7.0");
     { uint32_t hi = 1; if (PE_parse_boot_argn("pga_hostimport", &hi, sizeof hi)) gPgaHostImportOn = hi ? 1 : 0;
       if (gPgaHostImportOn) setProperty("PS-host-import", "Yes"); }
+    { uint32_t hc = 16; if (PE_parse_boot_argn("pga_hwch", &hc, sizeof hc)) {
+          if (hc < 1) hc = 1; else if (hc > kNvMaxHwCh) hc = kNvMaxHwCh;
+          gPgaHwCh = hc;
+      }
+      put32("PS-hw-channels", gPgaHwCh); }
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;

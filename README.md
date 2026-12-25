@@ -1,4 +1,4 @@
-# MX350 macOS Driver — v6.23 正式版 (Official Stable Release)
+# MX350 macOS Driver — v7.0 (16-Channel PFIFO Runlist & System Fixes)
 
 > **免责与版权声明 / Disclaimer & Trademark Notice**
 >
@@ -8,7 +8,7 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与 **v6.23 正式版全量发行包**（日用流畅稳定、零报错、零丢帧、零崩溃），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新 **`v7.0`** 源码补丁已推送，**`v6.23` 正式版**发行包保留在 Releases；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -41,7 +41,23 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Stable Release (`v6.23 正式版`) / 最新正式版
+## Latest Release (`v7.0`) / 最新进展
+
+- **V7.0 (`PascalGPU 0.46.0-v7.0` + `NMIntelFB 0.2.3` + `mx350-governor` Tier 0 + `NVMTLDriver` 16-bit Pixel Formats) — 16-Channel Per-Client Hardware PFIFO Runlist & Stability Fixes**
+  - **16-Channel Hardware PFIFO Runlist (`kexts/PascalGPU/PascalGPU.cpp`, `0.46.0-v7.0`)**:
+    - Replaces single-channel software `nvSwitch()` draining with up to **16 hardware GR channels** driven by a double-buffered ping-pong Runlist 0 (`0x0E004000 / 0x0E005000`) and global 16 KiB `USERD` (`0x0E000000..0x0E003FFF`).
+    - Allocates `ChID 0` exclusively to `WindowServer` and `ChID 2..16` (skipping `ChID 1` owned by LCE2 copy engine `cxOpen()`) to client apps in isolated 2 MiB BAR1 slices (`pga_hwch=1..16`, default `16`).
+    - Verified live with **0 software switches**, **0 faults**, and a 3-worker concurrent Metal `bytesNoCopy` DMA test (`75 × 64 KB` bit-exact across 7 active hardware channels).
+  - **`NMIntelFB 0.2.3` Boot-Guard Anti-False-Trip Fix (`kexts/NMIntelFB/intelfb.cpp`)**:
+    - Prevents quick reboots (`<120 s`) from stranding the system on the firmware/iGPU screen: lowers disarm timer `120 s → 20 s`, clears `nullmoth-intelfb-attaching` in `stop()`, makes the boot guard **one-shot** (auto-clears on fallback so next boot recovers automatically), and adds `ifb_noguard=1`.
+  - **On-Demand Silent Governor (`tools/pmu580/mx350-governor.c`)**:
+    - Restores **`Tier 0 (405 MHz @ 0.800 V)`** after `10 s` true idle (`<2 fps && <5% busy`) while retaining `Tier 1 (797 MHz @ 0.800 V)` for light UI and instant `200 ms` boost to `Tier 3/4 (1300–1468 MHz @ 0.975–1.025 V)` with `4 s` downstep dwell.
+    - Notes why GDDR5 MCLK stays safely locked at `2502 MHz` (live `enterSelfRefresh` + DRAMPLL retraining stalls VRAM for `10–50 ms`).
+  - **Apple Maps 16-bit Packed Pixel Formats (`patches/nvmtl-v7.0-maps-16bit-pixfmt.patch`)**:
+    - Maps `MTLPixelFormatB5G6R5Unorm` (`40`) → `VK_FORMAT_R5G6B5_UNORM_PACK16` (`4`) and `MTLPixelFormatBGR5A1Unorm` (`43`) → `VK_FORMAT_A1R5G5B5_UNORM_PACK16` (`8`) for `VectorKit` 3D/Flyover tiles, and prefixes `"FAILED: "` to unmapped pixel-format logs for release visibility.
+  - See [docs/v7.0-multichannel-runlist-and-fixes.md](docs/v7.0-multichannel-runlist-and-fixes.md) for full details, UUIDs, AuxKC rebuild notes, and live telemetry.
+
+### Previous V6.23 Official Stable Milestone
 
 - **V6.23 正式版 (`PascalGPU 0.45.0-v6.23` + Mesa `26.3.0-rc3` `VK_EXT_external_memory_host`) — Zero-Copy Host-Page Import & 13.24 ms/Frame Dual-Screen Compositing**
   - **Kernel Host-Page Import (`kexts/PascalGPU/PascalGPU.cpp`, Selector `19`)**:
