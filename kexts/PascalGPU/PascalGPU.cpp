@@ -1935,7 +1935,8 @@ void PascalGPU::grRecon() {
 
 // ===== Test 18 (ANALISI_13): scrubber della VPR, firmware HS NVIDIA sul falcon NVDEC =====
 // Come nouveau gp102_fb_vpr_scrub -> nvkm_falcon_fw_boot(gm200_flcn_fw) su gm107_nvdec_flcn.
-#include "fw_scrubber_01.h"
+// Firmware binary is NOT embedded in this repository; load user-supplied
+// nvidia/gp102/nvdec/scrubber.bin dynamically via fwLoad (selector 2) against kFwTable.
 static constexpr uint32_t NV_NVDEC  = 0x084000;    // PTOP (Test 11)
 static constexpr uint32_t kNvdecPmc = 1u << 15;    // PTOP: NVDEC reset 15
 static constexpr uint32_t kScrubImg = 0xd00;       // immagine (ANALISI_13 §1)
@@ -1962,25 +1963,28 @@ void PascalGPU::scrubTest() {
     const char *P = "scrub";
     if (!testEnabled("-ppostscrub")) { if (!fCmdFlag) setProperty("PS-scrub-enabled", "No"); return; }
     setProperty("PS-scrub-enabled", "Yes");
-    const uint8_t *fw = kFwScrubber;
+    const int scrubSlot = fwSlot("nvidia/gp102/nvdec/scrubber.bin");
+    OSData *scrubData = (scrubSlot >= 0 && scrubSlot < 32) ? fFw[scrubSlot] : nullptr;
+    const uint8_t *fw = scrubData ? (const uint8_t *)scrubData->getBytesNoCopy() : nullptr;
+    const uint32_t fwLen = scrubData ? (uint32_t)scrubData->getLength() : 0;
     const char *fail = nullptr;
     uint32_t pmc = rd32(NV_PMC_ENABLE), vprSaved = rd32(NV_PFB_VPR_INFO);
 
     // §1 intestazioni del file (nvkm_falcon_fw_ctor_hs), con i valori attesi di ANALISI_13
     uint32_t hdrOff = 0, dataOff = 0, sigProd = 0, loc = 0;
-    if (kFwScrubberLen != 3840 || le32(fw, 0) != 0x000010de) fail = "firmware inatteso";
+    if (!fw || fwLen != 3840 || le32(fw, 0) != 0x000010de) fail = "firmware non caricato o inatteso";
     else {
         hdrOff = le32(fw, 12); dataOff = le32(fw, 16);
         uint32_t dataSize = le32(fw, 20);
         uint32_t sigProdOff = le32(fw, hdrOff + 8), sigProdSize = le32(fw, hdrOff + 12);
         uint32_t pLoc = le32(fw, hdrOff + 16), pSig = le32(fw, hdrOff + 20), lh = le32(fw, hdrOff + 24);
         if (hdrOff != 0x100 || dataOff != 0x200 || dataSize != kScrubImg || sigProdSize != 16 ||
-            pLoc + 4 > kFwScrubberLen || pSig + 4 > kFwScrubberLen || lh + 32 > kFwScrubberLen) fail = "intestazione inattesa";
+            pLoc + 4 > fwLen || pSig + 4 > fwLen || lh + 32 > fwLen) fail = "intestazione inattesa";
         else {
             loc = le32(fw, pLoc);
             sigProd = sigProdOff + le32(fw, pSig);
             // load header: non_sec 0/0x100, data 0xc00/0x100, 1 app 0x100/0xb00
-            if (loc != 0xc00 || sigProd + 16 > kFwScrubberLen || le32(fw, lh) != 0 || le32(fw, lh + 4) != 0x100 ||
+            if (loc != 0xc00 || sigProd + 16 > fwLen || le32(fw, lh) != 0 || le32(fw, lh + 4) != 0x100 ||
                 le32(fw, lh + 8) != 0xc00 || le32(fw, lh + 12) != 0x100 || le32(fw, lh + 16) != 1 ||
                 le32(fw, lh + 20) != 0x100 || le32(fw, lh + 24) != 0xb00) fail = "load header inatteso";
         }

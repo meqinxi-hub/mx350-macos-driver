@@ -1,5 +1,11 @@
 # MX350 macOS Driver — v6.23 正式版 (Official Stable Release)
 
+> **免责与版权声明 / Disclaimer & Trademark Notice**
+>
+> - 本项目为**非官方、纯开源、非商业性质**的独立技术研究与学习项目，与 **Apple Inc.** 及 **NVIDIA Corporation** 无任何隶属、合作、授权或背书关系。文中提及的 macOS、Metal、NVIDIA、GeForce、Pascal、Intel 等名称均为其各自权利人的注册商标，仅作兼容性说明使用。
+> - 本仓库及所有 GitHub Releases **不提供任何 macOS 系统镜像、闭源软件、NVIDIA 官方闭源驱动或专有固件下载**；GPU 启动所需微码需由用户自行从 `linux-firmware` 或官方公开驱动包中提取并放于本地，仓库内仅保留 SHA-256 校验白名单。
+> - 本项目自身代码采用 [MIT License](LICENSE) 开源；集成/编译的 Mesa 26.3 NVK、NullMoth、LLVM、Vulkan-Loader、SPIRV-Tools、zlib 等第三方开源组件均完整保留其原始开源协议与版权声明，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
 本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与 **v6.23 正式版全量发行包**（日用流畅稳定、零报错、零丢帧、零崩溃），欢迎社区开发者一起协作优化！
