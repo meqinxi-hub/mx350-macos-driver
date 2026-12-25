@@ -1213,6 +1213,8 @@ bool NMIntelFB::startReal(IOService *provider)
             if (rm >= 1) {
                 gIfbHdmiOwnedByHead1 = true;
                 if (gIfbHdmiLive) {
+                    wr(PLANE_STRIDE(fPipe), (fRowBytes / 64u) & 0x7FFu);
+                    wr(PLANE_SIZE(fPipe), ((fHeight - 1u) << 16) | (fWidth - 1u));
                     wr(PLANE_SURF(fPipe), fRamGgtt[0] | fSurfLow);
                     fFront = 0;
                     if (fCurReady) curApplyPlane(true);
@@ -2581,52 +2583,67 @@ bool NMIntelFB::hdmiPowerWell(int port, bool on)
 bool NMIntelFB::hdmiGmbusReadEdid(int pin, uint8_t out[128])
 {
     if (!fRegs || pin < 1 || pin > 15) return false;
-    // Acquire GMBUS_INUSE semaphore if held, and reset controller cleanly
-    wr(kGmbus1, kGmbusSwClrInt);
-    (void)rd(kGmbus1);
-    wr(kGmbus1, 0u);
-    wr(kGmbus0, 0u);
-    wr(kGmbus4, 0u);
-    wr(kGmbus5, 0u);
-    (void)rd(kGmbus2);
-    IODelay(100);
-
-    // Select pin pair at 100 kHz standard rate (bits [3:0] on CNP/CMP)
-    wr(kGmbus0, (uint32_t)(pin & 0xFu));
-    (void)rd(kGmbus0);
-
-    // Single-transaction indexed EDID read (matches Linux i915 gmbus_xfer_read_chunk):
-    //   START + write 0x50 + index byte 0x00 + REPEATED START + read 128 bytes + STOP
-    wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
-                (128u << 16) | (0x00u << 8) | (0x50u << 1) | 1u);
-    for (unsigned off = 0; off < 128; off += 4) {
-        bool ok = false;
-        uint32_t st = 0;
-        for (int i = 0; i < 100; i++) {
-            st = rd(kGmbus2);
-            if (st & kGmbusSatoer) { ok = false; break; }
-            if (st & kGmbusHwRdy) { ok = true; break; }
-            IODelay(200);
-        }
-        if (!ok) {
-            if (pin == 1) IFBLOG("hdmi: GMBUS pin 1 fail at off=%u st=0x%08x", off, st);
-            wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
-            wr(kGmbus1, 0u); wr(kGmbus0, 0u);
-            wr(kGmbus2, kGmbusInUse);
-            return false;
-        }
-        uint32_t w = rd(kGmbus3);
-        out[off + 0] = (uint8_t)(w & 0xFFu);
-        out[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
-        out[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
-        out[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
-    }
-    for (int i = 0; i < 50; i++) {
-        if (!(rd(kGmbus2) & kGmbusActive)) break;
+    auto xferBlock = [&](uint8_t indexOff, bool twoStep) -> bool {
+        // Acquire GMBUS_INUSE semaphore if held, and reset controller cleanly
+        wr(kGmbus1, kGmbusSwClrInt);
+        (void)rd(kGmbus1);
+        wr(kGmbus1, 0u);
+        wr(kGmbus0, 0u);
+        wr(kGmbus4, 0u);
+        wr(kGmbus5, 0u);
+        (void)rd(kGmbus2);
         IODelay(100);
-    }
-    wr(kGmbus0, 0u);
-    wr(kGmbus2, kGmbusInUse);
+
+        // Select pin pair at 100 kHz standard rate (bits [3:0] on CNP/CMP)
+        wr(kGmbus0, (uint32_t)(pin & 0xFu));
+        (void)rd(kGmbus0);
+
+        // Intel Gen9/CNP/CMP GMBUS1 requires GMBUS_CYCLE_WAIT (bit 25) alongside CYCLE_INDEX!
+        // Mode 0: single-shot START + INDEX + REPEATED START + READ 128B + STOP (0x4E000000, Linux i915)
+        // Mode 1: two-step START + INDEX + WAIT (0x46000000, AppleIntelCFLGraphicsFramebuffer) -> read -> STOP
+        const uint32_t cycleBits = twoStep
+            ? (kGmbusSwRdy | kGmbusCycleIndex | kGmbusCycleWait)
+            : (kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex | kGmbusCycleWait);
+        wr(kGmbus1, cycleBits | (128u << 16) | ((uint32_t)indexOff << 8) | (0x50u << 1) | 1u);
+        for (unsigned off = 0; off < 128; off += 4) {
+            bool ok = false;
+            uint32_t st = 0;
+            for (int i = 0; i < 100; i++) {
+                st = rd(kGmbus2);
+                if (st & kGmbusSatoer) { ok = false; break; }
+                if (st & kGmbusHwRdy) { ok = true; break; }
+                IODelay(200);
+            }
+            if (!ok) {
+                if (pin == 1) IFBLOG("hdmi: GMBUS pin 1 (mode=%d) fail at off=%u st=0x%08x", twoStep ? 1 : 0, off, st);
+                wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
+                wr(kGmbus1, 0u); wr(kGmbus0, 0u);
+                wr(kGmbus2, kGmbusInUse);
+                return false;
+            }
+            uint32_t w = rd(kGmbus3);
+            out[off + 0] = (uint8_t)(w & 0xFFu);
+            out[off + 1] = (uint8_t)((w >> 8) & 0xFFu);
+            out[off + 2] = (uint8_t)((w >> 16) & 0xFFu);
+            out[off + 3] = (uint8_t)((w >> 24) & 0xFFu);
+        }
+        if (twoStep) {
+            for (int i = 0; i < 50; i++) {
+                if (rd(kGmbus2) & kGmbusHwWait) break;
+                IODelay(100);
+            }
+            wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop);
+        }
+        for (int i = 0; i < 50; i++) {
+            if (!(rd(kGmbus2) & kGmbusActive)) break;
+            IODelay(100);
+        }
+        wr(kGmbus0, 0u);
+        wr(kGmbus2, kGmbusInUse);
+        return true;
+    };
+
+    if (!xferBlock(0x00u, false) && !xferBlock(0x00u, true)) return false;
 
     // Validate EDID 1.x header & checksum
     static const uint8_t kHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
@@ -2639,9 +2656,9 @@ bool NMIntelFB::hdmiGmbusReadEdid(int pin, uint8_t out[128])
 bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
 {
     // Comet Lake PCH-LP (0x0284, CNP/CMP) GMBUS pin mapping:
-    //   pin 1 = DDI-B, pin 2 = DDI-C, pin 4 = DDI-D; pin 5 = DDI-B (SPT/KBP fallback)
+    //   pin 1 = DDI-B, pin 2 = DDI-C, pin 4 = DDI-D; also try SPT/KBP & alt laptop pins
     struct Cand { int port; int pin; };
-    static const Cand kCands[] = { {1, 1}, {2, 2}, {3, 4}, {1, 5} };
+    static const Cand kCands[] = { {1, 1}, {2, 2}, {3, 4}, {1, 5}, {1, 2}, {1, 3}, {1, 4}, {1, 6} };
 
     fHdmiEdidValid = false;
     bzero(fHdmiName, sizeof fHdmiName);
@@ -2663,7 +2680,7 @@ bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
                 uint8_t ext[128] = {};
                 wr(kGmbus1, kGmbusSwClrInt); (void)rd(kGmbus1);
                 wr(kGmbus1, 0u); wr(kGmbus0, (uint32_t)(c.pin & 0xFu)); (void)rd(kGmbus0);
-                wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex |
+                wr(kGmbus1, kGmbusSwRdy | kGmbusCycleStop | kGmbusCycleIndex | kGmbusCycleWait |
                             (128u << 16) | (0x80u << 8) | (0x50u << 1) | 1u);
                 bool extOk = true;
                 for (unsigned off = 0; off < 128; off += 4) {
@@ -2754,9 +2771,18 @@ bool NMIntelFB::hdmiProbePort(int *outPort, int *outPin, HdmiTiming *outTim)
         if (i == 0) {
             fHdmiEdidW = hAct; fHdmiEdidH = vAct; fHdmiEdidPclkKhz = pclkKhz;
         }
-        // For mirror mode of our fWidth x fHeight panel, adopt exact EDID DTD if it matches our panel dimensions
-        if (!have1080Dtd && hAct == fWidth && vAct == fHeight && pclkKhz >= 100000u && pclkKhz <= 200000u &&
-            hBlk > hOff + hSw && vBlk > vOff + vSw) {
+        // Prefer monitor's native EDID DTD up to 2560x1600 @ 60Hz (<= 297 MHz HDMI 1.4 TMDS limit)
+        // for independent Head 1 (nmintelfb_hdmi_1080p=1 forces 1080p60).
+        uint32_t force1080 = 0;
+        PE_parse_boot_argn("nmintelfb_hdmi_1080p", &force1080, sizeof force1080);
+        const bool wantNative = !force1080 && (i == 0) &&
+            hAct >= 1280u && hAct <= 2560u && vAct >= 720u && vAct <= 1600u &&
+            pclkKhz >= 60000u && pclkKhz <= 297000u &&
+            hBlk > hOff + hSw && vBlk > vOff + vSw;
+        const bool match1080 = (hAct == fWidth && vAct == fHeight &&
+            pclkKhz >= 100000u && pclkKhz <= 200000u &&
+            hBlk > hOff + hSw && vBlk > vOff + vSw);
+        if (!have1080Dtd && (wantNative || match1080)) {
             outTim->pclkKhz    = pclkKhz;
             outTim->hActive    = hAct;
             outTim->hSyncStart = hAct + hOff;
@@ -3102,7 +3128,7 @@ int NMIntelFB::hdmiSet(int mode)
     wr(VTOTAL(fHdmiPipe), ((tim.vTotal - 1u) << 16) | (tim.vActive - 1u));
     wr(VBLANK(fHdmiPipe), ((tim.vTotal - 1u) << 16) | (tim.vActive - 1u));
     wr(VSYNC(fHdmiPipe),  ((tim.vSyncEnd - 1u) << 16) | (tim.vSyncStart - 1u));
-    wr(kPipeSrc(fHdmiPipe), ((fWidth - 1u) << 16) | (fHeight - 1u));
+    wr(kPipeSrc(fHdmiPipe), ((tim.hActive - 1u) << 16) | (tim.vActive - 1u));
 
     // 6. Program TRANS_DDI_FUNC_CTL_B (Enable | Port | HDMI | 8bpc | Sync Polarity)
     uint32_t ddiFunc = (1u << 31) | ((uint32_t)port << 28) | (0u << 24) | (0u << 20);
@@ -3110,8 +3136,8 @@ int NMIntelFB::hdmiSet(int mode)
     if (tim.vSyncPos) ddiFunc |= (1u << 17);
     wr(kTransDdiFuncCtl(fHdmiPipe), ddiFunc);
 
-    // 7. Program Pipe B Primary Plane watermarks (96 blocks = ~6 scanlines, safely < 216), DDB (254..469), geometry & current surface
-    const uint32_t pWm0 = (1u << 31) | (6u << 14) | 96u;
+    // 7. Program Pipe B Primary Plane watermarks (128 blocks = >6 scanlines even at 2560px, safely < 216), DDB (254..469), geometry & current surface
+    const uint32_t pWm0 = (1u << 31) | (6u << 14) | 128u;
     wr(kPlaneWm(fHdmiPipe, 0), pWm0);
     for (int l = 1; l < 8; l++) wr(kPlaneWm(fHdmiPipe, l), 0u);
     wr(kPlaneWmTrans(fHdmiPipe), pWm0);

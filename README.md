@@ -9,7 +9,7 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 | Component | Details |
 | --- | --- |
 | **dGPU** | NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, PCIe **Gen3 x4**, 2048 MiB VRAM / 1760 MiB exposed to Metal, 256 MiB BAR1) |
-| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz`, native `NMIntelFBBacklight` PWM |
+| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz` + Pipe B HDMI **Native 2K `2560x1440 @ 60 Hz`** (real EDID via Comet Lake GMBUS), native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
 ## Supported & Compatible GPUs / 架构适用显卡清单
@@ -35,7 +35,19 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Milestone (`v6.19`) / 最新进展
+## Latest Milestone (`v6.20`) / 最新进展
+
+- **V6.20 (`NMIntelFB 0.2.1` + Mesa `26.3.0-rc3` ZCULL + `NVMTLDriver` Mixed-Linear Fix) — Native External 2K (`2560×1440 @ 60Hz`), GP107 Hardware ZCULL & Zero-Ghosting Window Dragging**
+  - **Native External 2K HDMI (`kexts/NMIntelFB/intelfb.cpp`, `0.2.1`)**:
+    - Reverse-engineered Apple's `AppleIntelCFLGraphicsFramebuffer` (`hwDoI2CRequestAction`) to fix missing `kGmbusCycleWait` (`bit 25`) in Comet Lake PCH-LP GMBUS EDID reads (`pin=1, edid=1`, real `DELL D2421DS` EDID read cleanly).
+    - Unlocked native EDID DTDs up to **`2560×1600 @ 60Hz` (`≤ 297 MHz` HDMI 1.4 limit)**, fixed `PIPESRC_B` / Head 1 `PLANE_STRIDE_B` / `PLANE_SIZE_B` takeover, and bumped Pipe B watermark to `128` DDB blocks (`nmintelfb_hdmi_1080p=1` fallback). Live-verified dual extended **`1920×1080` + `2560×1440 @ 60Hz` (`241.5 MHz`)** with perfect 1:1 pacing (`H0=2,066 / H1=2,067`, `0` drops).
+  - **GP107 Hardware ZCULL (`patches/nvk-mesa263-gp107-zcull.patch`)**:
+    - Unlocked GP107 2-GPC / 5-TPC Early-Z / Hi-Z culling in Mesa `26.3.0-rc3` (`5.2×` faster `D32_SFLOAT` / `2.7×` faster `D24_UNORM_S8_UINT` on 3D overdraw benchmark, `0` faults), automatically bypassed in `WindowServer` (2D compositor) while active by default for all 3D apps/games/Maps/WebGL (`NVK_PASCAL_ZCULL=0` disables globally).
+  - **Window-Dragging Ghosting Root-Cause Fix (`patches/nvmtl-v6.20-mixed-linear-ghosting-fix.patch`)**:
+    - Ported `KSLengYu/LY-NullMoth 97d0839` (`nvmtlPreClearLinearMixedPass` for Mesa NVK mixed linear/block-linear shadow-image passes + `NVMTLEventSync.m` `t->_parent` unwrapping for view textures), permanently eliminating window-dragging trails on both 1080p and 2K screens.
+  - See [docs/v6.20-hdmi-2k-zcull-ghosting-fix.md](docs/v6.20-hdmi-2k-zcull-ghosting-fix.md) for full details and live telemetry.
+
+### Previous V6.19 Milestone
 
 - **V6.19 (`0.44.0-v6.19`) — 16,384-Entry GPFIFO Ring, 30 In-Flight Submits & Mesa `26.3.0-rc3` (`nvkmd/xnu` PascalGPU Backend Port)**
   - **`PascalGPU.kext` (`0.44.0-v6.19`, `kexts/PascalGPU/PascalGPU.cpp`)**:

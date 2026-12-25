@@ -1,0 +1,16 @@
+# GP107 (MX350, 2 GPC / 5 TPC, FECS sZcull = 0x50400) Hardware ZCULL for Mesa 26.3.0-rc3 nvkmd/xnu
+# Applied in src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c (enabled by default; NVK_PASCAL_ZCULL=0 disables)
+#
+# Geometry matches PascalGPU.cpp gf117_gr_init_zcull() and live FECS PS-fecs-size-zcull = 328704 (0x50400):
+#   width_align_pixels           = 80     (16 * 5 TPC banks)
+#   height_align_pixels          = 32
+#   pixel_squares_by_aliquots    = 1280   (256 * 5 TPC banks)
+#   aliquot_total                = 2560   (2560 * 128 B = 0x50000 <= 0x50400)
+#   zcull_region_byte_multiplier = 128    (64 * 2 GPCs)
+#   zcull_region_header_size     = 256
+#   zcull_subregion_header_size  = 768
+#   subregion_count              = 16
+#   subregion_width_align_pixels = 80
+#   subregion_height_align_pixels= 64
+#   ctxsw_size                   = 0x50400
+#   ctxsw_align                  = 4096
