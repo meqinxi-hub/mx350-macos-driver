@@ -35,7 +35,17 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Milestone (`v6.18`) / 最新进展
+## Latest Milestone (`v6.19`) / 最新进展
+
+- **V6.19 (`0.44.0-v6.19`) — 16,384-Entry GPFIFO Ring, 30 In-Flight Submits & Mesa `26.3.0-rc3` (`nvkmd/xnu` PascalGPU Backend Port)**
+  - **`PascalGPU.kext` (`0.44.0-v6.19`, `kexts/PascalGPU/PascalGPU.cpp`)**:
+    - Expanded the GR/NVK GPFIFO ring buffer **32×** (`512` → **`16,384` entries**, 128 KiB, aligning with Linux `drm/nouveau` 7.5 & NVIDIA's proprietary driver) and raised concurrent in-flight submits (`kNvInflight`) from `16` → **`30`** — cutting average frame wait latency (`ram_wait`) nearly in half (`18–21 ms` → **`9.73 ms/frame`**).
+  - **Mesa `25.2.8` → Mesa `26.3.0-rc3` (`patches/nvk-mesa263-pascalgpu-xnu.patch`)**:
+    - Ported the `PascalGPU` `nvkmd/xnu` backend onto **Mesa `26.3.0-rc3`** + NullMoth 3.1 patches (NAK pre-pass instruction scheduler, `nvk_mem_arena` + shared slab suballocator, `VK_KHR_pipeline_binary`), populating Pascal SM 6.1 shared-memory/occupancy limits (`48 KiB/wg`, `96 KiB/SM`, `32 blocks/SM`) and linking purely against system libraries for App Sandbox compatibility.
+    - Cut post-boot VRAM footprint by **~59%** (`845 MB` → **`345 MB`**) with **`5,586` flips / `0` drops / `0` timeouts / `0` faults**, **`52 °C`**, and Apple Maps + desktop compositing verified clean.
+  - See [docs/v6.19-gpfifo-16384-mesa263.md](docs/v6.19-gpfifo-16384-mesa263.md) for full details and live benchmarks.
+
+### Previous V6.18 Milestone
 
 - **V6.18 — Fast CFG Shader Translation (`LY-NullMoth a016e36`), Safari WebGPU Fix (`#701`), JetBrains/Java2D Mask Fix (`HighDelay #88`) & Photoshop Buffer Fix (`#744`)**
   - **User-Space Metal Plugin (`patches/nvmtl-v6.18-plugin-jbr-ps.patch`, `-DNVMTL_RELEASE=1`, 0 warnings)**:

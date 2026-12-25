@@ -1,0 +1,344 @@
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/meson.build	2026-12-15 14:26:42
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/meson.build	2026-12-25 09:32:53
+@@ -18,15 +18,18 @@
+ )
+ 
+ nvrm_files = files(
+-  'nvkmd/nvrm/nvkmd_nvrm.h',
+-  'nvkmd/nvrm/nvkmd_nvrm_ctx.c',
+-  'nvkmd/nvrm/nvkmd_nvrm_dev.c',
+-  'nvkmd/nvrm/nvkmd_nvrm_mem.c',
+-  'nvkmd/nvrm/nvkmd_nvrm_pdev.c',
+-  'nvkmd/nvrm/nvkmd_nvrm_va.c',
+-  'nvkmd/nvrm/nvkmd_nvrm_sync.c',
+-  'nvkmd/nvrm/nvRmApi.c',
+-  'nvkmd/nvrm/nvRmSemSurf.c',
++  'nvkmd/xnu/nvkmd_xnu.h',
++  'nvkmd/xnu/nvkmd_xnu_ce.c',
++  'nvkmd/xnu/nvkmd_xnu_ctx.c',
++  'nvkmd/xnu/nvkmd_xnu_dev.c',
++  'nvkmd/xnu/nvkmd_xnu_submit.c',
++  'nvkmd/xnu/nvkmd_xnu_mem.c',
++  'nvkmd/xnu/nvkmd_xnu_native.c',
++  'nvkmd/xnu/nvkmd_xnu_pdev.c',
++  'nvkmd/xnu/nvkmd_xnu_push_validate.c',
++  'nvkmd/xnu/nvkmd_xnu_push_validate.h',
++  'nvkmd/xnu/nvkmd_xnu_sync.c',
++  'nvkmd/xnu/nvkmd_xnu_va.c',
+ )
+ 
+ nvk_files = files(
+@@ -126,9 +129,6 @@
+   'nvkmd/nvkmd.h',
+ )
+ 
+-if host_machine.system() == 'darwin'
+-  nvrm_files += files('nvkmd/nvrm/nvrm_xnu.c')
+-endif
+ nvk_files += nvrm_files
+ 
+ nvkcl_files = files(
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvkmd/nvkmd.h	2026-12-15 14:26:38
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvkmd/nvkmd.h	2026-12-25 09:32:53
+@@ -364,6 +364,11 @@
+    /* Implies flush() */
+    VkResult (*sync)(struct nvkmd_ctx *ctx,
+                     struct vk_object_base *log_obj);
++
++   /* Optional (nvkmd/xnu): push words that re-create this context's GPU state */
++   VkResult (*set_restore)(struct nvkmd_ctx *ctx,
++                           struct vk_object_base *log_obj,
++                           const uint32_t *dw, uint32_t dw_count);
+ };
+ 
+ struct nvkmd_ctx {
+@@ -673,6 +678,19 @@
+                struct vk_object_base *log_obj)
+ {
+    return ctx->ops->sync(ctx, log_obj);
++}
++
++static inline VkResult MUST_CHECK
++nvkmd_ctx_set_restore(struct nvkmd_ctx *ctx,
++                      struct vk_object_base *log_obj,
++                      const uint32_t *dw, uint32_t dw_count)
++{
++   if (ctx->ops->set_restore == NULL)
++      return VK_SUCCESS;
++   return ctx->ops->set_restore(ctx, log_obj, dw, dw_count);
+ }
+ 
++bool nvkmd_xnu_pdev_needs_no_cbuf(const struct nvkmd_pdev *pdev);
++uint64_t nvkmd_xnu_pdev_max_alloc_B(const struct nvkmd_pdev *pdev);
++
+ #endif /* NVKMD_H */
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvkmd/nvkmd.c	2026-12-15 14:26:38
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvkmd/nvkmd.c	2026-12-25 09:32:53
+@@ -7,8 +7,8 @@
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+-/* nvmtl: macOS has no DRM; the NVRM backend (nvkmd/nvrm) replaces nouveau. */
+-#include "nvrm/nvkmd_nvrm.h"
++/* nvmtl: macOS PascalGPU backend (nvkmd/xnu) */
++#include "xnu/nvkmd_xnu.h"
+ 
+ #include <inttypes.h>
+ #include <unistd.h>
+@@ -89,7 +89,11 @@
+                 nvkmd_enum_pdev_visitor visitor,
+                 void *arg)
+ {
+-   return nvkmd_nvrm_enum_pdev(log_obj, debug_flags, visitor, arg);
++   struct nvkmd_pdev *pdev = NULL;
++   VkResult result = nvkmd_xnu_try_create_pdev(log_obj, debug_flags, &pdev);
++   if (result != VK_SUCCESS)
++      return result == VK_ERROR_INCOMPATIBLE_DRIVER ? VK_SUCCESS : result;
++   return visitor(pdev, arg);
+ }
+ 
+ VkResult MUST_CHECK
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvk_device_memory.c	2026-12-15 14:26:38
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_device_memory.c	2026-12-25 09:43:19
+@@ -9,6 +9,9 @@
+ #include "nvk_image.h"
+ #include "nvk_physical_device.h"
+ #include "nvkmd/nvkmd.h"
++#ifdef __APPLE__
++#include "nvkmd/xnu/nvkmd_xnu.h"
++#endif
+ 
+ #include "util/u_atomic.h"
+ 
+@@ -103,7 +106,7 @@
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    if (dev == NULL || dev->nvkmd == NULL)
+       return 0x80000002u;   /* NVRM_SS_OFF */
+-   return nvkmd_nvrm_surface_dirty(dev->nvkmd, surfaceID, plane);
++   return nvkmd_xnu_surface_gpu_mark(dev->nvkmd, surfaceID, plane);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvk_physical_device.c	2026-12-15 14:26:46
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_physical_device.c	2026-12-25 09:45:01
+@@ -1658,6 +1658,13 @@
+    struct vk_properties properties;
+    nvk_get_device_properties(instance, &nvkmd->dev_info, &properties);
+ 
++   const uint64_t xnu_max_alloc_B = nvkmd_xnu_pdev_max_alloc_B(nvkmd);
++   if (xnu_max_alloc_B) {
++      properties.maxMemoryAllocationSize =
++         MIN2(properties.maxMemoryAllocationSize, xnu_max_alloc_B);
++      properties.maxBufferSize = MIN2(properties.maxBufferSize, xnu_max_alloc_B);
++   }
++
+    if (nvkmd->drm.render_dev) {
+       properties.drmHasRender = true;
+       properties.drmRenderMajor = major(nvkmd->drm.render_dev);
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvk_queue.h	2026-10-31 06:57:07
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_queue.h	2026-12-25 09:33:18
+@@ -49,6 +49,16 @@
+ 
+    /* CB0 for all draw commands on this queue */
+    struct nvkmd_mem *draw_cb0;
++
++   /* Context restore push fragments for shared-GR backends (nvkmd/xnu) */
++   uint32_t *restore_init;
++   uint32_t restore_init_dw;
++   uint32_t *restore_img;
++   uint32_t restore_img_dw;
++   uint32_t *restore_smp;
++   uint32_t restore_smp_dw;
++   uint32_t *restore_slm;
++   uint32_t restore_slm_dw;
+ };
+ 
+ static inline struct nvk_device *
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvk_queue.c	2026-10-31 06:57:07
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_queue.c	2026-12-25 09:46:23
+@@ -16,13 +16,89 @@
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90b5.h"
+ #include "nv_push_cla0c0.h"
++#include "nv_push_cla097.h"
++#include "nv_push_clb1c0.h"
++#include "clb1c0.h"
+ #include "cla1c0.h"
+ #include "nv_push_clc3c0.h"
+ #include "nv_push_clc397.h"
+ 
+ static VkResult
+ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push);
++
++static VkResult
++nvk_queue_update_restore(struct nvk_queue *queue)
++{
++   if (queue->exec_ctx == NULL || queue->exec_ctx->ops->set_restore == NULL ||
++       queue->restore_init == NULL)
++      return VK_SUCCESS;
++
++   const struct nvk_device *dev = nvk_queue_device(queue);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   uint32_t inv_data[32];
++   struct nv_push inv;
++   nv_push_init(&inv, inv_data, ARRAY_SIZE(inv_data),
++                nvk_queue_subchannels_from_engines(queue->engines));
++   struct nv_push *p = &inv;
++   if (queue->engines & NVKMD_ENGINE_3D) {
++      P_IMMD(p, NVA097, WAIT_FOR_IDLE, 0);
++      P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
++         .instruction = INSTRUCTION_TRUE,
++         .data = DATA_TRUE,
++         .constant = CONSTANT_TRUE,
++         .flush_data = FLUSH_DATA_TRUE,
++      });
++      P_IMMD(p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, { .lines = LINES_ALL });
++      P_IMMD(p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, { .lines = LINES_ALL });
++      P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, { .lines = LINES_ALL });
++   }
++   if (queue->engines & NVKMD_ENGINE_COMPUTE) {
++      P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
++         .instruction = INSTRUCTION_TRUE,
++         .data = DATA_TRUE,
++         .constant = CONSTANT_TRUE,
++         .flush_data = FLUSH_DATA_TRUE,
++      });
++      if (pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
++         P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
++      P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, { .lines = LINES_ALL });
++      P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, { .lines = LINES_ALL });
++      P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, { .lines = LINES_ALL });
++   }
++   const uint32_t inv_dw = nv_push_dw_count(&inv);
++   const uint32_t total = queue->restore_init_dw + queue->restore_img_dw +
++                          queue->restore_smp_dw + queue->restore_slm_dw + inv_dw;
++   uint32_t *dw = malloc(total * sizeof(*dw));
++   if (dw == NULL)
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++   uint32_t off = 0;
++   memcpy(dw + off, queue->restore_init, queue->restore_init_dw * sizeof(*dw)); off += queue->restore_init_dw;
++   if (queue->restore_img_dw) { memcpy(dw + off, queue->restore_img, queue->restore_img_dw * sizeof(*dw)); off += queue->restore_img_dw; }
++   if (queue->restore_smp_dw) { memcpy(dw + off, queue->restore_smp, queue->restore_smp_dw * sizeof(*dw)); off += queue->restore_smp_dw; }
++   if (queue->restore_slm_dw) { memcpy(dw + off, queue->restore_slm, queue->restore_slm_dw * sizeof(*dw)); off += queue->restore_slm_dw; }
++   memcpy(dw + off, inv_data, inv_dw * sizeof(*dw));
++   VkResult result = nvkmd_ctx_set_restore(queue->exec_ctx, &queue->vk.base, dw, total);
++   free(dw);
++   return result;
++}
+ 
++static VkResult
++nvk_queue_save_restore_frag(uint32_t **dst, uint32_t *dst_dw, const struct nv_push *p)
++{
++   free(*dst);
++   *dst = NULL;
++   *dst_dw = 0;
++   const uint32_t n = p ? nv_push_dw_count(p) : 0;
++   if (!n) return VK_SUCCESS;
++   uint32_t *buf = malloc(n * sizeof(*buf));
++   if (!buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
++   memcpy(buf, p->start, n * sizeof(*buf));
++   *dst = buf;
++   *dst_dw = n;
++   return VK_SUCCESS;
++}
++
+ static void
+ nvk_queue_heap_state_init(struct nvk_queue_heap_state *qhs)
+ {
+@@ -80,6 +156,12 @@
+       });
+    }
+ 
++   if (queue->exec_ctx && queue->exec_ctx->ops->set_restore) {
++      VkResult rr = nvk_queue_save_restore_frag(&queue->restore_img, &queue->restore_img_dw, p);
++      if (rr == VK_SUCCESS) rr = nvk_queue_update_restore(queue);
++      if (rr != VK_SUCCESS) return rr;
++   }
++
+    return nvk_queue_push(queue, p);
+ }
+ 
+@@ -129,6 +211,12 @@
+       });
+    }
+ 
++   if (queue->exec_ctx && queue->exec_ctx->ops->set_restore) {
++      VkResult rr = nvk_queue_save_restore_frag(&queue->restore_smp, &queue->restore_smp_dw, p);
++      if (rr == VK_SUCCESS) rr = nvk_queue_update_restore(queue);
++      if (rr != VK_SUCCESS) return rr;
++   }
++
+    return nvk_queue_push(queue, p);
+ }
+ 
+@@ -249,6 +337,12 @@
+       }
+    }
+ 
++   if (queue->exec_ctx && queue->exec_ctx->ops->set_restore) {
++      VkResult rr = nvk_queue_save_restore_frag(&queue->restore_slm, &queue->restore_slm_dw, p);
++      if (rr == VK_SUCCESS) rr = nvk_queue_update_restore(queue);
++      if (rr != VK_SUCCESS) return rr;
++   }
++
+    return nvk_queue_push(queue, p);
+ }
+ 
+@@ -460,6 +554,12 @@
+       result = nvk_push_video_decode_state_init(queue, p);
+       if (result != VK_SUCCESS)
+          return result;
++   }
++
++   if (queue->exec_ctx && queue->exec_ctx->ops->set_restore) {
++      result = nvk_queue_save_restore_frag(&queue->restore_init, &queue->restore_init_dw, &push);
++      if (result == VK_SUCCESS) result = nvk_queue_update_restore(queue);
++      if (result != VK_SUCCESS) return result;
+    }
+ 
+    return nvk_queue_push(queue, &push);
+@@ -594,6 +694,10 @@
+       nvkmd_ctx_destroy(queue->bind_ctx);
+    if (queue->exec_ctx != NULL)
+       nvkmd_ctx_destroy(queue->exec_ctx);
++   free(queue->restore_init);
++   free(queue->restore_img);
++   free(queue->restore_smp);
++   free(queue->restore_slm);
+    vk_queue_finish(&queue->vk);
+    vk_free(&dev->vk.alloc, queue);
+ }
+--- /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-legacy-rm/mesa/src/nouveau/vulkan/nvk_shader.c	2026-12-15 14:26:43
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_shader.c	2026-12-25 09:46:23
+@@ -7,6 +7,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_shader.h"
++#ifdef __APPLE__
++#include "nvkmd/xnu/nvkmd_xnu_code.h"
++#endif
+ 
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_descriptor_set_layout.h"
+@@ -17,6 +20,9 @@
+ #include "nvk_physical_device.h"
+ #include "nvk_sampler.h"
+ #include "nvk_shader.h"
++#ifdef __APPLE__
++#include "nvkmd/xnu/nvkmd_xnu_code.h"
++#endif
+ 
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -775,6 +781,10 @@
+                                      &shader->upload_addr);
+    if (result == VK_SUCCESS) {
+       shader->upload_size = total_size;
++#ifdef __APPLE__
++      nvkmd_xnu_note_code(dev->nvkmd, shader->upload_addr + code_offset,
++                          shader->code_size);
++#endif
+ 
+       shader->hdr_addr = shader->upload_addr + hdr_offset;
+       if (pdev->info.cls_eng3d < VOLTA_A) {

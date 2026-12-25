@@ -290,7 +290,7 @@ static constexpr uint8_t  kAppPreOs = 0x01, kAppDevinit = 0x04;
 static constexpr uint32_t kNvPool = 0x0C000000, kNvPoolEnd = 0x0E000000;          // PD0/PT tables in VRAM, never mapped in a VMM
 static constexpr uint64_t kNvVaLo = 0x100000000ull, kNvVaHi = 0x1000000000ull;     // user VA [4 GiB, 64 GiB)
 static constexpr uint64_t kNvBoMax = 256ull << 20, kNvTotalMax = 2ull << 30;
-static constexpr uint32_t kNvBoSlots = 4096, kNvMapSlots = 16384, kNvSegMax = 64, kNvInflight = 16;
+static constexpr uint32_t kNvBoSlots = 4096, kNvMapSlots = 16384, kNvSegMax = 64, kNvInflight = 30;
 // Device-local GDDR5 VRAM BO arena: [256 MiB, 2016 MiB) = 1760 MiB (safe above kNvPoolEnd=224 MiB, below WPR=2046 MiB)
 static constexpr uint64_t kNvVramBase = 0x10000000ull, kNvVramEnd = 0x7E000000ull, kNvVramChunk = 0x10000ull;
 static constexpr uint32_t kNvVramChunks = (uint32_t)((kNvVramEnd - kNvVramBase) / kNvVramChunk);
@@ -3359,9 +3359,12 @@ bool PascalGPU::goldenTest() {
 }
 
 // ===== 0.21.0 (ANALISI_28): primo canale sul motore GR, runlist 0 =====
-static constexpr uint32_t kGcRl = kGdBase + 0x8000, kGcUserd = kGdBase + 0x9000, kGcGpfifo = kGdBase + 0xa000;
+static constexpr uint32_t kGcRl = kGdBase + 0x8000, kGcUserd = kGdBase + 0x9000;
+static constexpr uint32_t kGcGpfifoOrder = 14u, kGcGpfifoEntries = 1u << kGcGpfifoOrder, kGcGpfifoMask = kGcGpfifoEntries - 1u;
+static constexpr uint32_t kGcGpfifoBytes = kGcGpfifoEntries * 8u; // 16384 entries = 128 KiB (32 pages, aligns with Nouveau 7.5)
+static constexpr uint32_t kGcGpfifo = kGdBase + 0x500000;         // 0x03500000..0x0351FFFF (free between kMtPa and kJbBase)
 static constexpr uint32_t kGcPb = kGdBase + 0xb000, kGcSem = kGdBase + 0xc000, kGcMmio = kGdBase + 0xd000;
-static constexpr uint32_t kGcGpfifoVa = 0x500000, kGcPbVa = 0x501000, kGcSemVa = 0x502000, kGcMmioVa = 0x19000;
+static constexpr uint32_t kGcGpfifoVa = 0x560000, kGcPbVa = 0x501000, kGcSemVa = 0x502000, kGcMmioVa = 0x19000;
 static constexpr uint32_t kGcChid = 0, kGcTsg = 0, kGcRunl = 0, kGcClass = 0xc1c0, kGcSubc = 1;
 static constexpr uint32_t kGcPay0 = 0x47520000u, kGcPay1 = 0x47520001u, kGcPay2 = 0x47520002u, kGcPay3 = 0x47520003u;
 
@@ -3436,7 +3439,7 @@ void PascalGPU::jobMem() {
     for (uint32_t o = 0; o < 0x20000; o += 4) vW(kJbPt2 + o, 0);
     for (uint32_t i = 0; i < 32; i++) vW(kGdPd0 + (8 + i) * 16 + 8, gp100Pde(kJbPt2 + i * 0x1000));
     for (uint32_t o = 0; o < kJbDataMax; o += 0x1000) ptSet(kJbPt2, o >> 12, kJbData + o, 0x1);   // versione 2
-    gdPtSet(kGcGpfifoVa, kGcGpfifo, 0x41);                  // GPFIFO e pushbuffer in sola lettura per i programmi
+    for (uint32_t o = 0; o < kGcGpfifoBytes; o += 0x1000) gdPtSet(kGcGpfifoVa + o, kGcGpfifo + o, 0x41); // GPFIFO in sola lettura
     gdPtSet(kGcPbVa, kGcPb, 0x41);
     OSSynchronizeIO();
 }
@@ -4021,9 +4024,9 @@ IOReturn PascalGPU::cpRun(const uint8_t *inl, IOMemoryDescriptor *imd, uint64_t 
         m(0x1b00, 4, 0, kGcSemVa + 0x30, pay0, 0);
         m(0x2b4, 1, kJbQmdVa >> 8); m(0x2bc, 1, 3); m(0x110, 1, 0);
         m(0x1b00, 4, 0, kGcSemVa + 0x20, pay1, 0);
-        vW(kGcGpfifo + (fJobPut & 511) * 8, kGcPbVa + pbo);
-        vW(kGcGpfifo + (fJobPut & 511) * 8 + 4, w << 10);
-        fJobPut = (fJobPut + 1) & 511;
+        vW(kGcGpfifo + (fJobPut & kGcGpfifoMask) * 8, kGcPbVa + pbo);
+        vW(kGcGpfifo + (fJobPut & kGcGpfifoMask) * 8 + 4, w << 10);
+        fJobPut = (fJobPut + 1) & kGcGpfifoMask;
         OSSynchronizeIO();
         (void)vR(kGcGpfifo);
         uint64_t k0 = nowNs();
@@ -4165,14 +4168,15 @@ void PascalGPU::grchTest(bool cp) {
         gdPtSet(kGcMmioVa, kGcMmio, 0x21);
         // Proven 0.22 Lenovo path: GPU-readable GPFIFO/pushbuffer pages are
         // read-only + privileged (0x41).  Plain RW (0x01) stalls at GR kick.
-        gdPtSet(kGcGpfifoVa, kGcGpfifo, 0x41);
+        for (uint32_t o = 0; o < kGcGpfifoBytes; o += 4) vW(kGcGpfifo + o, 0);
+        for (uint32_t o = 0; o < kGcGpfifoBytes; o += 0x1000) gdPtSet(kGcGpfifoVa + o, kGcGpfifo + o, 0x41);
         gdPtSet(kGcPbVa, kGcPb, 0x41);
         gdPtSet(kGcSemVa, kGcSem, 1);
         if (cp) { if (fBar1->getLength() < (fOpening ? kJbEnd : kCpEnd)) fail = "BAR1 troppo piccola"; else { cpMem(); if (fOpening) jobMem(); } }
         // istanza: RAMFC (gk104_chan_ramfc_write) e contesto
         static const struct { uint32_t off, val; } ramfc[] = {
             { 0x08, kGcUserd }, { 0x0c, 0 }, { 0x10, 0x0000face }, { 0x30, 0xfffff902 },
-            { 0x48, kGcGpfifoVa }, { 0x4c, 9u << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
+            { 0x48, kGcGpfifoVa }, { 0x4c, kGcGpfifoOrder << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
             { 0x9c, 0x00000100 }, { 0xac, 0x0000001f }, { 0xb8, 0xf8000000 }, { 0xe4, 0 },
             { 0xe8, kGcChid }, { 0xf8, 0x10003080 }, { 0xfc, 0x10000010 } };
         for (const auto &r : ramfc) vW(kGdInst + r.off, r.val);
@@ -5013,7 +5017,7 @@ IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uin
         const uint32_t seq = fNvSeq + 1 ? fNvSeq + 1 : 1;
         const uint64_t t0 = nowNs();
         for (uint32_t i = 0;; i++) {
-            uint32_t get = vR(kGcUserd + 0x88) & 511, room = (get - fJobPut - 1) & 511;
+            uint32_t get = vR(kGcUserd + 0x88) & kGcGpfifoMask, room = (get - fJobPut - 1) & kGcGpfifoMask;
             if (room >= cnt + 1 && (int32_t)(vR(kGcSem + kNvSemOff) - (seq - kNvInflight)) >= 0) break;
             if (rd32(NV_PFIFO_MMU_FAULT_ID) || rd32(0x400100) || rd32(0x400108)) { nvFail("errore GPU in attesa di spazio"); r = kIOReturnNotReady; break; }
             if (nowNs() - t0 > 2000000000ull) { r = kIOReturnBusy; if (fNvHold == cid) fNvHoldIdleNs = 0; break; }
@@ -5039,11 +5043,11 @@ IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uin
             vW(kGcGpfifo + fJobPut * 8, (uint32_t)sg[i].va);
             // flags bit 0 (NVK no_prefetch): GP_ENTRY1 bit 31, wait for earlier work before fetching
             vW(kGcGpfifo + fJobPut * 8 + 4, (uint32_t)((sg[i].va >> 32) & 0xff) | (sg[i].ndw << 10) | ((sg[i].flags & 1u) << 31));
-            fJobPut = (fJobPut + 1) & 511;
+            fJobPut = (fJobPut + 1) & kGcGpfifoMask;
         }
         vW(kGcGpfifo + fJobPut * 8, kGcPbVa + slot);
         vW(kGcGpfifo + fJobPut * 8 + 4, 5u << 10);
-        fJobPut = (fJobPut + 1) & 511;
+        fJobPut = (fJobPut + 1) & kGcGpfifoMask;
         OSSynchronizeIO();
         (void)vR(kGcGpfifo);
         vW(kGcUserd + 0x8c, fJobPut);
@@ -5684,7 +5688,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.16");
+    setProperty("PS-version", "0.44.0-v6.19");
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;
