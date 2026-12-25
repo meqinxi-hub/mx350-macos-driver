@@ -536,6 +536,7 @@ public:
     // and pushes are checked against the caller's cid
     uint32_t nvOpenCtx();                                   // 0 = no free context
     IOReturn nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint64_t out[2]);
+    IOReturn nvBoImportHost(uint32_t cid, task_t task, uint64_t addr, uint64_t size, uint64_t flags, uint64_t out[2]);
     IOReturn nvBoFree(uint32_t cid, uint64_t handle);
     IOReturn nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t va, uint64_t size, uint64_t kind);
     IOReturn nvUnbind(uint32_t cid, uint64_t va, uint64_t size);
@@ -547,7 +548,7 @@ public:
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
 private:
     // bound: some PTE of this BO may exist that no successful TLB invalidate has removed (0.41.0)
-    struct NvBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t size, vramPhys; uint32_t gen, maps, cid, vramStart, vramChunks; bool used, isVram, bound; };
+    struct NvBo { IOMemoryDescriptor *md; IODMACommand *dma; uint64_t size, vramPhys; uint32_t gen, maps, cid, vramStart, vramChunks; bool used, isVram, isImported, bound; };
     struct NvMap { uint64_t va, size, off; uint32_t bo, cid; int32_t prevCid, nextCid; bool used; };
     // 0.42.0: per-client address space = the PD0 tables behind PD1 entries [kNvPd1Lo, kNvPd1Hi). Only the
     // current context (fNvCur) is written into kGdPd1; switching waits for the GPU to be idle.
@@ -593,7 +594,7 @@ private:
     // 0.41.0: user PTEs may still be live in a channel that was not confirmed stopped. While set,
     // BO pages are parked in fNvQuar instead of being released; a verified power-off drains it.
     bool fNvMayUse = false;
-    struct NvQuar { IOBufferMemoryDescriptor *md; IODMACommand *dma; };
+    struct NvQuar { IOMemoryDescriptor *md; IODMACommand *dma; };
     NvQuar fNvQuar[64] = {};
     struct NvVramQuar { uint32_t start; uint32_t chunks; };
     NvVramQuar fNvVramQuar[64] = {};
@@ -4715,7 +4716,7 @@ void PascalGPU::nvRelease(uint32_t i, bool safe) {
         b.md->complete();
         OSSafeReleaseNULL(b.md);                           // a user mapping keeps its own reference
     }
-    b.md = nullptr; b.dma = nullptr; b.used = false; b.isVram = false;
+    b.md = nullptr; b.dma = nullptr; b.used = false; b.isVram = false; b.isImported = false;
     fNvTotal -= b.size;
     b.size = 0; b.maps = 0; b.bound = false; b.cid = 0;
 }
@@ -4787,22 +4788,23 @@ IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint6
     } else if (r == kIOReturnSuccess) {
         NvBo &b = fNvBo[slot];
         b = {};
-        b.md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
-                                                                size, 0x000000FFFFFFF000ULL);
-        if (b.md && b.md->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b.md);
-        if (b.md) {
+        IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, 0x000000FFFFFFF000ULL);
+        if (bmd && bmd->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(bmd);
+        if (bmd) {
             // 64 address bits: never bounce (the GPU must see the very pages the CPU maps); the
             // 40-bit limit of the PTE is checked page by page at bind time
             b.dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 4096);
-            if (!b.dma || b.dma->setMemoryDescriptor(b.md) != kIOReturnSuccess) {
-                OSSafeReleaseNULL(b.dma); b.md->complete(); OSSafeReleaseNULL(b.md);
+            if (!b.dma || b.dma->setMemoryDescriptor(bmd) != kIOReturnSuccess) {
+                OSSafeReleaseNULL(b.dma); bmd->complete(); OSSafeReleaseNULL(bmd);
             }
         }
-        if (!b.md) r = kIOReturnNoMemory;
+        if (!bmd) r = kIOReturnNoMemory;
         else {
-            bzero(b.md->getBytesNoCopy(), (size_t)size);
+            bzero(bmd->getBytesNoCopy(), (size_t)size);
             OSSynchronizeIO();
-            b.used = true; b.isVram = false;
+            b.md = bmd;
+            b.used = true; b.isVram = false; b.isImported = false;
             b.size = size; b.maps = 0; b.bound = false; b.cid = cid;
             b.gen = (++fNvBoGen) & 0xfffff;
             if (!b.gen) b.gen = (++fNvBoGen) & 0xfffff;
@@ -4815,12 +4817,98 @@ IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint6
     return r;
 }
 
+// 0.45.0 (v6.23): import page-aligned user-space memory (e.g. IOSurface or MTLBuffer NoCopy)
+// directly as a GPU-accessible sysmem BO for VK_EXT_external_memory_host zero-copy DMA.
+static int gPgaHostImportOn = 1;   // boot-arg pga_hostimport=0 disables host-page import
+
+IOReturn PascalGPU::nvBoImportHost(uint32_t cid, task_t task, uint64_t addr, uint64_t size, uint64_t flags, uint64_t out[2]) {
+    if (!gPgaHostImportOn) return kIOReturnUnsupported;
+    if (!cid || cid > kNvClients || !task || !addr || !size || ((addr | size) & 0xfff) ||
+        size > kNvBoMax || flags != 0 || addr > UINT64_MAX - size) return kIOReturnBadArgument;
+    if (!fCmdLock) return kIOReturnNotReady;
+
+    // Wire and validate user pages outside fCmdLock so page faulting never stalls GPU submission.
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+        (mach_vm_address_t)addr, (mach_vm_size_t)size, kIODirectionInOut, task);
+    if (!md) return kIOReturnVMError;
+    if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        md->release();
+        return kIOReturnVMError;
+    }
+    IODMACommand *dma = IODMACommand::withSpecification(
+        kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 4096);
+    if (!dma || dma->setMemoryDescriptor(md) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(dma);
+        md->complete();
+        md->release();
+        return kIOReturnNoMemory;
+    }
+    // Pre-verify every DMA segment is page-aligned and fits within Pascal's 40-bit PTE address range.
+    bool dmaOk = true;
+    UInt64 at = 0;
+    while (dmaOk && at < size) {
+        IODMACommand::Segment64 seg[16];
+        UInt32 n = 16;
+        if (dma->genIOVMSegments(&at, seg, &n) != kIOReturnSuccess || !n) { dmaOk = false; break; }
+        for (UInt32 i = 0; i < n; i++) {
+            if ((seg[i].fIOVMAddr & 0xfff) || (seg[i].fLength & 0xfff) ||
+                seg[i].fIOVMAddr + seg[i].fLength > (1ULL << 40)) {
+                dmaOk = false;
+                break;
+            }
+        }
+    }
+    if (!dmaOk) {
+        dma->clearMemoryDescriptor();
+        dma->release();
+        md->complete();
+        md->release();
+        return kIOReturnVMError;
+    }
+
+    IOLockLock(fCmdLock);
+    IOReturn r = kIOReturnSuccess;
+    int slot = -1;
+    if (!nvTables()) r = kIOReturnNoMemory;
+    else if (fNvTotal + size > kNvTotalMax) r = kIOReturnNoResources;
+    else {
+        for (uint32_t i = 0; i < kNvBoSlots && slot < 0; i++) if (!fNvBo[i].used) slot = (int)i;
+        if (slot < 0) r = kIOReturnNoResources;
+    }
+    if (r == kIOReturnSuccess) {
+        NvBo &b = fNvBo[slot];
+        b = {};
+        b.md = md;
+        b.dma = dma;
+        b.used = true;
+        b.isVram = false;
+        b.isImported = true;
+        b.size = size;
+        b.maps = 0;
+        b.bound = false;
+        b.cid = cid;
+        b.gen = (++fNvBoGen) & 0xfffff;
+        if (!b.gen) b.gen = (++fNvBoGen) & 0xfffff;
+        fNvTotal += size;
+        out[0] = ((uint64_t)b.gen << 12) | (uint64_t)(slot + 1);
+        out[1] = size;
+    }
+    IOLockUnlock(fCmdLock);
+    if (r != kIOReturnSuccess) {
+        dma->clearMemoryDescriptor();
+        dma->release();
+        md->complete();
+        md->release();
+    }
+    return r;
+}
+
 IOMemoryDescriptor *PascalGPU::nvBoMemory(uint32_t cid, uint32_t handle) {
     if (!fCmdLock) return nullptr;
     IOLockLock(fCmdLock);
     IOMemoryDescriptor *md = nullptr;
     int s = fNvBo ? nvSlot(cid, handle) : -1;
-    if (s >= 0 && fNvBo[s].md) { md = fNvBo[s].md; md->retain(); }
+    if (s >= 0 && fNvBo[s].md && !fNvBo[s].isImported) { md = fNvBo[s].md; md->retain(); }
     IOLockUnlock(fCmdLock);
     return md;
 }
@@ -5153,6 +5241,7 @@ protected:
     volatile UInt32 fClaimed = 0;                           // 0.42.0 review: CAS, so teardown runs once
 private:
     bool fAdmin = false;
+    task_t fTask = nullptr;
     volatile UInt32 fCid = 0;                               // 0.42.0: native context, taken on first use
     // 0.42.0 review: calls in flight (externalMethod, clientMemoryForType) and the closing flag. Teardown
     // sets fClosing, waits for fBusy to drain, then frees the cid, so no call can use a cid after it was
@@ -5222,6 +5311,7 @@ bool PascalGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt
         if (strcmp(nm, "WindowServer") == 0) allowed = true;
     }
     if (!allowed) return false;
+    fTask = owningTask;
     return IOUserClient::initWithTask(owningTask, securityID, type, properties);
 }
 
@@ -5289,9 +5379,10 @@ static void pgaSurfMark(uint32_t id, bool pending);
 IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments *a) {
     // 0.40.0: local users also get the native VM/push selectors 11..16 (user VA range only, see nvBind)
     // 0.43.0+: selector 17 is the NVMTL WindowServer surface mark (no context needed).
-    if (!fAdmin && (selector < 6 || (selector > 16 && selector != 17) || selector == 10)) return kIOReturnNotPermitted;
+    // 0.45.0+: selector 19 is VK_EXT_external_memory_host user-page import (same local-user privilege).
+    if (!fAdmin && (selector < 6 || (selector > 16 && selector != 17 && selector != 19) || selector == 10)) return kIOReturnNotPermitted;
     uint32_t c = 0;
-    if (selector >= 11 && selector <= 16 && !(c = cid())) return kIOReturnNoResources;   // all contexts in use
+    if (((selector >= 11 && selector <= 16) || selector == 19) && !(c = cid())) return kIOReturnNoResources;   // all contexts in use
     switch (selector) {
     case 0: {   // status: 5 valori (pascalctl 0.1) o 7 (0.2: firmware caricati, reset), nessun ingresso
         if (a->scalarInputCount != 0 || (a->scalarOutputCount != 5 && a->scalarOutputCount != 7) ||
@@ -5450,6 +5541,11 @@ IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments 
         if (a->scalarInputCount != 2 || a->scalarOutputCount != 4 || a->structureInputSize || a->structureOutputSize ||
             a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
         return fOwner->pmu580Op((uint32_t)a->scalarInput[0], (uint32_t)a->scalarInput[1], a->scalarOutput);
+    }
+    case 19: {  // V6.23: bo-import-host (VK_EXT_external_memory_host): host_ptr, size, flags -> handle, size
+        if (a->scalarInputCount != 3 || a->scalarOutputCount != 2 || a->structureInputSize || a->structureOutputSize ||
+            a->structureInputDescriptor || a->structureOutputDescriptor) return kIOReturnBadArgument;
+        return fOwner->nvBoImportHost(c, fTask, a->scalarInput[0], a->scalarInput[1], a->scalarInput[2], a->scalarOutput);
     }
     default:
         return kIOReturnUnsupported;
@@ -5688,7 +5784,9 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.44.0-v6.19");
+    setProperty("PS-version", "0.45.0-v6.23");
+    { uint32_t hi = 1; if (PE_parse_boot_argn("pga_hostimport", &hi, sizeof hi)) gPgaHostImportOn = hi ? 1 : 0;
+      if (gPgaHostImportOn) setProperty("PS-host-import", "Yes"); }
     put32("PS-ptop-nvdec", 0);
     put32("PS-nv-fault-count", 0);
     gPgaPresentMaskSvc = this;

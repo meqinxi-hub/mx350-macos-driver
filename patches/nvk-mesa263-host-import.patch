@@ -1,0 +1,23 @@
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+@@ -27,7 +27,8 @@
+    PP_SEL_PUSH_SUBMIT = 15,
+    PP_SEL_PUSH_WAIT = 16,
+    PP_SEL_SURFACE_MARK = 17,
+-   PP_SEL_BO_IMPORT_HOST = 18,
++   /* Selector 18 is PMU 580 LS RTOS control (admin-only); host-page import is 19. */
++   PP_SEL_BO_IMPORT_HOST = 19,
+ };
+ #define PP_SEG_MAX 64
+ #define PP_WAIT_SLICE_MS 2000
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -283,7 +283,7 @@
+       .has_overmap = false,
+       .has_host_import = false,
+    };
+-   if (pdev->native) {
++   if (pdev->native && !debug_get_bool_option("NVK_XNU_NO_HOST_IMPORT", false)) {
+       io_service_t svc = find_pascal_service();
+       if (svc != IO_OBJECT_NULL) {
+          CFTypeRef hi = IORegistryEntryCreateCFProperty(svc, CFSTR("PS-host-import"), kCFAllocatorDefault, 0);

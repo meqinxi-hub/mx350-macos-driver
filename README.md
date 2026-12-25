@@ -1,8 +1,8 @@
-# MX350 macOS Driver (Pascal GP107 + Intel Gen9 eDP Bridge)
+# MX350 macOS Driver — v6.23 正式版 (Official Stable Release)
 
-Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP panel** (`1920x1080 @ 59.95 Hz`) on **macOS 26.7.3 (`25G342`)**.
+Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 内屏（NMIntelFB）** 的源码、补丁、配置与编译产物，欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与 **v6.23 正式版全量发行包**（日用流畅稳定、零报错、零丢帧、零崩溃），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -35,7 +35,20 @@ Experimental open-source Hackintosh graphics driver workspace for **NVIDIA GeFor
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Milestone (`v6.22`) / 最新进展
+## Latest Stable Release (`v6.23 正式版`) / 最新正式版
+
+- **V6.23 正式版 (`PascalGPU 0.45.0-v6.23` + Mesa `26.3.0-rc3` `VK_EXT_external_memory_host`) — Zero-Copy Host-Page Import & 13.24 ms/Frame Dual-Screen Compositing**
+  - **Kernel Host-Page Import (`kexts/PascalGPU/PascalGPU.cpp`, Selector `19`)**:
+    - Implements `PascalGPU::nvBoImportHost()` using `IOMemoryDescriptor::withAddressRange(..., kIODirectionInOut, fTask)` + `IODMACommand` outside `fCmdLock` (zero submission stalls) with full 40-bit PTE physical address pre-validation, reusing `nvBind`'s PCIe-coherent `kPteSys` PTE writer and `nvRelease` / `nvDrainQuar` cleanup.
+    - Resolves Selector `18` collision with `pmu580Op`, publishes `PS-host-import = "Yes"`, and provides a `pga_hostimport=0` boot-arg kill-switch.
+  - **Mesa `26.3.0-rc3` `libvulkan_nouveau.dylib` (`patches/nvk-mesa263-host-import.patch`)**:
+    - Aligns `PP_SEL_BO_IMPORT_HOST` to Selector `19`, enables `VK_EXT_external_memory_host` when `PS-host-import` is present (`NVK_XNU_NO_HOST_IMPORT=1` opt-out), and links purely against system libraries (`0` `LC_RPATH`, App Sandbox safe).
+  - **Live Verified Stable Metrics (MacBookPro16,2 · macOS 26.7.3 · Dual 1080p eDP + 2K HDMI)**:
+    - Average `ram_wait_us`: **`37.33 ms` → `19.07 ms` (v6.21) → `16.38 ms` (v6.22) → `13.24 ms/frame` (-64.5%)**.
+    - End-to-end Metal `makeBuffer(bytesNoCopy:)` GPU DMA read verified bit-exact (`0x5a5a5a5a`) with **`PS-nv-fault-count = 0`**, **`230 BOs / 388 MB`**, **`0` drops**, **`0` crashes**, **`52–54 °C`**.
+  - See [docs/v6.23-stable-host-import-zero-copy.md](docs/v6.23-stable-host-import-zero-copy.md) for full details.
+
+### Previous V6.22 Milestone
 
 - **V6.22 (`NVMTLDriver` Scanout-First + Single-Submit Tail Readback + `mx350-governor` 200 ms Instant Boost) — 60 Hz Sub-16.67 ms Frame Budget on Dual 1080p + 2K**
   - **200 ms Instant Boost Governor (`tools/pmu580/mx350-governor.c`)**:
