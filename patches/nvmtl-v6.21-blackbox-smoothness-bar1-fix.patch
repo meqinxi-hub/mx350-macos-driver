@@ -1,0 +1,285 @@
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index c2bb614..e08f322 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -1802,13 +1802,24 @@ static void nvmtl_wsk_schedule_purge(void)
+     const uint64_t idle = nvmtl_wsk_idle_ns();
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idle + 50000000ull)), nvmtl_wsk_queue(), ^{ nvmtl_wsk_purge_async(); });
+ }
++static MTLPixelFormat nvmtl_surface_cache_fmt(MTLPixelFormat fmt)
++{
++    switch (fmt) {
++        case MTLPixelFormatR8Unorm_sRGB:    return MTLPixelFormatR8Unorm;
++        case MTLPixelFormatRG8Unorm_sRGB:   return MTLPixelFormatRG8Unorm;
++        case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA8Unorm;
++        case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
++        default:                            return fmt;
++    }
++}
+ static NVMTLTexture *nvmtl_wsk_get(IOSurfaceRef surf, NSUInteger plane, NSUInteger w, NSUInteger h,
+-                                   MTLPixelFormat fmt, MTLResourceOptions ropt, BOOL fbo)
++                                   MTLPixelFormat fmt)
+ {
+     if (!surf || !nvmtl_wsk_max_bytes()) return nil;
+     const uint64_t cookie = nvmtl_ic_cookie_read(surf);
+     if (!cookie) return nil;
+     const uint32_t sid = IOSurfaceGetID(surf);
++    const uint64_t cfmt = (uint64_t)nvmtl_surface_cache_fmt(fmt);
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
+     NVMTLTexture *hit = nil; NSMutableArray *gone = nil;
+     os_unfair_lock_lock(&g_wsk_lock);
+@@ -1820,7 +1831,7 @@ static void nvmtl_wsk_schedule_purge(void)
+             [gone addObject:e]; g_wsk_bytes -= e->bytes; g_wsk[i] = nil; continue;
+         }
+         if (e->sid == (uint64_t)sid && e->plane == (uint64_t)plane && e->w == (uint64_t)w && e->h == (uint64_t)h
+-            && e->fmt == (uint64_t)fmt && e->ropt == (uint64_t)ropt && e->fbo == fbo && e->cookie == cookie
++            && e->fmt == cfmt && e->cookie == cookie
+             && e->backing && e->backing->_surf == surf) {
+             e->lastNs = now; hit = e->backing;
+         }
+@@ -1846,18 +1857,19 @@ static void nvmtl_wsk_put(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane,
+     static int said;
+     if (!said++) nvlog("ws: private keep cache on (max %llu MB, idle %llu ms)",
+                        (unsigned long long)(maxb >> 20), (unsigned long long)(nvmtl_wsk_idle_ns() / 1000000ull));
+-    const uint64_t sid = IOSurfaceGetID(surf), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
++    const uint64_t sid = IOSurfaceGetID(surf), cfmt = (uint64_t)nvmtl_surface_cache_fmt(fmt);
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
+     NVMTLWskEntry *e = [NVMTLWskEntry new];
+     e->backing = t; e->cookie = cookie; e->lastNs = now; e->bytes = bytes;
+     e->sid = sid; e->plane = (uint64_t)plane; e->w = (uint64_t)w; e->h = (uint64_t)h;
+-    e->fmt = (uint64_t)fmt; e->ropt = (uint64_t)ropt; e->fbo = fbo;
++    e->fmt = cfmt; e->ropt = (uint64_t)ropt; e->fbo = fbo;
+     NSMutableArray *gone = nil;
+     os_unfair_lock_lock(&g_wsk_lock);
+     for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+         NVMTLWskEntry *o = g_wsk[i];
+         if (!o) continue;
+         const BOOL same = o->sid == sid && o->plane == (uint64_t)plane && o->w == (uint64_t)w && o->h == (uint64_t)h
+-                          && o->fmt == (uint64_t)fmt && o->ropt == (uint64_t)ropt && o->fbo == fbo && o->cookie == cookie
++                          && o->fmt == cfmt && o->cookie == cookie
+                           && o->backing && o->backing->_surf == surf;
+         if (same || o->lastNs + idle <= now) {
+             if (!gone) gone = [NSMutableArray array];
+@@ -1974,10 +1986,15 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage)
+     const int wsm = nvmtl_ws_private_mode();
+     const int ws_ro = (d.usage & MTLTextureUsageShaderRead) && !(d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+     const int priv_ok = wsm == 2 || (wsm == 1 && ws_ro);
+-    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
+-    // NVMTL_WS_PRIVATE_KEEP_MB: a strongly kept private backing first (checks the surface cookie and identity)
+-    NVMTLTexture *backing = (key && surf && priv_ok) ? nvmtl_wsk_get(surf, plane, w, h, d.pixelFormat, t->_ropt, t->_fbo) : nil;
+-    if (!backing) backing = key ? [cache objectForKey:key] : nil;
++    const MTLPixelFormat cfmt = nvmtl_surface_cache_fmt(d.pixelFormat);
++    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(cfmt)] : nil;
++    // NVMTL_WS_PRIVATE_KEEP_MB: check any strongly kept private backing first (even for a write wrapper) so readers
++    // and writers of the same IOSurface plane never split onto distinct private VkImages.
++    NVMTLTexture *backing = (key && surf) ? nvmtl_wsk_get(surf, plane, w, h, cfmt) : nil;
++    if (!backing && key) {
++        NVMTLTexture *cand = [cache objectForKey:key];
++        if (cand && cand->_surf == surf) backing = cand;
++    }
+     // Failed BAR imports use a private image. Repeated wrappers of the same
+     // surface must share that image, just as successful family imports do,
+     // whether a wrapper reads it or writes it (the image is made writable).
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 947acf1..b09f22e 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -267,36 +267,50 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
+     for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+     return publish;
+ }
+-// The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
+-static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
+-    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
+-    if (!holds) return;
+-    NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
+-    // WindowServer commits overlapping command buffers that write the same CoreDisplay IOSurface (e.g. composite +
+-    // overlay). Only the last holder publishes it; copy out before releasing that surface's kernel mark so the display
+-    // worker never reads an unfinished IOSurface. A non-early part defers here when another hold was still live.
+-    NSMutableArray *late = [NSMutableArray new];
++static inline NVMTLTexture *nvmtl_tex_root(NVMTLTexture *t) {
++    while (t && t->_parent) t = t->_parent;
++    return t;
++}
++static inline id nvmtl_surface_out_key(NVMTLTexture *root, BOOL shareOn) {
++    if (!root) return nil;
++    if (shareOn && root->_surf)
++        return @(((uint64_t)IOSurfaceGetID(root->_surf) << 8) | (root->_plane & 0xffu));
++    return [NSValue valueWithNonretainedObject:root];
++}
++// Flush deferred non-early publications for a single surface right before its last holder releases the kernel mark.
++static BOOL nvmtl_ws_flush_late_sid(uint32_t sid, NVMTLCommandBuffer *cb, NSMutableSet *flushedKeys) {
++    NSArray *late = nil;
+     @synchronized (nvmtl_ws_lock()) {
+-        if (nvmtl_ws_lateOut) {
+-            for (NSNumber *n in ids) {
+-                if ([nvmtl_ws_pending_holds countForObject:n] != 1) continue;
+-                NSArray *arr = nvmtl_ws_lateOut[n];
+-                if (arr) { [late addObjectsFromArray:arr]; [nvmtl_ws_lateOut removeObjectForKey:n]; }
+-            }
++        NSNumber *n = @(sid);
++        if (nvmtl_ws_pending_holds && nvmtl_ws_lateOut && [nvmtl_ws_pending_holds countForObject:n] == 1) {
++            late = nvmtl_ws_lateOut[n];
++            if (late) [nvmtl_ws_lateOut removeObjectForKey:n];
+         }
+     }
+-    if (late.count) {
+-        NSMutableSet *seen = [NSMutableSet new];
+-        for (NVMTLDeferredPublication *d in late) {
+-            NVMTLTexture *tr = d->texture; NVMTLTexture *rr = tr->_parent ? tr->_parent : tr;
+-            if (rr->_surf) {
+-                NSNumber *k = @(((uint64_t)IOSurfaceGetID(rr->_surf) << 8) | (rr->_plane & 0xffu));
+-                if ([seen containsObject:k]) continue;
+-                [seen addObject:k];
+-            }
+-            if (d->dirtied) [tr nvmtlSurfaceOutDirtied:YES]; else [tr nvmtlSurfaceOut];
++    if (!late.count) return YES;
++    BOOL ok = YES;
++    const BOOL shareOn = nvmtl_vk_surface_share_on();
++    NSMutableSet *seen = [NSMutableSet new];
++    for (NVMTLDeferredPublication *d in late) {
++        NVMTLTexture *tr = d->texture;
++        NVMTLTexture *rr = nvmtl_tex_root(tr);
++        id k = nvmtl_surface_out_key(rr, shareOn);
++        if (k) {
++            if ([seen containsObject:k]) continue;
++            [seen addObject:k];
+         }
++        const BOOL oneOk = d->dirtied ? [tr nvmtlSurfaceOutDirtied:YES] : [tr nvmtlSurfaceOut];
++        if (oneOk && k && flushedKeys) [flushedKeys addObject:k];
++        if (!oneOk && cb && d->owner == cb) ok = NO;
+     }
++    return ok;
++}
++// The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
++static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
++    NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
++    if (!holds) return;
++    NSArray *ids; @synchronized (nvmtl_ws_lock()) { ids = holds->ids.allObjects; }
++    for (NSNumber *n in ids) (void)nvmtl_ws_flush_late_sid(n.unsignedIntValue, nil, nil);
+     NSMutableArray *settled = [NSMutableArray new];
+     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+@@ -826,23 +840,40 @@ - (BOOL)nvmtlAdvancePart {
+             // A WindowServer submission can wrap the same IOSurface in several texture objects (or write it again
+             // in a later part). Surface-out copies the whole 1080p frame through PCIe, so publish each surface once:
+             // skip duplicates inside this part and earlier writes that a later part overwrites.
+-            NSMutableSet *laterSids = [NSMutableSet new];
++            // Coalescing surface-out operations is only correct when wrappers alias one shared VRAM image.
++            // Without the NVK surface-import bridge, wrappers can have distinct private images; publishing only
++            // the last wrapper (or deferring it behind another holder) can leave IOSurface regions stale.
++            // Coalesce redundant PCIe surface-out copies by actual backing image identity (shared VRAM plane when the
++            // family bridge is active, or the root private NVMTLTexture* otherwise). Wrappers sharing one VkImage are
++            // copied out once after the last write; distinct private backings (if any) still publish individually.
++            const BOOL shareOn = nvmtl_vk_surface_share_on();
++            NVMTLSurfaceHolds *holds = objc_getAssociatedObject(self, nvmtl_ws_marks_key);
++            NSMutableSet *laterKeys = [NSMutableSet new];
++            NSMutableSet *laterHoldSids = [NSMutableSet new];
+             for (NSUInteger pi = _nextPart + 1; pi < _parts.count; pi++) {
+                 NVMTLSubmissionPart *np = _parts[pi];
+                 if (![np isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                 for (NVMTLTexture *nt in np->surfaces) {
+-                    NVMTLTexture *nr = nt->_parent ? nt->_parent : nt;
+-                    if (nr->_surf) [laterSids addObject:@(((uint64_t)IOSurfaceGetID(nr->_surf) << 8) | (nr->_plane & 0xffu))];
++                    NVMTLTexture *nr = nvmtl_tex_root(nt);
++                    if (nr && nr->_surf) {
++                        id lk = nvmtl_surface_out_key(nr, shareOn);
++                        if (lk) [laterKeys addObject:lk];
++                        [laterHoldSids addObject:@((uint32_t)IOSurfaceGetID(nr->_surf))];
++                    }
+                 }
+             }
+-            NSMutableSet *doneSids = [NSMutableSet new];
++            NSMutableSet *doneKeys = [NSMutableSet new];
++            NSMutableSet *readySids = (holds && !holds->early) ? [NSMutableSet new] : nil;
+             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+-                NVMTLTexture *tr = texture->_parent ? texture->_parent : texture;
+-                if (tr->_surf) {
+-                    NSNumber *k = @(((uint64_t)IOSurfaceGetID(tr->_surf) << 8) | (tr->_plane & 0xffu));
+-                    if ([laterSids containsObject:k] || [doneSids containsObject:k]) continue;
+-                    [doneSids addObject:k];
++                NVMTLTexture *tr = nvmtl_tex_root(texture);
++                if (tr && tr->_surf) {
+                     const uint32_t sid = (uint32_t)IOSurfaceGetID(tr->_surf);
++                    if (readySids && ![laterHoldSids containsObject:@(sid)]) [readySids addObject:@(sid)];
++                    id k = nvmtl_surface_out_key(tr, shareOn);
++                    if (k) {
++                        if ([laterKeys containsObject:k] || [doneKeys containsObject:k]) continue;
++                        [doneKeys addObject:k];
++                    }
+                     BOOL deferOut = NO;
+                     @synchronized (nvmtl_ws_lock()) {
+                         NSNumber *sk = @(sid);
+@@ -857,9 +888,20 @@ - (BOOL)nvmtlAdvancePart {
+                         }
+                     }
+                     if (deferOut) continue;
++                    // Flush any earlier overlapping command buffer's deferred write for this surface before ours.
++                    NSMutableSet *flushedLate = [NSMutableSet new];
++                    if (!nvmtl_ws_flush_late_sid(sid, self, flushedLate)) published = NO;
++                    if (k && [flushedLate containsObject:k]) continue;
+                 }
+                 if (![texture nvmtlSurfaceOut]) published = NO;
+             }
++            if (readySids.count) {
++                for (NSNumber *sn in readySids) {
++                    const uint32_t sid = sn.unsignedIntValue;
++                    if (!nvmtl_ws_flush_late_sid(sid, self, nil)) published = NO;
++                    nvmtl_ws_release(holds, sid, settled);
++                }
++            }
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 7ff5b66..54fda87 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -291,7 +291,9 @@ static inline bool nvmtl_debug_stats_on(void) {
+     const char *pn = getprogname();
+     if (pn && strcmp(pn, "WindowServer") == 0 && !getenv("NVMTL_SHARED_VRAM")) {
+         setenv("NVMTL_SHARED_VRAM", "1", 0);
+-        if (!getenv("NVMTL_SHARED_VRAM_BUDGET_MB")) setenv("NVMTL_SHARED_VRAM_BUDGET_MB", "256", 0);
++        // Cap WindowServer's BAR1 shared-buffer budget at 96 MB on 256 MB physical-BAR1 cards (MX350) so two 33 MB
++        // 4K wallpaper buffers fit while leaving 160 MB of BAR1 headroom for NVK descriptor pools and apps.
++        if (!getenv("NVMTL_SHARED_VRAM_BUDGET_MB")) setenv("NVMTL_SHARED_VRAM_BUDGET_MB", "96", 0);
+     }
+     nvmtl_conf_settle();
+ }
+@@ -1907,7 +1909,7 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+         return YES;
+     }
+     const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+-    if (getprogname() && !strcmp(getprogname(), "WindowServer") && seen >= 2 && sid) {
++    if (nvmtl_vk_surface_share_on() && getprogname() && !strcmp(getprogname(), "WindowServer") && seen >= 2 && sid) {
+         uint64_t pm = 0;
+         if (!nvmtl_surface_is_presented(sid, &pm)) {
+             r->_surfSeed = IOSurfaceGetSeed(r->_surf); r->_surfSynced = YES;
+@@ -9161,8 +9163,10 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
+     // Large WindowServer buffer-backed textures (the 4K desktop-picture backing created by QuartzCore
+     // newTiledTextureWithBytesNoCopy) are bound every frame. Their contents only change when the image is
+     // replaced (a new buffer); re-uploading the whole 33 MB every frame burned ~1 GB/s and stalled the
+-    // compositor. Sample every page and skip the copy while the signature is unchanged.
+-    const BOOL bigTex = b->_texSeen && b->_hostLen >= (8u << 20) && strcmp(getprogname(), "WindowServer") == 0;
++    // compositor. Default ON for WindowServer >= 8 MB texture buffers; NVMTL_BIGBUF_SIGNATURE=0 disables.
++    const char *bigSigEnv = getenv("NVMTL_BIGBUF_SIGNATURE");
++    const BOOL bigTex = !(bigSigEnv && bigSigEnv[0] == '0') && b->_texSeen
++        && b->_hostLen >= (8u << 20) && strcmp(getprogname(), "WindowServer") == 0;
+     uint64_t sig = 0;
+     if (bigTex) {
+         sig = nvmtl_host_sample_sig((const uint8_t *)b->_hostPtr, b->_hostLen);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 0ea47f5..75d10e1 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9500,7 +9500,9 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
+     if (nvmtl_vk_submit_wait(&c)) return -1;
+     const uint64_t t_gpu = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const uint8_t *src = (const uint8_t *)stage.map;
+-    for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * cols * bpp, (size_t)cols * bpp);
++    const size_t tight = (size_t)cols * bpp;
++    if (row_bytes == tight) memcpy(dst, src, tight * rows);
++    else for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * tight, tight);
+     const uint64_t t_end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     static _Atomic unsigned long long rd_n, rd_gpu, rd_cpu, rd_tot;
+     const unsigned long long n = atomic_fetch_add(&rd_n, 1) + 1;
