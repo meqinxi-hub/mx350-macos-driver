@@ -851,7 +851,7 @@ public:
     void pollFbCandidate();
     void fbTerminated(IOService *fb);
     void tryPair(const char *why);
-    bool pairLocked(IOService *fb);
+    bool pairLocked(IOService *fb, enum pga_path *outPath = nullptr);
     enum pga_path framePath(bool *fbKva = nullptr);
     void setDisplayProps(bool attached, const char *path);
 
@@ -2120,7 +2120,7 @@ void PG106Accel::setDisplayProps(bool attached, const char *path)
 
 // The family adds the framebuffer and stores its pipe at display machine +0x88 + 8 * index, with the framebuffer at
 // pipe +0x98 (NVAccel's registerPendingLocked checks the same offsets on macOS 26).
-bool PG106Accel::pairLocked(IOService *fb)
+bool PG106Accel::pairLocked(IOService *fb, enum pga_path *outPath)
 {
     if (!fDM) { PGA_LOG("pairing: no display machine"); return false; }
     // Determine head slot (prefer NMIntelFBHead property if present, else first free slot)
@@ -2168,8 +2168,9 @@ bool PG106Accel::pairLocked(IOService *fb)
     fDM->display_mode_did_change(dmIdx);
     gW.h[slot].infoValid = pgaFbInfo(fb, &gW.h[slot].info);
     if (slot == 0) { gW.info = gW.h[0].info; gW.infoValid = gW.h[0].infoValid; }
+    pgaTrail("pair-fp");
     const enum pga_path path = framePath();
-    setDisplayProps(true, pga_path_str(path));
+    if (outPath) *outPath = path;
     pgaTrail("pair-ok");
     PGA_LOG("HDMI: %s paired on slot %d (dm idx %u) pipe %p (head %u, %ux%u, online %u); frames: %s",
             fb->getName(), slot, before, pipe, gW.h[slot].info.head,
@@ -2180,6 +2181,8 @@ bool PG106Accel::pairLocked(IOService *fb)
 void PG106Accel::tryPair(const char *why)
 {
     if (!fPairLock) return;
+    bool anyPaired = false;
+    enum pga_path pairedPath = PGA_PATH_NONE;
     IOLockLock(fPairLock);
     for (unsigned i = 0; i < kPgaMaxHeads; i++) {
         IOLockLock(fLock);
@@ -2192,11 +2195,19 @@ void PG106Accel::tryPair(const char *why)
         if (i == 1 && !head0Ready) { if (cand) cand->release(); continue; }
         if (cand && !paired && fbAcceptable((IOFramebuffer *)cand, true)) {
             PGA_LOG("pairing %s with framebuffer[%u] (%s)", why, i, cand->getName());
-            if (!pairLocked(cand)) { fFBDecided[i] = true; fPairFailed = true; }
+            enum pga_path p = PGA_PATH_NONE;
+            if (!pairLocked(cand, &p)) { fFBDecided[i] = true; fPairFailed = true; }
+            else { anyPaired = true; pairedPath = p; }
         }
         if (cand) cand->release();
     }
     IOLockUnlock(fPairLock);
+    // 0.3.1: publish IOKit display properties OUTSIDE fPairLock to prevent synchronous re-entrancy deadlock
+    if (anyPaired) {
+        pgaTrail("pair-sd");
+        setDisplayProps(true, pga_path_str(pairedPath));
+        pgaTrail("pair-sd-ok");
+    }
     setProperty("PG106AccelFBVerdict", fPairFailed ? "accepted, but the family gave it no display pipe (see the log)"
                                                    : pga_fb_verdict_str(fFBVerdict));
 }

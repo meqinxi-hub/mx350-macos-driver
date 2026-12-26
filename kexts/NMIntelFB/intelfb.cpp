@@ -1771,12 +1771,14 @@ IOReturn NMIntelFBAGDC::vendor_doDeviceAttribute(unsigned int cmd, unsigned long
 
 static void ifb_agdc_auto(void *, wait_result_t)
 {
+    ifb_trail("agdc-wait");
     // Head 0's ifb_ram_register() (including hdmiSet(1) + ifb_publish_hdmi_nub()) has already completed.
-    // Wait for head 1's NMIntelFB::startReal() to finish (up to 5 s) so AGDC always comes up with heads=2.
+    // 0.2.5: keep waiting for head 1's NMIntelFB::startReal() (up to 5 s) so dual-head always gets heads=2,
+    // but poll in 10 ms steps instead of 100 ms; on single-head / ifb_nohdmi=1, cut the 200 ms sleep to 10 ms.
     if (gIfbHdmiNubPublished) {
-        for (int i = 0; i < 50 && (!gIfbNubFBs[1] || !gIfbHead1Ready); i++) IOSleep(100);
+        for (int i = 0; i < 500 && (!gIfbNubFBs[1] || !gIfbHead1Ready); i++) IOSleep(10);
     } else {
-        IOSleep(200);
+        IOSleep(10);
     }
     ifb_agdc_up(nullptr, 0);
 }
@@ -1808,7 +1810,7 @@ static void ifb_agdc_up(void *, wait_result_t)
         fb1->setProperty("NMIntelFBAGDCUp", st == 1 ? kOSBooleanTrue : kOSBooleanFalse);
         fb1->setProperty("NMIntelFBAGDCState", st, 32);
     }
-    ifb_trail(st == 1 ? "agdc" : "agdc-fail");
+    ifb_trail(st == 1 ? (fb1 ? "agdc-h2" : "agdc-h1") : "agdc-fail");
     IFBLOG("AGDC: %s (state %d, heads %u) on %s", st == 1 ? "UP" : "not started", st, fb1 ? 2u : 1u, pci ? pci->getName() : "no NVIDIA PCI device");
     thread_terminate(current_thread());
 }
