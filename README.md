@@ -1,4 +1,4 @@
-# MX350 macOS Driver — v7.0 (16-Channel PFIFO Runlist & System Fixes)
+# MX350 macOS Driver — v7.1 (Vcore Safety, -71% Kernel Wakeups, Quiet Governor & Deadlock Fixes)
 
 > **免责与版权声明 / Disclaimer & Trademark Notice**
 >
@@ -8,7 +8,7 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新 **`v7.0`** 源码补丁已推送，**`v6.23` 正式版**发行包保留在 Releases；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新 **`v7.1`** 源码与发行包已发布，用户态包沿用 **`v7.0`**；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -41,7 +41,21 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Release (`v7.0`) / 最新进展
+## Latest Release (`v7.1`) / 最新进展
+
+- **V7.1 (`PascalGPU 0.46.1` + `NMIntelFB 0.2.6` + `PG106Accel 0.3.1` + `mx350-governor`) — Vcore Safety, `-71%` Kernel Wakeups, Anti-Ping-Pong Governor & Deadlock Fixes**
+  - **Tier 1 Hardware Vcore Safety (`PascalGPU 0.46.1` + `mx350-governor`)**:
+    - Fixed Tier 0 (`750 mV`) → Tier 1 (`1594.7 MHz`) undervolt by raising Vcore to **`800 mV`** via `op=6` **before** upclocking in `mx350-governor` and adding a kernel-level `> 900 MHz → >= 800 mV` floor in `PascalGPU::pmu580Op(op=4)`.
+  - **Quiet Anti-Ping-Pong Governor (`tools/pmu580/mx350-governor.c`)**:
+    - Replaced single `200 ms` integer flip-bin jitter (`8.6 fps` false spikes on 2 idle frames) with a **`1.0 s` sliding window** + `400 ms` Tier 0→1 debounce while preserving `< 200 ms` instant boost (`>= 28 fps` burst → Tier 2).
+  - **`-71%` Kernel Wakeups (`NMIntelFB 0.2.6`, `kexts/NMIntelFB/intelfb.cpp`)**:
+    - Parked unplugged HDMI Head 1 `vblThread` at **`10 Hz` (`100 ms`)** instead of spinning `10 × 200 µs/frame` on frozen `FRMCOUNT` (resumes 60 Hz within `≤ 100 ms` on hot-plug) and tightened active Head 0 pre-wake/poll (`250 µs` + max `4 × 250 µs`).
+    - Verified live on `macOS 26.7.3`: CPU `sys` **`5.62% → 2.41%` (-57%)**, `kernel_task` CSW/s **`3,801 → 1,455` (-61.7%)**, `kernel_task` IDLEW/s **`426.6 → 123.8` (-71.0%)**, `0` faults, `0` drops.
+  - **Deadlock, AGDC & High-Res eDP Fixes (`PG106Accel 0.3.1` + `NMIntelFB 0.2.4/0.2.5`)**:
+    - Moved `setDisplayProps()` outside `fPairLock` in `PG106Accel::tryPair()` to prevent synchronous IOKit property re-entrancy deadlock (Issue #5), tightened AGDC bring-up polling (`500 × 10 ms` / `10 ms` single-head), and added adaptive Head 1 GGTT placement for `2560×1600` / 3K / 4K eDP panels (Issue #6).
+  - See [docs/v7.1-vcore-safety-vbl-wakeup-and-deadlock-fixes.md](docs/v7.1-vcore-safety-vbl-wakeup-and-deadlock-fixes.md) for full details, UUIDs, and before/after telemetry.
+
+### Previous V7.0 Milestone
 
 - **V7.0 (`PascalGPU 0.46.0-v7.0` + `NMIntelFB 0.2.3` + `mx350-governor` Tier 0 + `NVMTLDriver` 16-bit Pixel Formats) — 16-Channel Per-Client Hardware PFIFO Runlist & Stability Fixes**
   - **16-Channel Hardware PFIFO Runlist (`kexts/PascalGPU/PascalGPU.cpp`, `0.46.0-v7.0`)**:
