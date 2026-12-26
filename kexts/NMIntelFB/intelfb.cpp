@@ -949,6 +949,8 @@ static uint32_t gIfbK5[NVK5_TIMING_WORDS];   // intelfb-0015: head 0 timing
 static uint32_t gIfbK5s[2][NVK5_TIMING_WORDS];
 static NMIntelFB::HdmiTiming gIfbHdmiTim = {};
 static int gIfbHdmiPipeShared = 1;
+// 0.2.4: dynamic Head 1 (HDMI) GGTT base placed cleanly past Head 0's 3-slot RAM + cursor span
+static uint32_t gIfbHead0GgttEnd = 0x02000000u;
 static volatile bool gIfbHdmiOwnedByHead1 = false;
 static volatile bool gIfbHdmiNubPublished = false;
 static volatile bool gIfbHead1Ready = false;
@@ -1141,11 +1143,26 @@ bool NMIntelFB::startReal(IOService *provider)
     if (!fIsHdmi) ifb_trail("mmio");
     fApertureBase = ap->getPhysicalAddress(); fApertureLen = ap->getLength();
     if (fIsHdmi) {
+        uint32_t noHdmi = 0;
+        PE_parse_boot_argn("ifb_nohdmi", &noHdmi, sizeof noHdmi);
+        if (noHdmi) {
+            IFBLOG("hdmi-head1: disabled by ifb_nohdmi=1");
+            OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
+            if (gIfbNubFBs[1] == this) gIfbNubFBs[1] = nullptr;
+            return false;
+        }
         fPipe = gIfbHdmiPipeShared;
         fWidth = gIfbHdmiTim.hActive ? gIfbHdmiTim.hActive : 1920u;
         fHeight = gIfbHdmiTim.vActive ? gIfbHdmiTim.vActive : 1080u;
         fRowBytes = (fWidth * 4u + 63u) & ~63u;
-        fSurf = 0x02000000u;   // 32 MiB offset in GGTT (completely separate from head 0's 0..24 MiB)
+        fSurf = gIfbHead0GgttEnd > 0x02000000u ? gIfbHead0GgttEnd : 0x02000000u;
+        if ((uint64_t)fSurf + (uint64_t)fRowBytes * fHeight > fApertureLen) {
+            IFBLOG("hdmi-head1: GGTT base 0x%x + %llu B exceeds %llu MiB aperture",
+                   fSurf, (unsigned long long)fRowBytes * fHeight, (unsigned long long)(fApertureLen >> 20));
+            OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
+            if (gIfbNubFBs[1] == this) gIfbNubFBs[1] = nullptr;
+            return false;
+        }
         fHT = gIfbHdmiTim.hTotal ? gIfbHdmiTim.hTotal : 2200u;
         fVT = gIfbHdmiTim.vTotal ? gIfbHdmiTim.vTotal : 1125u;
         fHSS = gIfbHdmiTim.hSyncStart ? gIfbHdmiTim.hSyncStart : 2008u;
@@ -1156,9 +1173,18 @@ bool NMIntelFB::startReal(IOService *provider)
         fFrameNs = (fHT && fVT && fPclk) ? ((uint64_t)fHT * fVT * 1000000000ull / fPclk) : 16666667ull;
         fRefresh16 = (uint32_t)(((1000000000ull << 16) + fFrameNs / 2) / fFrameNs);
         IFBLOG("hdmi-head1: Pipe %c %ux%u stride %u GGTT base 0x%x pclk %llu", 'A' + fPipe, fWidth, fHeight, fRowBytes, fSurf, (unsigned long long)fPclk);
+        { char t[40]; snprintf(t, sizeof t, "h1-s%x", fSurf); ifb_trail(t); }
     } else {
         if (!adoptFirmwareMode()) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
-        { char t[64]; snprintf(t, sizeof t, "mode-%c-%ux%u-s%x", 'A' + fPipe, fWidth, fHeight, fSurf); ifb_trail(t); }
+        {
+            const uint64_t fbPages = ((uint64_t)fRowBytes * fHeight + 4095ull) & ~4095ull;
+            const uint64_t ram1 = ((uint64_t)fSurf + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+            const uint64_t ram2 = (ram1 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull;
+            const uint64_t curEnd = ((ram2 + fbPages + 0x1FFFFFull) & ~0x1FFFFFull) + 65536ull;
+            const uint64_t h1Base = (curEnd + 0x00FFFFFFull) & ~0x00FFFFFFull; // 16 MiB aligned past Head 0
+            gIfbHead0GgttEnd = (h1Base > 0x02000000ull && h1Base <= 0xF0000000ull) ? (uint32_t)h1Base : 0x02000000u;
+        }
+        { char t[64]; snprintf(t, sizeof t, "mode-%c-%ux%u-s%x-h1%x", 'A' + fPipe, fWidth, fHeight, fSurf, gIfbHead0GgttEnd); ifb_trail(t); }
     }
     // Head 4 of the NVIDIA accelerator (NVAccel): WindowServer composites this panel on the NVIDIA card and the
     // display pipe copies each frame into fSurfMap. Without NVAccel the panel stays a plain framebuffer.
