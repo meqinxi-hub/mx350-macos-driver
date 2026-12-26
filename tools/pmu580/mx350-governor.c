@@ -139,7 +139,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const uint32_t kGpc2Tier[5] = { 810000, 1594687, 2200000, 2600000, 2936000 };
+    const uint32_t kGpc2Tier[5]  = { 810000, 1594687, 2200000, 2600000, 2936000 };
+    const uint32_t kVcoreTier[5] = { 750000, 800000,  875000,  975000,  1025000 };
     int curTier = -1;
     uint64_t out[4] = {0};
 
@@ -147,8 +148,12 @@ int main(int argc, char **argv) {
     bool havePrev = accel && read_accel_stats(accel, &prevFlips, &prevWait, &prevH0, &prevH1);
     uint64_t prevLiveFlips = 0, prevLiveNs = now_ns();
     bool haveLive = read_live_flips(&prevLiveFlips);
-    int downTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0, statsTicks = 0;
-    double lastFps = 0.0, lastBusyPct = 0.0, liveFps = 0.0;
+    uint64_t liveHistFlips[6] = {0}, liveHistNs[6] = {0};
+    int liveHistIdx = 0, liveHistCount = 0;
+    if (haveLive) { liveHistFlips[0] = prevLiveFlips; liveHistNs[0] = prevLiveNs; liveHistIdx = 1; liveHistCount = 1; }
+    int up1Ticks = 0, highTicks = 0, midTicks = 0, downTicks = 0, retryAccelTicks = 0, errBackoff = 0, telemTicks = 0, nafllRetryTicks = 0, statsTicks = 0;
+    uint32_t curVcoreUv = 0;
+    double lastFps = 0.0, lastBusyPct = 0.0, liveFps = 0.0, liveFps200 = 0.0;
     int lastHeads = 1;
     uint64_t prevMonoSec = now_ns() / 1000000000ull, prevUpSec = uptime_sec();
 
@@ -166,12 +171,18 @@ int main(int argc, char **argv) {
                         (unsigned long long)(dMono - dUp));
                 fflush(stderr);
                 curTier = -1;
+                curVcoreUv = 0;
                 errBackoff = 0;
                 nafllRetryTicks = 0;
+                up1Ticks = 0;
+                highTicks = 0;
+                midTicks = 0;
                 downTicks = 0;
                 havePrev = false;
                 haveLive = read_live_flips(&prevLiveFlips);
                 prevLiveNs = now_ns();
+                liveHistIdx = 0; liveHistCount = 0;
+                if (haveLive) { liveHistFlips[0] = prevLiveFlips; liveHistNs[0] = prevLiveNs; liveHistIdx = 1; liveHistCount = 1; }
             }
         }
         prevMonoSec = curMonoSec;
@@ -190,6 +201,7 @@ int main(int argc, char **argv) {
         // Do not call VF_CHANGE_INJECT until 580 PMU NAFLL LUT is ready; self-heal after S3 wake if PMU is up
         if (!prop_is_yes(gpu, CFSTR("PS-nafll-lut-ready"))) {
             curTier = -1;
+            curVcoreUv = 0;
             if (prop_is_yes(gpu, CFSTR("PS-pmu580-ready"))) {
                 if (nafllRetryTicks <= 0) {
                     kern_return_t nkr = call_op(conn, 5, 0, out);
@@ -219,16 +231,35 @@ int main(int argc, char **argv) {
 
         uint64_t tNow = now_ns();
 
-        // Fast 200 ms real-time flip rate from NMIntelFB atomic counter (no 2s IORegistry lag)
+        // Live flip rate from NMIntelFB atomic counter:
+        // - liveFps200 (200 ms bin): used only for instant drag/scroll boost (>=28 fps)
+        // - liveFps (1.0 s 5-tick sliding window): avoids 2-flip/200ms (8.6 fps) quantization ping-pong at desktop idle
         uint64_t curLiveFlips = 0;
         if (read_live_flips(&curLiveFlips)) {
+            double headsDiv = (double)(lastHeads >= 1 ? lastHeads : 1);
             if (haveLive && curLiveFlips >= prevLiveFlips) {
                 double ldt = (double)(tNow - prevLiveNs) / 1e9;
                 if (ldt >= 0.1) {
-                    double rawLiveFps = (double)(curLiveFlips - prevLiveFlips) / ldt;
-                    liveFps = rawLiveFps / (double)(lastHeads >= 1 ? lastHeads : 1);
+                    liveFps200 = ((double)(curLiveFlips - prevLiveFlips) / ldt) / headsDiv;
+                }
+            } else {
+                liveFps200 = 0.0;
+                liveHistIdx = 0;
+                liveHistCount = 0;
+            }
+            if (liveHistCount > 0) {
+                int oldest = (liveHistCount < 6) ? 0 : liveHistIdx;
+                if (curLiveFlips >= liveHistFlips[oldest] && tNow > liveHistNs[oldest]) {
+                    double wdt = (double)(tNow - liveHistNs[oldest]) / 1e9;
+                    if (wdt >= 0.15) {
+                        liveFps = ((double)(curLiveFlips - liveHistFlips[oldest]) / wdt) / headsDiv;
+                    }
                 }
             }
+            liveHistFlips[liveHistIdx] = curLiveFlips;
+            liveHistNs[liveHistIdx] = tNow;
+            liveHistIdx = (liveHistIdx + 1) % 6;
+            if (liveHistCount < 6) liveHistCount++;
             prevLiveFlips = curLiveFlips;
             prevLiveNs = tNow;
             haveLive = true;
@@ -278,43 +309,63 @@ int main(int argc, char **argv) {
         else if (tempC >= 75) maxTier = 2;
         else if (tempC >= 72) maxTier = 3;
 
-        // Effective FPS uses the faster of live 200 ms flip rate and 2s PG106AccelStats
+        // Effective FPS uses 1.0s sliding-window live rate vs 2s PG106AccelStats, plus instant 200ms burst (>=28 fps)
         double effFps = (liveFps > lastFps) ? liveFps : lastFps;
+        if (liveFps200 >= 28.0 && liveFps200 > effFps) effFps = liveFps200;
 
-        // Compute target tier on-demand (silent + responsive):
-        // - True quiet/reading (<4 fps && <8% busy): Tier 0 (405 MHz @ 0.800 V) after 10s dwell -> lowest idle heat/fan.
-        // - Light UI / typing (<22 fps && <35% busy): Tier 1 (797 MHz @ 0.800 V) -> 2x snappy start, ~67% less heat than Tier 4.
-        // - Active drag / scroll / animation: instant 200 ms boost to Tier 3 (1300 MHz @ 0.975 V) or Tier 4 (1468 MHz @ 1.025 V).
+        // Compute target tier (quiet-first curve to eliminate 1.025V desktop ping-pong):
+        // - Idle / reading (<6 fps && <10% busy): Tier 0 (405 MHz @ 0.750 V) after 3.0s -> lowest heat/fan.
+        // - Light UI / chat / web (<28 fps && <48% busy): Tier 1 (797 MHz @ 0.800 V).
+        // - Active drag / scroll / video (<44 fps && <72% busy): Tier 2 (1100 MHz @ 0.875 V).
+        // - Sustained heavy 3D/full-60Hz burst (>=0.6s): Tier 3 (1300 MHz @ 0.975 V); (>=1.0s): Tier 4 (1468 MHz @ 1.025 V).
         int targetTier = 0;
         if (maxTier == 0) {
+            highTicks = 0; midTicks = 0;
             targetTier = 0;
-        } else if (lastBusyPct >= 55.0 || effFps >= 40.0) {
-            targetTier = 4;
-        } else if (lastBusyPct >= 35.0 || effFps >= 22.0) {
-            targetTier = 3;
-        } else if (lastBusyPct >= 8.0 || effFps >= 4.0) {
+        } else if (lastBusyPct >= 82.0 || effFps >= 52.0) {
+            highTicks++; midTicks++;
+            targetTier = (highTicks >= 5) ? 4 : (midTicks >= 3 ? 3 : 2);
+        } else if (lastBusyPct >= 72.0 || effFps >= 44.0) {
+            highTicks = 0; midTicks++;
+            targetTier = (midTicks >= 3) ? 3 : 2;
+        } else if (lastBusyPct >= 48.0 || effFps >= 28.0) {
+            highTicks = 0; midTicks = 0;
+            targetTier = 2;
+        } else if (lastBusyPct >= 10.0 || effFps >= 6.0) {
+            highTicks = 0; midTicks = 0;
             targetTier = 1;
         } else {
+            highTicks = 0; midTicks = 0;
             targetTier = 0;
         }
 
-        // Instant step-up (zero lag); 4.0s dwell from Tier 3/4 -> Tier 1, and 10.0s true quiet before dropping Tier 1 -> Tier 0.
-        int wantTier = (curTier < 0) ? (targetTier < 1 ? 1 : targetTier) : curTier;
+        // Instant step-up to Tier 2+ on burst; 400 ms (2-tick) debounce for Tier 0->1 to eliminate idle ping-pong;
+        // quick 2.0s shed from high-voltage Tiers 2/3/4; 3.0s quiet -> Tier 0 (0.750 V).
+        int wantTier = (curTier < 0) ? targetTier : curTier;
         if (curTier >= 0) {
             if (targetTier > curTier) {
-                wantTier = targetTier;
+                if (curTier == 0 && targetTier == 1) {
+                    if (++up1Ticks >= 2) {
+                        wantTier = 1;
+                        up1Ticks = 0;
+                    }
+                } else {
+                    wantTier = targetTier;
+                    up1Ticks = 0;
+                }
                 downTicks = 0;
             } else if (targetTier < curTier) {
+                up1Ticks = 0;
                 bool belowDown = false;
-                int needTicks = 20; // 4.0s
-                if (curTier == 4)      { belowDown = (lastBusyPct < 45.0 && effFps < 32.0); needTicks = 20; }
-                else if (curTier == 3) { belowDown = (lastBusyPct < 25.0 && effFps < 16.0); needTicks = 20; }
-                else if (curTier == 2) { belowDown = (lastBusyPct < 12.0 && effFps < 10.0); needTicks = 20; }
-                else if (curTier == 1) { belowDown = (lastBusyPct < 5.0  && effFps < 2.0);  needTicks = 50; } // 10.0s true idle -> Tier 0
+                int needTicks = 10; // 2.0s
+                if (curTier == 4)      { belowDown = (lastBusyPct < 75.0 && effFps < 46.0); needTicks = 10; }
+                else if (curTier == 3) { belowDown = (lastBusyPct < 60.0 && effFps < 38.0); needTicks = 10; }
+                else if (curTier == 2) { belowDown = (lastBusyPct < 38.0 && effFps < 22.0); needTicks = 10; }
+                else if (curTier == 1) { belowDown = (lastBusyPct < 8.0  && effFps < 5.0);  needTicks = 15; } // 3.0s idle -> Tier 0
                 else                   { belowDown = true; }
                 if (belowDown) {
                     if (++downTicks >= needTicks) {
-                        wantTier = (curTier >= 3 && targetTier == 0) ? 1 : targetTier;
+                        wantTier = targetTier;
                         downTicks = 0;
                     }
                 } else {
@@ -322,19 +373,55 @@ int main(int argc, char **argv) {
                 }
             } else {
                 downTicks = 0;
+                up1Ticks = 0;
             }
+        } else {
+            up1Ticks = 0;
         }
         if (wantTier > maxTier) {
             wantTier = maxTier; // thermal cap always immediate
             downTicks = 0;
+            up1Ticks = 0;
+            highTicks = 0;
+            midTicks = 0;
         }
 
         if (wantTier != curTier) {
+            // Pre-upclock Vcore safety: always raise Vcore BEFORE raising GPC2CLK (fixes 750 mV undervolt on Tier 0->1)
+            bool preVoltOk = true;
+            if (wantTier > 0 && (wantTier > curTier || curTier < 0) &&
+                (curVcoreUv == 0 || curVcoreUv + 6250u < kVcoreTier[wantTier])) {
+                uint64_t vOut[4] = {0};
+                kern_return_t vkr = call_op(conn, 6, kVcoreTier[wantTier], vOut);
+                if (vkr != KERN_SUCCESS || !vOut[0]) {
+                    fprintf(stderr, "mx350-governor: pre-upclock op=6 (%u uV) failed kr=0x%x, aborting Tier %d->%d\n",
+                            kVcoreTier[wantTier], (unsigned)vkr, curTier, wantTier);
+                    fflush(stderr);
+                    errBackoff = 25;
+                    preVoltOk = false;
+                } else {
+                    curVcoreUv = (uint32_t)vOut[2];
+                }
+            }
+            if (!preVoltOk) continue;
+
             kr = call_op(conn, 4, kGpc2Tier[wantTier], out);
             if (kr == KERN_SUCCESS) {
+                uint64_t uvNow = out[2];
+                // Explicit safe post-downclock Vcore relax (after op=4 lowered frequency)
+                if (wantTier < curTier || curTier < 0) {
+                    uint64_t vOut[4] = {0};
+                    if (uvNow == 0 || uvNow > kVcoreTier[wantTier] + 6250u) {
+                        if (call_op(conn, 6, kVcoreTier[wantTier], vOut) == KERN_SUCCESS && vOut[0]) {
+                            uvNow = vOut[2];
+                        }
+                    }
+                }
+                if (uvNow > 0) curVcoreUv = (uint32_t)uvNow;
                 if (verbose) {
-                    printf("mx350-governor: GPC2 Tier %d->%d (%u kHz, fps=%.1f/live=%.1f, busy=%.1f%%, heads=%d, T=%uC)\n",
-                           curTier, wantTier, kGpc2Tier[wantTier], lastFps, liveFps, lastBusyPct, lastHeads, tempC);
+                    printf("mx350-governor: GPC2 Tier %d->%d (%u kHz, %llu mV, fps=%.1f/live=%.1f, busy=%.1f%%, heads=%d, T=%uC)\n",
+                           curTier, wantTier, kGpc2Tier[wantTier], (unsigned long long)(uvNow / 1000ull),
+                           lastFps, liveFps, lastBusyPct, lastHeads, tempC);
                     fflush(stdout);
                 }
                 curTier = wantTier;

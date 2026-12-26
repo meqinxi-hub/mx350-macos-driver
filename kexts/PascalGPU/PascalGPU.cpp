@@ -6964,11 +6964,12 @@ IOReturn PascalGPU::pmu580Op(uint32_t op, uint32_t arg, uint64_t out[4]) {
         } else if (arg < 600000u || arg > 2936250u) {
             r = kIOReturnBadArgument;
         } else {
-            // V6.7/V6.11c: Ensure safe Vcore before raising GPC2CLK above 1600 MHz (GPCCLK 800 MHz); <=1600 MHz uses boot Vcore (787.5 mV)
+            // V6.7/V6.11c/0.46.1: Ensure safe Vcore before raising GPC2CLK; >900 MHz requires >=800 mV (protects Tier 0 750 mV -> Tier 1 1595 MHz)
             uint32_t reqUv = 0u;
             if (arg > 2600000u)      reqUv = 1025000u;
             else if (arg > 2200000u) reqUv = 975000u;
             else if (arg > 1600000u) reqUv = 900000u;
+            else if (arg > 900000u)  reqUv = 800000u;
             uint32_t curUv = pmu580ReadVcoreUv();
             if (reqUv > 0u && (curUv == 0u || curUv < reqUv)) {
                 uint32_t afterUv = curUv;

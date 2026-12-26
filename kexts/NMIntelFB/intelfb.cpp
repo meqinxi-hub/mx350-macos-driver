@@ -508,12 +508,20 @@ private:
     static void vblThread(void *p0, wait_result_t) {
         NMIntelFB *me = (NMIntelFB *)p0;
         uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
-        uint64_t step200us; nanoseconds_to_absolutetime(200000ull, &step200us);
+        uint64_t step250us; nanoseconds_to_absolutetime(250000ull, &step250us);
+        uint64_t idle100ms; nanoseconds_to_absolutetime(100000000ull, &idle100ms);
         uint64_t next = mach_absolute_time() + period;
         while (!me->fStopping) {
+            // 0.2.6: Park unplugged HDMI VBL thread at 10 Hz instead of spinning 10x200us/frame on frozen FRMCOUNT
+            if (me->fIsHdmi && !gIfbHdmiLive) {
+                assert_wait_deadline((event_t)&me->fVblNext, THREAD_INTERRUPTIBLE, mach_absolute_time() + idle100ms);
+                thread_block(THREAD_CONTINUE_NULL);
+                next = mach_absolute_time() + period;
+                continue;
+            }
             bool hwLocked = false;
 #ifndef NMINTELFB_VIRTUAL
-            if (me->fRegs && me->fPipe >= 0 && me->fVT > me->fHeight && me->fHeight > 0) {
+            if (me->fVblOn && me->fRegs && me->fPipe >= 0 && me->fVT > me->fHeight && me->fHeight > 0) {
                 const uint32_t dsl = me->rd(PIPE_DSL(me->fPipe)) & 0x1FFFu;
                 const uint32_t fc0 = me->rd(FRMCOUNT(me->fPipe));
                 if (dsl < me->fVT) {
@@ -522,19 +530,19 @@ private:
                         ? (me->fHeight - dsl)
                         : ((me->fVT - dsl) + me->fHeight);
                     uint64_t waitNs = (me->fFrameNs * (uint64_t)linesToVbl) / (uint64_t)me->fVT;
-                    if (waitNs > 450000ull) {
+                    if (waitNs > 250000ull) {
                         uint64_t sleepAbs;
-                        nanoseconds_to_absolutetime(waitNs - 450000ull, &sleepAbs);
+                        nanoseconds_to_absolutetime(waitNs - 250000ull, &sleepAbs);
                         assert_wait_deadline((event_t)&me->fVblNext, THREAD_INTERRUPTIBLE, mach_absolute_time() + sleepAbs);
                         thread_block(THREAD_CONTINUE_NULL);
                         if (me->fStopping) break;
                     }
-                    // Align tightly to hardware FRMCOUNT tick (max ~2 ms cap so S3/pipe-off never hangs)
-                    for (unsigned tries = 0; tries < 10 && !me->fStopping; tries++) {
+                    // 0.2.6: Align to hardware FRMCOUNT tick with tightened 4x250us cap (max ~1 ms, fewer wakeups/frame)
+                    for (unsigned tries = 0; tries < 4 && !me->fStopping; tries++) {
                         if (me->rd(FRMCOUNT(me->fPipe)) != fc0) break;
                         const uint32_t curDsl = me->rd(PIPE_DSL(me->fPipe)) & 0x1FFFu;
                         if (curDsl >= me->fHeight && curDsl < me->fVT && dsl < me->fHeight) break;
-                        assert_wait_deadline((event_t)&me->fVblNext, THREAD_INTERRUPTIBLE, mach_absolute_time() + step200us);
+                        assert_wait_deadline((event_t)&me->fVblNext, THREAD_INTERRUPTIBLE, mach_absolute_time() + step250us);
                         thread_block(THREAD_CONTINUE_NULL);
                     }
                 }
