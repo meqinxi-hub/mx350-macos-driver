@@ -8,7 +8,7 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新 **`v7.1`** 源码与发行包已发布，用户态包沿用 **`v7.0`**；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.1`**，主线已合入 **`v7.1.3` VT-d BAR2 `withSubRange` / ZCULL `0x41bfd4` / ACR 自动回退 / Scoped IOSurface 修复**，用户态包沿用 **`v7.0`**；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -41,7 +41,13 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Release (`v7.1`) / 最新进展
+## Latest Release (`v7.1` + `v7.1.3-test` Mainline Fixes) / 最新进展
+
+- **V7.1.2 / V7.1.3 Mainline Reliability Fixes (`NMIntelFB 0.2.8` + `PascalGPU 0.46.3` + `PG106Accel 0.3.2`) — VT-d BAR2 `withSubRange`, ZCULL `0x41bfd4`, ACR Auto-Fallback & Scoped IOSurface Map**
+  - **`NMIntelFB 0.2.8` (`kexts/NMIntelFB/intelfb.cpp`)**: Retains PCI BAR2 `IODeviceMemory` (`fAperture`) and slices it via **`IODeviceMemory::withSubRange()`** (reading 64-bit PCI config BAR2 for `NMIntelFBScanoutPhys`), fixing VT-d (`DisableIoMapper=False`) `pmap_recycle_page` panics; moves `ifb_nohdmi=1` check before publishing `PascalDisplayHDMI` and adds a 32 MiB GGTT guard for `2560×1600`.
+  - **`PascalGPU 0.46.3` (`kexts/PascalGPU/PascalGPU.cpp`)**: Fixes ZCULL broadcast register typo `0x4183d4` → **`0x41bfd4`** (`GPC_BCAST(0x3fd4)`, credit `@lhrMac` / Issue #6), adds `kSec2Pmc` auto-reset on ACR failure, automatic sysmem (`0x1f8`) → VRAM (`0x78`) fallback, and `pga_acr_vram=1` boot-arg.
+  - **`PG106Accel 0.3.2` (`kexts/PG106Accel/pg106-accel.cpp`)**: Replaces persistent cross-frame `pgaSrcCpu()` `IOMemoryMap` cache with per-frame RAII `PgaScopedCpuSrc` (preventing leaked kernel `pmap` references) and retains `IOSurface` in `pgaSrcVa()`.
+  - See [docs/v7.1.3-bar2-subrange-and-zcull-fix.md](docs/v7.1.3-bar2-subrange-and-zcull-fix.md) and Pre-release [`v7.1.3-test-bar2-zcull`](https://github.com/meqinxi-hub/mx350-macos-driver/releases/tag/v7.1.3-test-bar2-zcull).
 
 - **V7.1 (`PascalGPU 0.46.1` + `NMIntelFB 0.2.6` + `PG106Accel 0.3.1` + `mx350-governor`) — Vcore Safety, `-71%` Kernel Wakeups, Anti-Ping-Pong Governor & Deadlock Fixes**
   - **Tier 1 Hardware Vcore Safety (`PascalGPU 0.46.1` + `mx350-governor`)**:
