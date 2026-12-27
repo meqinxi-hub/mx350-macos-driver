@@ -1,0 +1,158 @@
+--- /tmp/gp108-adaptive/nvkmd_xnu_pdev.c.orig	2026-12-27 12:44:08
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c	2026-12-27 12:44:08
+@@ -85,13 +85,54 @@
+    bool ok = identity != NULL &&
+       CFGetTypeID(identity) == CFStringGetTypeID() &&
+       CFStringGetCString(identity, id, sizeof(id), kCFStringEncodingASCII);
+-   const bool mx350 = ok && strcasecmp(id, "10de:1c94") == 0;
+-   const bool gtx1050 = ok && strcasecmp(id, "10de:1c8d") == 0;
+-   if (!mx350 && !gtx1050) {
++   unsigned ven = 0, dev = 0;
++   if (!ok || sscanf(id, "%x:%x", &ven, &dev) != 2 || ven != 0x10de) {
+       CFRelease(props);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+ 
++   /* Adaptive Pascal (GP107 + GP108) device table */
++   struct pascal_sku {
++      uint16_t dev_id;
++      uint16_t chipset;
++      const char *chipset_name;
++      const char *name;
++      uint8_t gpc;
++      uint16_t tpc;
++      uint32_t default_vram_mb;
++   };
++   static const struct pascal_sku skus[] = {
++      /* GP107 / GP107M */
++      { 0x1c94, 0x137, "GP107", "NVIDIA GeForce MX350 (PascalGPU)",       2, 5, 2048 },
++      { 0x1c8d, 0x137, "GP107", "NVIDIA GeForce GTX 1050 (PascalGPU)",    2, 5, 4096 },
++      { 0x1c8c, 0x137, "GP107", "NVIDIA GeForce GTX 1050 Ti (PascalGPU)", 2, 6, 4096 },
++      { 0x1c81, 0x137, "GP107", "NVIDIA GeForce GTX 1050 (PascalGPU)",    2, 5, 2048 },
++      { 0x1c82, 0x137, "GP107", "NVIDIA GeForce GTX 1050 Ti (PascalGPU)", 2, 6, 4096 },
++      { 0x1c91, 0x137, "GP107", "NVIDIA GeForce GTX 1050 3GB (PascalGPU)",2, 6, 3072 },
++      { 0x1c92, 0x137, "GP107", "NVIDIA GeForce GTX 1050 (PascalGPU)",    2, 5, 2048 },
++      { 0x1c96, 0x137, "GP107", "NVIDIA GeForce GTX 1050 (PascalGPU)",    2, 5, 3072 },
++      /* GP108 / GP108M */
++      { 0x1d52, 0x138, "GP108", "NVIDIA GeForce MX250 (PascalGPU)",       1, 3, 2048 },
++      { 0x1d13, 0x138, "GP108", "NVIDIA GeForce MX250 (PascalGPU)",       1, 3, 2048 },
++      { 0x1d10, 0x138, "GP108", "NVIDIA GeForce MX150 (PascalGPU)",       1, 3, 2048 },
++      { 0x1d12, 0x138, "GP108", "NVIDIA GeForce MX150 (PascalGPU)",       1, 3, 2048 },
++      { 0x1d11, 0x138, "GP108", "NVIDIA GeForce MX230 (PascalGPU)",       1, 2, 2048 },
++      { 0x1d16, 0x138, "GP108", "NVIDIA GeForce MX330 (PascalGPU)",       1, 3, 2048 },
++      { 0x1d01, 0x138, "GP108", "NVIDIA GeForce GT 1030 (PascalGPU)",     1, 3, 2048 },
++      { 0x1d02, 0x138, "GP108", "NVIDIA GeForce GT 1030 (PascalGPU)",     1, 3, 2048 },
++   };
++   const struct pascal_sku *matched = NULL;
++   for (size_t i = 0; i < ARRAY_SIZE(skus); i++) {
++      if (skus[i].dev_id == (uint16_t)dev) {
++         matched = &skus[i];
++         break;
++      }
++   }
++   if (!matched) {
++      CFRelease(props);
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++
+    /* Capability gate for the v4 QMD extension: the kernel publishes its
+     * version; anything older than 0.32.0 receives only flags == 1 jobs. */
+    *qmd_ext = false;
+@@ -112,24 +153,60 @@
+    if (*native)
+       *ctx_restore = maj > 0 || min >= 42;
+ 
+-   /* These values are accepted only after the PCI identity above matches the
+-    * live PascalPost service.  They are topology values from the same
+-    * GP107M device, not a Dell/SMBIOS fallback. */
+    *info = gp107m_mock_info;
+-   if (mx350) {
+-      info->device_id = 0x1c94;
+-      info->vram_size_B = 2048ull << 20;
+-      snprintf(info->device_name, sizeof(info->device_name),
+-               "NVIDIA GeForce MX350 (PascalGPU)");
+-      CFNumberRef vram = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-vram-total-mb"));
+-      long long mb = 0;
+-      if (vram && CFGetTypeID(vram) == CFNumberGetTypeID() &&
+-          CFNumberGetValue(vram, kCFNumberLongLongType, &mb) && mb >= 1024 && mb <= 4096)
+-         info->vram_size_B = (uint64_t)mb << 20;
+-   } else {
+-      snprintf(info->device_name, sizeof(info->device_name),
+-               "NVIDIA GeForce GTX 1050 (PascalGPU)");
++   info->device_id = matched->dev_id;
++   info->chipset = matched->chipset;
++   snprintf(info->chipset_name, sizeof(info->chipset_name), "%s", matched->chipset_name);
++   snprintf(info->device_name, sizeof(info->device_name), "%s", matched->name);
++   info->gpc_count = matched->gpc;
++   info->tpc_count = matched->tpc;
++   info->vram_size_B = (uint64_t)matched->default_vram_mb << 20;
++
++   /* Dynamically refine topology & VRAM from live PascalGPU IORegistry properties */
++   long long val = 0;
++   CFNumberRef n_vram = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-vram-total-mb"));
++   if (!n_vram)
++      n_vram = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-dopo-vram-mb"));
++   if (n_vram && CFGetTypeID(n_vram) == CFNumberGetTypeID() &&
++       CFNumberGetValue(n_vram, kCFNumberLongLongType, &val) && val >= 512 && val <= 16384)
++      info->vram_size_B = (uint64_t)val << 20;
++
++   CFNumberRef n_gpc = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-gpc-count"));
++   if (n_gpc && CFGetTypeID(n_gpc) == CFNumberGetTypeID() &&
++       CFNumberGetValue(n_gpc, kCFNumberLongLongType, &val) && val >= 1 && val <= 8)
++      info->gpc_count = (uint8_t)val;
++
++   CFNumberRef n_tpc = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-tpc-count"));
++   if (!n_tpc)
++      n_tpc = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("PS-golden-sm-count"));
++   if (n_tpc && CFGetTypeID(n_tpc) == CFNumberGetTypeID() &&
++       CFNumberGetValue(n_tpc, kCFNumberLongLongType, &val) && val >= 1 && val <= 32)
++      info->tpc_count = (uint16_t)val;
++
++   /* Optional bring-up overrides for experimental Pascal SKUs */
++   const char *e_chip = getenv("NVK_XNU_CHIPSET");
++   if (e_chip && e_chip[0]) {
++      unsigned c = (unsigned)strtoul(e_chip, NULL, 0);
++      if (c >= 0x130 && c <= 0x13f) {
++         info->chipset = (uint16_t)c;
++         snprintf(info->chipset_name, sizeof(info->chipset_name), "NV%03X", c);
++      }
++   }
++   const char *e_gpc = getenv("NVK_XNU_GPC");
++   if (e_gpc && e_gpc[0]) {
++      unsigned g = (unsigned)strtoul(e_gpc, NULL, 0);
++      if (g >= 1 && g <= 8) info->gpc_count = (uint8_t)g;
+    }
++   const char *e_tpc = getenv("NVK_XNU_TPC");
++   if (e_tpc && e_tpc[0]) {
++      unsigned t = (unsigned)strtoul(e_tpc, NULL, 0);
++      if (t >= 1 && t <= 32) info->tpc_count = (uint16_t)t;
++   }
++   const char *e_vram = getenv("NVK_XNU_VRAM_MB");
++   if (e_vram && e_vram[0]) {
++      unsigned m = (unsigned)strtoul(e_vram, NULL, 0);
++      if (m >= 512 && m <= 16384) info->vram_size_B = (uint64_t)m << 20;
++   }
+    CFRelease(props);
+    return VK_SUCCESS;
+ }
+@@ -324,7 +401,7 @@
+    bool zc_enable = (zc_env && zc_env[0] == '1') ? true
+                   : (zc_env && zc_env[0] == '0') ? false
+                   : !is_ws;
+-   if (zc_enable && pdev->native &&
++   if (zc_enable && pdev->native && pdev->base.dev_info.chipset == 0x137 &&
+        pdev->base.dev_info.gpc_count == 2 && pdev->base.dev_info.tpc_count == 5) {
+       pdev->base.dev_info.zcull_info = (struct nv_zcull_device_info) {
+          .width_align_pixels = 80,            /* 16 * 5 TPC banks */
+--- /tmp/gp108-adaptive/nvk_queue.c.orig	2026-12-27 12:44:08
++++ /Users/answers/Desktop/mx350-reverse/nvk-build/out/nvk-pascal-263/mesa/src/nouveau/vulkan/nvk_queue.c	2026-12-27 12:44:08
+@@ -538,7 +538,8 @@
+       });
+    }
+ 
+-   if (queue->engines & NVKMD_ENGINE_3D) {
++   const char *skip_3d = getenv("NVK_XNU_SKIP_3D_INIT");
++   if ((queue->engines & NVKMD_ENGINE_3D) && !(skip_3d && skip_3d[0] == '1')) {
+       result = nvk_push_draw_state_init(queue, p);
+       if (result != VK_SUCCESS)
+          return result;
