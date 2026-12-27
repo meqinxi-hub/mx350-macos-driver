@@ -274,6 +274,7 @@ class NMIntelFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NMIntelFB)
     IOPCIDevice *fPCI = nullptr;
     IOMemoryMap *fMMIO = nullptr;
+    IODeviceMemory *fAperture = nullptr;   // retained PCI BAR2 (GMADR) device memory object for safe withSubRange()
     IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the scan-out surface (NVIDIA frames land here)
     // WindowServer paces an accelerated display on its VBL interrupt: the NVIDIA display pipe completes each frame on it.
     // Without one the first frame never completed and WindowServer stalled every display (in testing, the
@@ -1210,7 +1211,26 @@ bool NMIntelFB::startReal(IOService *provider)
     if (!fMMIO || !ap) { IFBLOG("BAR0 or BAR2 is not mapped - leaving the firmware screen"); OSSafeReleaseNULL(fMMIO); return false; }
     fRegs = (volatile uint8_t *)fMMIO->getVirtualAddress();
     if (!fIsHdmi) ifb_trail("mmio");
-    fApertureBase = ap->getPhysicalAddress(); fApertureLen = ap->getLength();
+    OSSafeReleaseNULL(fAperture);
+    fAperture = ap;
+    fAperture->retain();
+    fApertureLen = ap->getLength();
+    {
+        // 0.2.8: Under VT-d (DisableIoMapper=False), ap->getPhysicalAddress() may return a dynamic/rebased
+        // address colliding with ordinary system DRAM (causing pmap_recycle_page panics when passed to
+        // IODeviceMemory::withRange). Read the true PCI BAR2 bus address from config space for telemetry/
+        // NMIntelFBScanoutPhys, and always slice fAperture via withSubRange() instead of withRange().
+        const uint32_t bar2Lo = fPCI->configRead32(kIOPCIConfigBaseAddress2);
+        uint64_t pciBar2 = (uint64_t)(bar2Lo & ~0xFu);
+        if ((bar2Lo & 0x6u) == 0x4u)
+            pciBar2 |= ((uint64_t)fPCI->configRead32(kIOPCIConfigBaseAddress2 + 4) << 32);
+        const IOPhysicalAddress apPhys = ap->getPhysicalAddress();
+        fApertureBase = pciBar2 ? (IOPhysicalAddress)pciBar2 : apPhys;
+        if (!fIsHdmi && (uint64_t)apPhys != pciBar2) {
+            IFBLOG("bar2: pci=0x%llx ap=0x%llx len=%llu MiB (using withSubRange on BAR2)",
+                   (unsigned long long)pciBar2, (unsigned long long)apPhys, (unsigned long long)(fApertureLen >> 20));
+        }
+    }
     if (fIsHdmi) {
         uint32_t noHdmi = 0;
         PE_parse_boot_argn("ifb_nohdmi", &noHdmi, sizeof noHdmi);
@@ -1257,7 +1277,10 @@ bool NMIntelFB::startReal(IOService *provider)
     }
     // Head 4 of the NVIDIA accelerator (NVAccel): WindowServer composites this panel on the NVIDIA card and the
     // display pipe copies each frame into fSurfMap. Without NVAccel the panel stays a plain framebuffer.
-    if (IODeviceMemory *sm = IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight)) {
+    // 0.2.8: slice fAperture via withSubRange() so XNU VM never treats a VT-d/rebased address as system DRAM.
+    if (IODeviceMemory *sm = fAperture
+            ? IODeviceMemory::withSubRange(fAperture, fSurf, (IOPhysicalLength)fRowBytes * fHeight)
+            : IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight)) {
         fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
     }
     ifb_trail(fSurfMap ? "surf" : "surf-fail");
@@ -1403,7 +1426,7 @@ void NMIntelFB::stop(IOService *provider)
     }
     kapiFree();
     if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
-    OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
+    OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fAperture); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
     IOFramebuffer::stop(provider);
 }
 
@@ -1531,6 +1554,7 @@ IODeviceMemory *NMIntelFB::getApertureRange(IOPixelAperture aperture)
 {
     IFB_ONCE("apr");
     if (aperture != kIOFBSystemAperture) return nullptr;
+    if (fAperture) return IODeviceMemory::withSubRange(fAperture, fSurf, (IOPhysicalLength)fRowBytes * fHeight);
     return IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight);
 }
 
@@ -2127,6 +2151,9 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_hdmi_info, CTLTYPE_STRING | CTLFLAG_RD |
 static void ifb_publish_hdmi_nub(IOService *head0)
 {
     if (gIfbHdmiNubPublished || !head0) return;
+    uint32_t noHdmi = 0;
+    PE_parse_boot_argn("ifb_nohdmi", &noHdmi, sizeof noHdmi);
+    if (noHdmi) { IFBLOG("hdmi-ext: skipped PascalDisplayHDMI nub (ifb_nohdmi=1)"); return; }
     IOService *pci = head0->getProvider();
     for (int hops = 0; pci && !OSDynamicCast(IOPCIDevice, pci) && hops < 8; hops++) pci = pci->getProvider();
     if (!OSDynamicCast(IOPCIDevice, pci)) { IFBLOG("hdmi-ext: no MX350 PCI parent for head 1 nub"); return; }

@@ -2947,7 +2947,7 @@ const char *PascalGPU::grInitTrace() {
     wr32(0x418980, 0x00012100);
     wr32(0x503914, 0x00000102); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
     wr32(0x50b914, 0x00000103); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
-    wr32(0x4183d4, 0x0019999a);
+    wr32(0x41bfd4, 0x0019999a); // GPC_BCAST(0x3fd4) (was typo 0x4183d4 -> badf5040)
 
     // gm200_gr_init_num_active_ltcs() and gp100_gr_init_rop_active_fbps().
     wr32(0x4188ac, rd32(0x100800)); wr32(0x41833c, rd32(0x100804));
@@ -6041,7 +6041,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.46.0-v7.0");
+    setProperty("PS-version", "0.46.3-v7.1.3");
     { uint32_t hi = 1; if (PE_parse_boot_argn("pga_hostimport", &hi, sizeof hi)) gPgaHostImportOn = hi ? 1 : 0;
       if (gPgaHostImportOn) setProperty("PS-host-import", "Yes"); }
     { uint32_t hc = 16; if (PE_parse_boot_argn("pga_hwch", &hc, sizeof hc)) {
