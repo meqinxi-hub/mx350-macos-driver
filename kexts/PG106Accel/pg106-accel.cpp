@@ -945,7 +945,7 @@ static IORangeAllocator *pgaVaRange() { return gPga ? gPga->fVa : nullptr; }
 // flips, and only when the flip has reached the screen (FLIP_DONE) or failed is the transaction complete. One frame is
 // in flight at a time; a frame WindowServer presents while one is in flight past PGA's bound replaces the one queued
 // behind it (NVAccel's async swap, kexts/NVRM/accel).
-struct PgaSrcMap { IOMemoryDescriptor *md; unsigned id; uint64_t bytes, va; uint64_t use; uint32_t epoch; };
+struct PgaSrcMap { IOSurface *surf; IOMemoryDescriptor *md; unsigned id; uint64_t bytes, va; uint64_t use; uint32_t epoch; };
 static constexpr unsigned kPgaCpuSrcSlots = 6;   // 6-slot LRU per head (independent per-head worker threads)
 struct PgaCpuSrcMap { IOMemoryDescriptor *md; IOMemoryMap *map; unsigned id; uint64_t use; };
 struct PgaRingBuf { struct pg106_kif_vram v; };
@@ -1159,6 +1159,7 @@ __attribute__((noinline)) static void pgaSrcDrop(PgaSrcMap *e)
     pgaKifUnmap(e->va, e->bytes, e->epoch);
     pgaKifVaFree(e->va, e->bytes, e->epoch);
     e->md->complete(); e->md->release();
+    if (e->surf) reinterpret_cast<OSObject *>(e->surf)->release();
     bzero(e, sizeof *e);
 }
 static void pgaSrcDropHead(unsigned head)
@@ -1207,34 +1208,28 @@ static uint64_t pgaSrcVa(IOSurface *s, IOMemoryDescriptor *md, uint64_t need)
     const IOReturn mr = pgaKif(pg, PG106_KIF_FN_MAP, &m);
     if (pg) pg->release();
     if (mr != kIOReturnSuccess) { pgaKifVaFree(va, bytes, ep); md->complete(); return 0; }
-    md->retain();
-    victim->md = md; victim->id = id; victim->bytes = bytes; victim->va = va; victim->use = ++gW.srcTick; victim->epoch = ep;
+    reinterpret_cast<OSObject *>(s)->retain(); md->retain();
+    victim->surf = s; victim->md = md; victim->id = id; victim->bytes = bytes; victim->va = va; victim->use = ++gW.srcTick; victim->epoch = ep;
     return va;
 }
-static const uint8_t *pgaSrcCpu(IOSurface *s, IOMemoryDescriptor *md, uint64_t need, unsigned head = 0)
-{
-    PgaHeadSlot &hs = gW.h[head < PG106Accel::kPgaMaxHeads ? head : 0];
-    const unsigned id = s->getSurfaceID();
-    PgaCpuSrcMap *victim = &hs.cpuSrc[0];
-    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
-        PgaCpuSrcMap *e = &hs.cpuSrc[i];
-        if (e->md == md && e->id == id && e->map && e->map->getLength() >= need) {
-            e->use = ++hs.cpuSrcTick;
-            return (const uint8_t *)e->map->getVirtualAddress();
-        }
-        if (!e->md) victim = e;
-        else if (victim->md && e->use < victim->use) victim = e;
+struct PgaScopedCpuSrc {
+    IOMemoryDescriptor *md = nullptr;
+    IOMemoryMap *map = nullptr;
+    const uint8_t *ptr = nullptr;
+    PgaScopedCpuSrc(IOMemoryDescriptor *d, uint64_t need) {
+        if (!d || d->getLength() < need) return;
+        if (d->prepare() != kIOReturnSuccess) return;
+        IOMemoryMap *m = d->map(kIOMapReadOnly);
+        if (!m) { d->complete(); return; }
+        md = d; map = m; ptr = (const uint8_t *)m->getVirtualAddress();
     }
-    if (victim->map) { victim->map->release(); victim->map = nullptr; }
-    if (victim->md) { victim->md->complete(); victim->md->release(); victim->md = nullptr; }
-    victim->id = 0; victim->use = 0;
-    if (md->getLength() < need || md->prepare() != kIOReturnSuccess) return nullptr;
-    IOMemoryMap *m = md->map(kIOMapReadOnly);
-    if (!m) { md->complete(); return nullptr; }
-    md->retain();
-    victim->md = md; victim->map = m; victim->id = id; victim->use = ++hs.cpuSrcTick;
-    return (const uint8_t *)m->getVirtualAddress();
-}
+    ~PgaScopedCpuSrc() {
+        if (map) { map->release(); map = nullptr; }
+        if (md) { md->complete(); md = nullptr; }
+    }
+    PgaScopedCpuSrc(const PgaScopedCpuSrc &) = delete;
+    PgaScopedCpuSrc &operator=(const PgaScopedCpuSrc &) = delete;
+};
 // PG106FB's own scanout for the CPU: its kva when it gives one, else its BAR1 address mapped here (write-combined).
 // PG106FB publishes the BAR1 address only while its scanout is mapped through BAR1 (not in its shadow-copy mode).
 static volatile uint8_t *pgaFbCpu()
@@ -1515,7 +1510,7 @@ static void pgaPresent(unsigned head, IOSurface *s)
                 }
                 if (slot >= 0) {
                     const uint64_t tCopy0 = pgaNowUs();
-                    const uint8_t *src = pgaSrcCpu(s, md, need, head);
+                    PgaScopedCpuSrc srcGuard(md, need); const uint8_t *src = srcGuard.ptr;
                     const uint32_t pixFmt = s->getPixelFormat();
                     bool done = false;
                     if (src && pgaCopyEnter()) {
@@ -1559,7 +1554,7 @@ static void pgaPresent(unsigned head, IOSurface *s)
         }
     }
     if (path == PGA_PATH_CPU_FB) {
-        const uint8_t *src = pgaSrcCpu(s, md, need);
+        PgaScopedCpuSrc srcGuard(md, need); const uint8_t *src = srcGuard.ptr;
         volatile uint8_t *dst = pgaFbCpu();
         if (!src || !dst || gW.info.pitch < W * 4 || (uint64_t)gW.info.pitch * H > gW.info.vram_bytes) { PGA_COUNT(kStDropCopy); fb->release(); return; }
         if (!pgaFlipHome(fb)) { PGA_COUNT(kStDropFlip); fb->release(); return; }
@@ -1606,7 +1601,7 @@ static void pgaPresent(unsigned head, IOSurface *s)
         if (pg) pg->release();
         if (copied) PGA_COUNT(kStCopiesCE);
     } else {
-        const uint8_t *src = pgaSrcCpu(s, md, need);
+        PgaScopedCpuSrc srcGuard(md, need); const uint8_t *src = srcGuard.ptr;
         if (src && pgaCopyEnter()) {
             copied = pgaCpuCopy((volatile uint8_t *)(uintptr_t)gW.buf[b].v.kva, gW.ringPitch, src, sp, W * 4, H);
             pgaCopyLeave();

@@ -425,7 +425,11 @@ public:
     IOReturn cpClose(uint64_t out[1], bool admin, uint32_t self);
     void cpStatus(uint64_t out[4]);
     IOReturn regRead(uint32_t off, uint32_t n, uint32_t *out);   // 0.30.0: sola lettura, zone ammesse
-    void setAcrCfg(uint32_t f) { fAcrCfg = f; put32("PS-acr-cfg", f); }
+    void setAcrCfg(uint32_t f) {
+        int _av = 0; if (PE_parse_boot_argn("pga_acr_vram", &_av, sizeof _av) && _av && (f & 0x80u)) f &= ~0x80u;
+        fAcrCfg = f;
+        put32("PS-acr-cfg", f);
+    }
     // V6.6: Read-only VIN/NAFLL/clock telemetry & opt-in PMU 580 LS RTOS bring-up
     void pmu580ReadTelemetry();
     IOReturn pmu580Op(uint32_t op, uint32_t arg, uint64_t out[4]);
@@ -1883,7 +1887,7 @@ void PascalGPU::grRecon() {
     const char *fail = nullptr;
     uint32_t pmc = rd32(NV_PMC_ENABLE);
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
-    else if (pmc & (kGrPmc | kSec2Pmc)) fail = "GR o SEC2 già accesi";
+    else if (pmc & (kGrPmc | kSec2Pmc)) fail = "GR or SEC2 already active";
     else if (rd32(NV_PFIFO_INTR) != 0) fail = "interrupt PFIFO pendenti";
     if (fail) { strK(P, "precheck", fail); strK(P, "result", "non eseguito"); PSLOG("ricognizione GR: %s", fail); return; }
     strK(P, "precheck", "ok");
@@ -2644,7 +2648,7 @@ void PascalGPU::acrTest(volatile uint8_t *bar1, bool cmpOk) {
     else if (!pio && (!blf || fFw[blSlot]->getLength() != 1280 || le32(blf, 0) != 0x000010de ||
                       le32(blf, 0x100) != kBlTag || le32(blf, 0x10c) != kBlCodeSize || le32(blf, 0x108) != 0))
         fail = "acr/bl non caricato o inatteso (pascalctl fw-tutti)";
-    else if (pmc & kSec2Pmc) fail = "SEC2 già acceso (serve pascalctl reset)";
+    else if (pmc & kSec2Pmc) fail = "SEC2 already active (needs pascalctl reset)";
     else if (ws < wl) fail = "WPR già configurata (serve pascalctl reset)";
     else if (vprScrubRequired()) fail = "VPR bloccata (prima pascalctl test scrub)";
     wr32(NV_PFB_VPR_INFO, vprSaved);
@@ -2817,6 +2821,22 @@ void PascalGPU::acrTest(volatile uint8_t *bar1, bool cmpOk) {
     putK(P, "wpr-start", ws); putK(P, "wpr-end", wl);
     bool wprOk = ws == aWpr && wl == aWpr + acrHalf;
     strK(P, "wpr-ok", wprOk ? "Yes" : "No");
+    if (!fail && (!halted || mbox0 != 0 || !wprOk)) {
+        // Power down SEC2 cleanly so subsequent cpOpen calls do not wedge on kSec2Pmc.
+        mask32(NV_PMC_ENABLE, kSec2Pmc, 0);
+        (void)rd32(NV_PMC_ENABLE);
+        IODelay(50);
+        if ((fAcrCfg & 0x80u) && !(ws < wl)) {
+            uint32_t oldCfg = fAcrCfg;
+            fAcrCfg &= ~0x80u;
+            put32("PS-acr-cfg", fAcrCfg);
+            put32("PS-acr-auto-fallback-from", oldCfg);
+            IOLog("PascalGPU: acrTest sysmem (0x%x) failed (halted=%d mbox0=0x%x wpr=%d), retrying VRAM ACR (0x%x)\n",
+                  oldCfg, halted ? 1 : 0, mbox0, wprOk ? 1 : 0, fAcrCfg);
+            acrTest(bar1, cmpOk);
+            return;
+        }
+    }
 
     // §5.6 avvio dell'RTOS di SEC2 (nvkm_sec2_init + nvkm_falcon_v1_start) e messaggio di init
     bool gotMsg = false;

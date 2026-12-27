@@ -650,6 +650,7 @@ public:
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         IFB_ONCE("cdm");
         if (!mode || !depth) return kIOReturnBadArgument;
+        if (fCurMode == 1 && hasHiDpiMode() && PE_parse_boot_argn("ifb_hidpi", nullptr, 0)) fCurMode = 2;
         *mode = (fCurMode == 2 && hasHiDpiMode()) ? 2 : 1;
         *depth = 0;
         return kIOReturnSuccess;
@@ -677,17 +678,77 @@ public:
         fCurMode = mode;
         return kIOReturnSuccess;
     }
+    void buildEdpEdid(UInt8 edid[128]) const {
+        bzero(edid, 128);
+        edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
+        edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+        // Manufacturer "NMI" (N=14, M=13, I=9 -> 0x39A9)
+        edid[8] = 0x39; edid[9] = 0xA9;
+        edid[10] = 0x10; edid[11] = 0x01; // Product ID 0x0110
+        edid[12] = 0x01; edid[16] = 0x01; edid[17] = 36; // 2026
+        edid[18] = 0x01; edid[19] = 0x03; // EDID 1.3
+        edid[20] = 0x80; // Digital input
+        edid[21] = 29; edid[22] = 18; // ~13.3" 16:10 physical size (cm)
+        edid[23] = 120; // gamma 2.2
+        edid[24] = 0x0A; // RGB + preferred timing mode
+        // Standard sRGB chromaticity
+        edid[25] = 0xEE; edid[26] = 0x91; edid[27] = 0xA3; edid[28] = 0x54;
+        edid[29] = 0x4C; edid[30] = 0x99; edid[31] = 0x26; edid[32] = 0x0F;
+        edid[33] = 0x50; edid[34] = 0x54;
+        // Detailed Timing Descriptor #1 (bytes 54..71)
+        const uint32_t hAct = fWidth ? fWidth : 1920u;
+        const uint32_t vAct = fHeight ? fHeight : 1080u;
+        const uint32_t hBlk = (fHT > hAct) ? (fHT - hAct) : 160u;
+        const uint32_t vBlk = (fVT > vAct) ? (fVT - vAct) : 45u;
+        const uint32_t hSo  = (fHSS > hAct) ? (fHSS - hAct) : 48u;
+        const uint32_t hSw  = (fHSE > fHSS) ? (fHSE - fHSS) : 32u;
+        const uint32_t vSo  = (fVSS > vAct) ? (fVSS - vAct) : 3u;
+        const uint32_t vSw  = (fVSE > fVSS) ? (fVSE - fVSS) : 6u;
+        uint32_t pclk10k = (uint32_t)(fPclk / 10000ull);
+        if (!pclk10k) pclk10k = (uint32_t)(((uint64_t)(hAct + hBlk) * (vAct + vBlk) * 60ull) / 10000ull);
+        if (pclk10k > 0xFFFFu) pclk10k = 0xFFFFu;
+        UInt8 *d = edid + 54;
+        d[0] = (UInt8)(pclk10k & 0xFFu); d[1] = (UInt8)((pclk10k >> 8) & 0xFFu);
+        d[2] = (UInt8)(hAct & 0xFFu); d[3] = (UInt8)(hBlk & 0xFFu);
+        d[4] = (UInt8)(((hAct >> 4) & 0xF0u) | ((hBlk >> 8) & 0x0Fu));
+        d[5] = (UInt8)(vAct & 0xFFu); d[6] = (UInt8)(vBlk & 0xFFu);
+        d[7] = (UInt8)(((vAct >> 4) & 0xF0u) | ((vBlk >> 8) & 0x0Fu));
+        d[8] = (UInt8)(hSo & 0xFFu); d[9] = (UInt8)(hSw & 0xFFu);
+        d[10] = (UInt8)(((vSo & 0x0Fu) << 4) | (vSw & 0x0Fu));
+        d[11] = (UInt8)((((hSo >> 8) & 3u) << 6) | (((hSw >> 8) & 3u) << 4) | (((vSo >> 4) & 3u) << 2) | ((vSw >> 4) & 3u));
+        d[12] = (UInt8)(286 & 0xFF); d[13] = (UInt8)(179 & 0xFF);
+        d[14] = (UInt8)(((286 >> 4) & 0xF0) | ((179 >> 8) & 0x0F));
+        d[17] = 0x18; // digital separate sync
+        // Monitor Name Descriptor (bytes 72..89)
+        static const char kName[13] = "Built-in eDP";
+        edid[75] = 0xFC;
+        memcpy(edid + 77, kName, 12); edid[89] = 0x0A;
+        // Checksum
+        uint32_t sum = 0;
+        for (int i = 0; i < 127; i++) sum += edid[i];
+        edid[127] = (UInt8)((256u - (sum & 0xFFu)) & 0xFFu);
+    }
     bool hasDDCConnect(IOIndex connectIndex) override {
         if (connectIndex != 0) return false;
-        return fIsHdmi && gIfbHdmiLive && gIfbHdmiEdidBlocks > 0;
+        if (fIsHdmi) return gIfbHdmiLive && gIfbHdmiEdidBlocks > 0;
+        return fWidth > 0 && fHeight > 0;
     }
     IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options, UInt8 *data, IOByteCount *length) override {
         (void)blockType; (void)options;
         if (connectIndex != 0 || !data || !length) return kIOReturnBadArgument;
-        if (!fIsHdmi || !gIfbHdmiLive || gIfbHdmiEdidBlocks == 0) return kIOReturnUnsupported;
-        if (blockNumber < 1 || blockNumber > gIfbHdmiEdidBlocks) return kIOReturnBadArgument;
+        if (fIsHdmi) {
+            if (!gIfbHdmiLive || gIfbHdmiEdidBlocks == 0) return kIOReturnUnsupported;
+            if (blockNumber < 1 || blockNumber > gIfbHdmiEdidBlocks) return kIOReturnBadArgument;
+            const IOByteCount copyLen = (*length < 128u) ? *length : 128u;
+            memcpy(data, gIfbHdmiEdid + (blockNumber - 1u) * 128u, copyLen);
+            *length = copyLen;
+            return kIOReturnSuccess;
+        }
+        if (blockNumber != 1 || fWidth == 0 || fHeight == 0) return kIOReturnBadArgument;
+        UInt8 edid[128];
+        buildEdpEdid(edid);
         const IOByteCount copyLen = (*length < 128u) ? *length : 128u;
-        memcpy(data, gIfbHdmiEdid + (blockNumber - 1u) * 128u, copyLen);
+        memcpy(data, edid, copyLen);
         *length = copyLen;
         return kIOReturnSuccess;
     }
@@ -1479,14 +1540,15 @@ IOReturn NMIntelFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplay
     if ((mode != 1 && !(mode == 2 && hasHiDpiMode())) || !info) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0;
+    const bool hidpiDef = hasHiDpiMode() && PE_parse_boot_argn("ifb_hidpi", nullptr, 0);
     if (mode == 2) {
         info->nominalWidth  = fWidth / 2u;
         info->nominalHeight = fHeight / 2u;
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeStretchedFlag;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (hidpiDef ? kDisplayModeDefaultFlag : 0u);
     } else {
         info->nominalWidth  = fWidth;
         info->nominalHeight = fHeight;
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeNativeFlag | (hidpiDef ? 0u : kDisplayModeDefaultFlag);
     }
     info->refreshRate = fRefresh16;
     return kIOReturnSuccess;
@@ -1935,6 +1997,13 @@ int NMIntelFB::ramSet(int mode)
         fRamGgtt[1] = (uint32_t)((fSurf + (unsigned long long)fRamCount * 4096 + 0x1FFFFF) & ~0x1FFFFFull);
         fRamGgtt[2] = (uint32_t)((fRamGgtt[1] + (unsigned long long)fRamCount * 4096 + 0x1FFFFF) & ~0x1FFFFFull);
         fSurfLow = rd(PLANE_SURF(fPipe)) & 0xFFFu;
+    }
+    if (mode == 3 && !PE_parse_boot_argn("ifb_ram3_force", nullptr, 0)) {
+        const unsigned long long end2 = (unsigned long long)fRamGgtt[2] + (unsigned long long)fRamCount * 4096ull;
+        if (end2 > 0x2000000ull) {
+            IFBLOG("ram scanout: capping mode 3 -> 2 (slot 2 end 0x%llx exceeds 32 MiB GGTT; pass ifb_ram3_force=1 to override)", end2);
+            mode = 2;
+        }
     }
     while (fRamMode > mode) {
         if (fRamMode == 3) {
