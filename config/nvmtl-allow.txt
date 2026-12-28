@@ -19,12 +19,24 @@
 -photoanalysisd
 -mediaanalysisd
 -/Applications/Antigravity.app/
+# Exclude heavy 2D chat/IM/input apps from 2 GB MX350 VRAM & 256 MB BAR1 (keep GPU for WindowServer, browsers, Maps, 3D/video)
+-/Applications/QQ.app/
+-/Applications/WeChat.app/
+-/Applications/企业微信.app/
+-/Library/Input Methods/WeType.app/
+-QQEXDOC
+-QQEXDOC Helper
+-QQEXDOC Helper (Renderer)
+-WeChatAppEx
+-WeChatAppEx Helper
+-WeChatAppEx Helper (GPU)
+-WeType
+-AEMonitor
 
 # 2) Verified core macOS system processes & CLI test tools
 WindowServer
 Dock
 SystemUIServer
-AEMonitor
 Safari
 com.apple.WebKit.GPU
 Terminal
