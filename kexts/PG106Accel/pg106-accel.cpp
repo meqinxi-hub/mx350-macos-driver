@@ -170,7 +170,8 @@ struct PgaRowHash {
 static PgaRowHash gPgaRowHashMain;
 
 static const unsigned kPgaStamps = 4096;        // 16 KB of 32-bit stamps, NVAccel's size
-static const unsigned kPgaReadyPollMs = 2000;   // chosen: a Metal app started during bring-up waits at most this long
+static const unsigned kPgaReadyPollMs = 2000;   // steady-state stats / post-pair tick
+static const unsigned kPgaPrePairPollMs = 100;  // 0.3.3: fast 100 ms pre-pair poll to catch NMIntelFBAGDCUp before first WindowServer
 static const unsigned kPgaCopyWaitUs = 100000;  // a copy that has not landed in 100 ms: the GPU is stuck, drop the frame
 static const unsigned kPgaSrcSlots = 8;
 static const uint64_t kPgaPlaceholderTop = 0x1000000000ull;   // 64 GiB: the base of PG106's first VA window         // IOSurfaces kept mapped into the accelerator VM (WindowServer cycles a few)
@@ -659,6 +660,7 @@ public:
     bool fOffered = false;                 // MetalPluginName is set (readiness seen once for this fPG106)
     bool fReady = false;                   // readiness seen once
     uint64_t fReadyAtUs = 0;
+    uint64_t fPollTicks = 0;               // 0.3.3: evaluateReady() invocation counter for diagnostics
     bool fWaitLogged = false;
     unsigned fUcLogged = 0;
     // boot-args
@@ -2374,12 +2376,29 @@ void PG106Accel::evaluateReady()
         } else setState("waiting for PG106FB");
     }
     publishStats();
-    // display mode keeps the 2 s tick (pairing retries, PG106's caps as they come up, stats); headless stops once the
-    // kernel interface and its copy channel are attached
+    // 0.3.3: expose poll tick counter & candidate/AGDC state for live diagnostics, and poll at 100 ms until paired
+    // so PG106Accel catches NMIntelFBAGDCUp immediately and beats WindowServer's first CGXMappedDisplayStart.
     IOLockLock(fLock);
+    const uint64_t ticks = ++fPollTicks;
+    const bool pairedNow = (fFB[0] != nullptr || fFB[1] != nullptr);
+    const bool c0 = (fFBCand[0] != nullptr), fb0 = (fFB[0] != nullptr), dec0 = fFBDecided[0];
+    const bool c1 = (fFBCand[1] != nullptr), fb1 = (fFB[1] != nullptr), dec1 = fFBDecided[1];
+    IOService *cand0Ref = fFBCand[0]; if (cand0Ref) cand0Ref->retain();
+    const bool offNow = fOffered;
     const bool more = fModeDisplay || !fOffered || !fKifOK || !fChan;
     IOLockUnlock(fLock);
-    if (fPoll && more) fPoll->setTimeoutMS(kPgaReadyPollMs);
+    const bool agdc0 = cand0Ref && (cand0Ref->getProperty("NMIntelFBAGDCUp") == kOSBooleanTrue);
+    if (cand0Ref) cand0Ref->release();
+    setProperty("PG106AccelPollTicks", (unsigned long long)ticks, 64);
+    {
+        char ps[160];
+        snprintf(ps, sizeof ps, "ticks=%llu ready=%d offered=%d c0=%d fb0=%d dec0=%d agdc0=%d c1=%d fb1=%d dec1=%d",
+                 (unsigned long long)ticks, latched ? 1 : 0, offNow ? 1 : 0,
+                 c0 ? 1 : 0, fb0 ? 1 : 0, dec0 ? 1 : 0, agdc0 ? 1 : 0,
+                 c1 ? 1 : 0, fb1 ? 1 : 0, dec1 ? 1 : 0);
+        setProperty("PG106AccelPollState", ps);
+    }
+    if (fPoll && more) fPoll->setTimeoutMS((fModeDisplay && !pairedNow) ? kPgaPrePairPollMs : kPgaReadyPollMs);
 }
 
 void PG106Accel::offerMetal(const char *why)
@@ -2469,6 +2488,8 @@ bool PG106Accel::start(IOService *provider)
     if (!fPollLoop || !fPoll || fPollLoop->addEventSource(fPoll) != kIOReturnSuccess) {
         PGA_LOG("start: no readiness poll (out of memory)");
         if (fPoll) { fPoll->release(); fPoll = nullptr; }
+    } else {
+        fPoll->enable();
     }
     if (fModeDisplay) {
         IOTimerEventSource::Action actions[kPgaMaxHeads] = { &pgaWorkerRun0, &pgaWorkerRun1 };
@@ -2509,6 +2530,8 @@ bool PG106Accel::start(IOService *provider)
         fPubNote = addMatchingNotification(gIOPublishNotification, m, &PG106Accel::pg106Published, this, nullptr, 0);
         m->release();
     }
+    // 0.3.3: guarantee the poll workloop is armed immediately even if early notifications raced
+    if (fPoll && fModeDisplay) fPoll->setTimeoutMS(kPgaPrePairPollMs);
     PGA_LOG("up on %s %04x:%04x, %s; %s", fPCI->getName(), fPCI->configRead16(0x00), fPCI->configRead16(0x02),
             fModeDisplay ? "display-attached mode (HDMI via PG106FB) + render offload" : "headless (pg106accel_display=0)",
             getProperty("MetalPluginName") ? "Metal offered" : "Metal not offered yet (waiting for PG106 / PG106Ready)");
