@@ -140,7 +140,8 @@ int main(int argc, char **argv) {
     }
 
     const uint32_t kGpc2Tier[5]  = { 810000, 1594687, 2200000, 2600000, 2936000 };
-    const uint32_t kVcoreTier[5] = { 750000, 800000,  875000,  975000,  1025000 };
+    // Stay strictly on or above VBIOS-safe 800 mV floor (750 mV undervolt caused GP107M brownout / WS DeviceLost)
+    const uint32_t kVcoreTier[5] = { 800000, 800000,  900000,  975000,  1025000 };
     int curTier = -1;
     uint64_t out[4] = {0};
 
