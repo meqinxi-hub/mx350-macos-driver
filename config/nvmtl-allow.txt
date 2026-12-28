@@ -19,7 +19,8 @@
 -photoanalysisd
 -mediaanalysisd
 -/Applications/Antigravity.app/
-# Exclude heavy 2D chat/IM/input apps from 2 GB MX350 VRAM & 256 MB BAR1 (keep GPU for WindowServer, browsers, Maps, 3D/video)
+# Exclude heavy 2D chat/IM/input apps from 2 GB MX350 VRAM & 256 MB BAR1 (keep GPU for WindowServer, Safari, Maps, 3D/video)
+-/Applications/Google Chrome.app/
 -/Applications/QQ.app/
 -/Applications/WeChat.app/
 -/Applications/企业微信.app/
