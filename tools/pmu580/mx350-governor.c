@@ -95,6 +95,65 @@ static uint32_t read_temp_c(io_service_t gpu) {
     return (uint32_t)t;
 }
 
+static bool read_prop_str(io_service_t svc, CFStringRef key, char *buf, size_t len) {
+    buf[0] = 0;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+    if (!prop) return false;
+    bool ok = false;
+    if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+        ok = CFStringGetCString((CFStringRef)prop, buf, (CFIndex)len, kCFStringEncodingUTF8) && buf[0] != 0;
+    }
+    CFRelease(prop);
+    return ok;
+}
+
+static uint64_t read_prop_u64(io_service_t svc, CFStringRef key, uint64_t defv) {
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+    uint64_t v = defv;
+    if (prop) {
+        if (!cf_num_u64(prop, &v)) v = defv;
+        CFRelease(prop);
+    }
+    return v;
+}
+
+static void check_gpu_fault_blackbox(io_service_t gpu, int curTier) {
+    static uint64_t lastFaultCnt = 0;
+    static char lastErr[400] = "";
+    char errStr[400] = "";
+    uint64_t fcnt = read_prop_u64(gpu, CFSTR("PS-nv-fault-count"), 0);
+    bool hasErr = read_prop_str(gpu, CFSTR("PS-nv-errors"), errStr, sizeof(errStr));
+    if (fcnt == lastFaultCnt && (!hasErr || strcmp(errStr, lastErr) == 0)) return;
+    lastFaultCnt = fcnt;
+    if (hasErr) snprintf(lastErr, sizeof(lastErr), "%s", errStr);
+    char resStr[128] = "";
+    read_prop_str(gpu, CFSTR("PS-nv-result"), resStr, sizeof(resStr));
+    uint64_t fctx = read_prop_u64(gpu, CFSTR("PS-nv-fault-ctx"), 0);
+    uint64_t fch  = read_prop_u64(gpu, CFSTR("PS-nv-fault-chid"), 0);
+    uint64_t vram = read_prop_u64(gpu, CFSTR("PS-nv-vram-used-mb"), 0);
+    uint64_t vuv  = read_prop_u64(gpu, CFSTR("PS-vcore-uv"), 0);
+    uint64_t tc   = read_prop_u64(gpu, CFSTR("PS-temp-c"), 0);
+    time_t nowt = time(NULL);
+    struct tm tmnow;
+    localtime_r(&nowt, &tmnow);
+    char ts[32];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmnow);
+    printf("mx350-governor: [FAULT-BLACKBOX %s] count=%llu ctx=%llu chid=%llu tier=%d vcore=%lluuV T=%lluC vram=%lluMB result=\"%s\" errors=\"%s\"\n",
+           ts, (unsigned long long)fcnt, (unsigned long long)fctx, (unsigned long long)fch, curTier,
+           (unsigned long long)vuv, (unsigned long long)tc, (unsigned long long)vram, resStr, errStr);
+    fflush(stdout);
+    fsync(STDOUT_FILENO);
+    FILE *ff = fopen("/var/log/mx350-fault.log", "a");
+    if (ff) {
+        fprintf(ff, "[%s] count=%llu ctx=%llu chid=%llu tier=%d vcore=%lluuV T=%lluC vram=%lluMB result=\"%s\" errors=\"%s\"\n",
+                ts, (unsigned long long)fcnt, (unsigned long long)fctx, (unsigned long long)fch, curTier,
+                (unsigned long long)vuv, (unsigned long long)tc, (unsigned long long)vram, resStr, errStr);
+        fflush(ff);
+        fsync(fileno(ff));
+        fclose(ff);
+    }
+}
+
 static bool read_live_flips(uint64_t *out) {
     int64_t v = 0;
     size_t sz = sizeof(v);
@@ -161,6 +220,7 @@ int main(int argc, char **argv) {
     while (!g_stop && !kill_switch_active()) {
         usleep(200000); // 200 ms poll for instant drag/animation boost via live debug.nmintelfb_flips
         if (g_stop || kill_switch_active()) break;
+        check_gpu_fault_blackbox(gpu, curTier);
 
         // Detect S3 sleep/wake via MONOTONIC_RAW vs UPTIME_RAW divergence (>= 2s sleep gap)
         uint64_t curMonoSec = now_ns() / 1000000000ull, curUpSec = uptime_sec();
@@ -402,6 +462,7 @@ int main(int argc, char **argv) {
                     preVoltOk = false;
                 } else {
                     curVcoreUv = (uint32_t)vOut[2];
+                    usleep(2000); // 2 ms Vcore rail settle guard before raising GPC2CLK
                 }
             }
             if (!preVoltOk) continue;
