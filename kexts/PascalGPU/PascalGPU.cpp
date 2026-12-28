@@ -4740,6 +4740,21 @@ void PascalGPU::nvFail(const char *why) {
     putK("nv", "fault-ctx", faultCid);
     putK("nv", "fault-chid", faultChid);
     putK("nv", "fault-count", fNvFaultCount);
+    // Unconditional failure-time PGRAPH/FE/PBDMA trap snapshot before chanStop()
+    {
+        const uint32_t r100 = rd32(0x400100u), r700 = rd32(0x400700u), r704 = rd32(0x400704u);
+        const uint32_t r708 = rd32(0x400708u), r70c = rd32(0x40070cu);
+        const uint32_t subc = (r704 >> 16) & 7u, mthd = r704 & 0x3ffcu;
+        const uint32_t cls  = rd32(0x404200u + subc * 4u);
+        const uint32_t obj0 = rd32(0x404200u), obj1 = rd32(0x404204u);
+        const uint32_t pb0  = rd32(NV_PPBDMA_INTR), pbm0 = rd32(0x0400c0u), pbd0 = rd32(0x0400c4u);
+        char tr[256];
+        snprintf(tr, sizeof tr,
+                 "400100=%08x 400700=%08x 400704=%08x 400708=%08x 40070c=%08x subc=%u mthd=0x%04x cls=0x%04x obj0=0x%04x obj1=0x%04x pb0=%08x pbm0=%08x pbd0=%08x",
+                 r100, r700, r704, r708, r70c, subc, mthd, cls & 0xffffu, obj0 & 0xffffu, obj1 & 0xffffu, pb0, pbm0, pbd0);
+        strK("nv", "fail-trap", tr);
+        PSLOG("nv-trap: %s", tr);
+    }
     bool st = chanStop();
     strK("nv", "stopped", st ? "Yes" : "No");
     fSession = 2; fCodeValid = false;
