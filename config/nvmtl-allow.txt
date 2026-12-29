@@ -14,7 +14,6 @@
 -NotificationCenter
 -Spotlight
 -QuickLookUIService
--iconservicesagent
 -universalaccessd
 -photoanalysisd
 -mediaanalysisd
@@ -48,6 +47,7 @@ QuickTime Player
 System Settings
 System Information
 AboutExtension
+iconservicesagent
 replayd
 screencaptureui
 WallpaperAgent
