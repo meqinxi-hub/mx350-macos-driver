@@ -1,0 +1,3369 @@
+diff -ruN a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build	2026-12-15 14:26:38
++++ b/src/nouveau/compiler/meson.build	2027-01-03 00:17:48
+@@ -62,6 +62,7 @@
+     # provided through compiler::bindings::*
+     '--blocklist-type', 'glsl_.*',
+     '--blocklist-type', 'pipe_format.*',
++    '--blocklist-type', 'gl_frag_depth_layout',
+     '--no-prepend-enum-name',
+     '--with-derive-default',
+   ],
+diff -ruN a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs	2026-12-15 14:26:38
++++ b/src/nouveau/compiler/nak/api.rs	2027-01-03 00:17:48
+@@ -317,7 +317,9 @@
+                             post_depth_coverage: fs_info.post_depth_coverage,
+                             uses_sample_shading: fs_info.uses_sample_shading,
+                             early_fragment_tests: fs_info.early_fragment_tests,
+-                            _pad: [0; 135],
++                            z_min_bounded: fs_info.z_min_bounded,
++                            z_max_bounded: fs_info.z_max_bounded,
++                            _pad: [0; 133],
+                         },
+                     }
+                 }
+@@ -576,6 +578,10 @@
+         pass!(s, opt_lop);
+         pass!(s, opt_copy_prop);
+         pass!(s, opt_dce);
++        if nak.sm >= 50 && nak.sm < 70 && std::env::var_os("NVMTL_NAK_NO_LEA").is_none() {
++            pass!(s, opt_lea);
++            pass!(s, opt_dce);
++        }
+         pass!(s, opt_out);
+         pass!(s, legalize);
+         pass!(s, opt_dce);
+@@ -594,6 +600,11 @@
+             pass!(s, opt_jump_thread);
+         } else {
+             pass!(s, opt_crs);
++            // NVMTL: thread trivial branch-only blocks on SM50-69 too (the pass
++            // is now CRS-target aware). NVMTL_NAK_NO_JUMPTHREAD=1 disables it.
++            if std::env::var_os("NVMTL_NAK_NO_JUMPTHREAD").is_none() {
++                pass!(s, opt_jump_thread);
++            }
+         }
+ 
+         s.remove_annotations();
+diff -ruN a/src/nouveau/compiler/nak/builder.rs b/src/nouveau/compiler/nak/builder.rs
+--- a/src/nouveau/compiler/nak/builder.rs	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak/builder.rs	2027-01-03 00:17:48
+@@ -3,6 +3,18 @@
+ 
+ use crate::ir::*;
+ 
++/// NVMTL: on SM50-69 XMAD has a 16-bit immediate form for src1 (opcode 0x3600);
++/// keep small constants out of GPRs and let single-sided constant multiplies use
++/// a two-XMAD sequence (nv50_ir LateAlgebraicOpt). NVMTL_NAK_NO_XMADIMM=1 restores
++/// the register-only encoding for A/B.
++pub(crate) fn nak_xmad_imm16_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| match std::env::var_os("NVMTL_NAK_NO_XMADIMM") {
++        Some(v) => v != "1",
++        None => true,
++    })
++}
++
+ pub trait Builder {
+     fn push_instr(&mut self, instr: Instr) -> &mut Instr;
+ 
+@@ -462,7 +474,153 @@
+         dst
+     }
+ 
++    /// 32-bit multiply-add on Maxwell/Pascal (SM50-SM69): three XMADs, the
++    /// same sequence nv50_ir uses (LateAlgebraicOpt::handleMULMAD). The native
++    /// IMAD/IMUL on these SMs is a slow variable-latency path (~86 cycles).
++    fn xmad_mul_to(&mut self, dst: Dst, x: Src, y: Src, z: Src) {
++        let tmp0 = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: tmp0.into(),
++            srcs: [x.clone(), y.clone(), z],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [false, false],
++        });
++        let tmp1 = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: tmp1.into(),
++            srcs: [x.clone(), y.clone(), 0.into()],
++            psl: false,
++            mrg: true,
++            cmode: 0,
++            h1: [false, true],
++        });
++        self.push_op(OpXmad {
++            dst,
++            srcs: [x, tmp1.into(), tmp0.into()],
++            psl: true,
++            mrg: false,
++            cmode: 4,
++            h1: [true, true],
++        });
++    }
++
++    fn xmad_mul(&mut self, x: Src, y: Src, z: Src) -> SSAValue {
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.xmad_mul_to(dst.into(), x, y, z);
++        dst
++    }
++
++    /// 16x16 multiply-add when both multiplicands are <= 0xffff: the base XMAD
++    /// (low half x low half + 32-bit addend) already is the exact 32-bit result.
++    /// Keep a small constant in src1 so SM50-69 can encode it as a 16-bit immediate.
++    fn xmad_mul_u16(&mut self, x: Src, y: Src, z: Src) -> SSAValue {
++        let is_imm16 = |s: &Src| {
++            matches!(&s.src_ref, SrcRef::Imm32(v) if *v <= 0xffff)
++                && s.is_unmodified()
++        };
++        let (x, y) = if nak_xmad_imm16_enabled() && is_imm16(&x) && !is_imm16(&y) {
++            (y, x)
++        } else {
++            (x, y)
++        };
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: dst.into(),
++            srcs: [x, y, z],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [false, false],
++        });
++        dst
++    }
++
++    /// 32x16 multiply-add when only the second multiplicand is a constant <= 0xffff:
++    /// low16(x)*k + z, then (high16(x)*k << 16) + that (PSL + H1(0)).
++    fn xmad_mul_u16_32(&mut self, x: Src, k: Src, z: Src) -> SSAValue {
++        let tmp = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: tmp.into(),
++            srcs: [x.clone(), k.clone(), z],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [false, false],
++        });
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: dst.into(),
++            srcs: [x, k, tmp.into()],
++            psl: true,
++            mrg: false,
++            cmode: 0,
++            h1: [true, false],
++        });
++        dst
++    }
++
++    /// High 32 bits of an unsigned 32x32 multiply on Maxwell/Pascal (SM50-SM69).
++    /// The native IMUL.HI is the same slow variable-latency path as IMAD, so build
++    /// it from four half-selected XMADs (xl*yl, xl*yh, xh*yl, xh*yh) and full-rate
++    /// ALU shifts/adds:
++    ///   high = xh*yh + ((xl*yh) >> 16) + (xh*yl >> 16)
++    ///              + (((xl*yh) & 0xffff) + ((xh*yl) & 0xffff) + ((xl*yl) >> 16)) >> 16
++    fn xmad_umul_high(&mut self, x: Src, y: Src) -> SSAValue {
++        let u = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: u.into(),
++            srcs: [x.clone(), y.clone(), 0.into()],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [false, false],
++        });
++        let v1 = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: v1.into(),
++            srcs: [x.clone(), y.clone(), 0.into()],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [false, true],
++        });
++        let v2 = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: v2.into(),
++            srcs: [x.clone(), y.clone(), 0.into()],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [true, false],
++        });
++        let u_hi = self.shr(u.into(), 16u32.into(), false);
++        let v1_lo = self.lop2(LogicOp2::And, v1.into(), 0xffffu32.into());
++        let v2_lo = self.lop2(LogicOp2::And, v2.into(), 0xffffu32.into());
++        let lo_sum = self.iadd(v1_lo.into(), v2_lo.into(), 0.into());
++        let lo_sum = self.iadd(lo_sum.into(), u_hi.into(), 0.into());
++        let carry = self.shr(lo_sum.into(), 16u32.into(), false);
++        let v1_hi = self.shr(v1.into(), 16u32.into(), false);
++        let v2_hi = self.shr(v2.into(), 16u32.into(), false);
++        let hi_sum = self.iadd(v1_hi.into(), v2_hi.into(), 0.into());
++        let hi_sum = self.iadd(hi_sum.into(), carry.into(), 0.into());
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpXmad {
++            dst: dst.into(),
++            srcs: [x, y, hi_sum.into()],
++            psl: false,
++            mrg: false,
++            cmode: 0,
++            h1: [true, true],
++        });
++        dst
++    }
++
+     fn imul(&mut self, x: Src, y: Src) -> SSAValue {
++        if self.sm() >= 50 && self.sm() < 70 {
++            return self.xmad_mul(x, y, 0.into());
++        }
+         let dst = self.alloc_ssa(RegFile::GPR);
+         if self.sm() >= 70 {
+             self.push_op(OpIMad {
+@@ -488,6 +646,16 @@
+                 dst: dst.clone().into(),
+                 srcs: [x, y, 0.into()],
+                 signed,
++            });
++        } else if self.sm() >= 50 {
++            // The low word is the same modulo 2^32 for signed and unsigned;
++            // get it from XMAD and keep the high word on IMUL.
++            self.xmad_mul_to(dst[0].into(), x.clone(), y.clone(), 0.into());
++            self.push_op(OpIMul {
++                dst: dst[1].into(),
++                srcs: [x, y],
++                signed: [signed; 2],
++                high: true,
+             });
+         } else {
+             self.push_op(OpIMul {
+diff -ruN a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs	2026-12-15 14:26:42
++++ b/src/nouveau/compiler/nak/from_nir.rs	2027-01-03 00:17:48
+@@ -21,6 +21,114 @@
+ 
+ use compiler::bindings::shader_info__bindgen_ty_1__bindgen_ty_5 as shader_info_tess;
+ 
++/* NVMTL: on SM50-69 structured control flow lowers to the legacy reconvergence stack
++ * (PCNT/PBK/SSY + CONT/BRK/SYNC). A branch whose predicate is uniform across all lanes
++ * never diverges, so an `if` or `loop` whose condition NIR proves non-divergent can be a
++ * plain BRA with no stack traffic, and a loop with no divergent break/continue needs no
++ * PCNT/PBK either. Only compute/kernel shaders are changed; graphics keeps the old path.
++ * NVMTL_NAK_NO_CRS_ELIDE=1 restores the old codegen for A/B. */
++fn nak_crs_elide_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| match std::env::var_os("NVMTL_NAK_NO_CRS_ELIDE") {
++        Some(v) => v != "1",
++        None => true,
++    })
++}
++
++/* NVMTL: on SM50-69, lower umul_high to a sequence of four half-selected XMADs
++ * and full-rate ALU ops instead of the slow native IMUL.HI (~86-cycle path).
++ * NVMTL_NAK_NO_MULHI=1 restores the old codegen for A/B. */
++fn nak_mulhi_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| match std::env::var_os("NVMTL_NAK_NO_MULHI") {
++        Some(v) => v != "1",
++        None => true,
++    })
++}
++
++/* NVMTL: on SM50-69 a single XMAD computes an unsigned 16x16 product plus a 32-bit
++ * addend. When both multiplicands of imul/imad are provably <= 0xffff, replace the
++ * three-XMAD full 32-bit sequence with that one XMAD. Proven facts: small constants,
++ * zero-extensions from 8/16-bit (u2u32 of an 8/16-bit def: RGBA8 unpack channels),
++ * extract_u8/u16, iand with a <=0xffff mask and logical right shift by 16..31.
++ * NVMTL_NAK_NO_MULU16=1 restores the old codegen for A/B. */
++fn nak_mulu16_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| match std::env::var_os("NVMTL_NAK_NO_MULU16") {
++        Some(v) => v != "1",
++        None => true,
++    })
++}
++
++fn nak_nir_def_fits_u16(def: &nir_def) -> bool {
++    if def.bit_size <= 16 {
++        return true;
++    }
++    if def.bit_size != 32 || def.num_components != 1 {
++        return false;
++    }
++    let Some(alu) = def.parent_instr().as_alu() else {
++        return false;
++    };
++    match alu.op {
++        nir_op_u2u32 => alu.get_src(0).bit_size() <= 16,
++        nir_op_extract_u8 | nir_op_extract_u16 => true,
++        nir_op_iand => {
++            alu.get_src(0).comp_as_uint(0).is_some_and(|v| v <= 0xffff)
++                || alu.get_src(1)
++                    .comp_as_uint(0)
++                    .is_some_and(|v| v <= 0xffff)
++        }
++        nir_op_ushr => alu
++            .get_src(1)
++            .comp_as_uint(0)
++            .is_some_and(|v| (16..32).contains(&v)),
++        _ => false,
++    }
++}
++
++fn nak_nir_mul_src_fits_u16(src: &nir_alu_src) -> bool {
++    if let Some(v) = src.comp_as_uint(0) {
++        return v <= 0xffff;
++    }
++    let Some(def) = (unsafe { src.src.ssa.as_ref() }) else {
++        return false;
++    };
++    nak_nir_def_fits_u16(def)
++}
++
++fn nak_nir_mul_fits_u16(alu: &nir_alu_instr) -> bool {
++    alu.def.bit_size() == 32
++        && alu.def.num_components == 1
++        && nak_nir_mul_src_fits_u16(alu.get_src(0))
++        && nak_nir_mul_src_fits_u16(alu.get_src(1))
++}
++
++/* NVMTL: one multiplicand is a constant <= 0xffff and the other is not constant;
++ * SM50-69 uses the two-XMAD high-half sequence with the constant in an XMAD immediate. */
++fn nak_nir_mul_const_u16(alu: &nir_alu_instr) -> Option<usize> {
++    if nak_nir_mul_fits_u16(alu) {
++        return None;
++    }
++    let s0 = alu.get_src(0).comp_as_uint(0);
++    let s1 = alu.get_src(1).comp_as_uint(0);
++    match (s0, s1) {
++        (Some(v), None) if v <= 0xffff => Some(0),
++        (None, Some(v)) if v <= 0xffff => Some(1),
++        _ => None,
++    }
++}
++
++fn nak_if_condition_uniform(ni: &nir_if) -> bool {
++    let src = &ni.condition as *const nir_src as *mut nir_src;
++    !unsafe { nir_src_is_divergent(src) }
++}
++
++fn nak_loop_control_uniform(nl: &nir_loop) -> bool {
++    let lp = nl as *const nir_loop as *mut nir_loop;
++    !unsafe { nir_loop_is_divergent(lp) }
++}
++
+ fn init_info_from_nir(
+     nak: &nak_compiler,
+     nir: &nir_shader,
+@@ -74,12 +182,20 @@
+             }),
+             MESA_SHADER_FRAGMENT => {
+                 let info_fs = unsafe { &nir.info.__bindgen_anon_1.fs };
++                let (z_min_bounded, z_max_bounded) =
++                    match info_fs.depth_layout() {
++                        FRAG_DEPTH_LAYOUT_GREATER => (true, false),
++                        FRAG_DEPTH_LAYOUT_LESS => (false, true),
++                        _ => (false, false),
++                    };
+                 ShaderStageInfo::Fragment(FragmentShaderInfo {
+                     uses_kill: false,
+                     reads_interlock_ticket: false,
+                     post_depth_coverage: info_fs.post_depth_coverage(),
+                     early_fragment_tests: info_fs.early_fragment_tests(),
+                     uses_sample_shading: info_fs.uses_sample_shading(),
++                    z_min_bounded,
++                    z_max_bounded,
+                 })
+             }
+             MESA_SHADER_GEOMETRY => {
+@@ -467,6 +583,23 @@
+         None
+     }
+ 
++    fn crs_elide(&self) -> bool {
++        self.sm.sm() < 70
++            && matches!(
++                self.nir.info.stage(),
++                MESA_SHADER_COMPUTE | MESA_SHADER_KERNEL
++            )
++            && nak_crs_elide_enabled()
++    }
++
++    fn if_needs_crs(&self, ni: &nir_if) -> bool {
++        !self.crs_elide() || !nak_if_condition_uniform(ni)
++    }
++
++    fn loop_needs_crs(&self, nl: &nir_loop) -> bool {
++        !self.crs_elide() || !nak_loop_control_uniform(nl)
++    }
++
+     fn get_ssa(&mut self, ssa: &nir_def) -> &[SSAValue] {
+         self.ssa_map.get(&ssa.index).unwrap()
+     }
+@@ -1545,13 +1678,36 @@
+             }
+             nir_op_imad => {
+                 assert!(alu.def.bit_size() == 32);
+-                let dst = b.alloc_ssa(RegFile::GPR);
+-                b.push_op(OpIMad {
+-                    dst: dst.into(),
+-                    srcs: [srcs(0), srcs(1), srcs(2)],
+-                    signed: false,
+-                });
+-                dst.into()
++                if self.sm.sm() >= 50 && self.sm.sm() < 70 {
++                    let swap = alu.get_src(0).comp_as_uint(0).is_some()
++                        && alu.get_src(1).comp_as_uint(0).is_none();
++                    if nak_mulu16_enabled() && nak_nir_mul_fits_u16(alu) {
++                        if swap {
++                            b.xmad_mul_u16(srcs(1), srcs(0), srcs(2)).into()
++                        } else {
++                            b.xmad_mul_u16(srcs(0), srcs(1), srcs(2)).into()
++                        }
++                    } else if nak_mulu16_enabled()
++                        && crate::builder::nak_xmad_imm16_enabled()
++                        && nak_nir_mul_const_u16(alu).is_some()
++                    {
++                        if swap {
++                            b.xmad_mul_u16_32(srcs(1), srcs(0), srcs(2)).into()
++                        } else {
++                            b.xmad_mul_u16_32(srcs(0), srcs(1), srcs(2)).into()
++                        }
++                    } else {
++                        b.xmad_mul(srcs(0), srcs(1), srcs(2)).into()
++                    }
++                } else {
++                    let dst = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpIMad {
++                        dst: dst.into(),
++                        srcs: [srcs(0), srcs(1), srcs(2)],
++                        signed: false,
++                    });
++                    dst.into()
++                }
+             }
+             nir_op_imax | nir_op_imin | nir_op_umax | nir_op_umin => {
+                 let (tp, min) = match alu.op {
+@@ -1566,16 +1722,46 @@
+             }
+             nir_op_imul => {
+                 assert!(alu.def.bit_size() == 32);
+-                b.imul(srcs(0), srcs(1)).into()
++                if self.sm.sm() >= 50 && self.sm.sm() < 70 && nak_mulu16_enabled() {
++                    let swap = alu.get_src(0).comp_as_uint(0).is_some()
++                        && alu.get_src(1).comp_as_uint(0).is_none();
++                    if nak_nir_mul_fits_u16(alu) {
++                        if swap {
++                            b.xmad_mul_u16(srcs(1), srcs(0), 0.into()).into()
++                        } else {
++                            b.xmad_mul_u16(srcs(0), srcs(1), 0.into()).into()
++                        }
++                    } else if crate::builder::nak_xmad_imm16_enabled()
++                        && nak_nir_mul_const_u16(alu).is_some()
++                    {
++                        if swap {
++                            b.xmad_mul_u16_32(srcs(1), srcs(0), 0.into()).into()
++                        } else {
++                            b.xmad_mul_u16_32(srcs(0), srcs(1), 0.into()).into()
++                        }
++                    } else {
++                        b.imul(srcs(0), srcs(1)).into()
++                    }
++                } else {
++                    b.imul(srcs(0), srcs(1)).into()
++                }
+             }
+             nir_op_imul_2x32_64 | nir_op_umul_2x32_64 => {
+                 let signed = alu.op == nir_op_imul_2x32_64;
+                 b.imul_2x32_64(srcs(0), srcs(1), signed)
+             }
+             nir_op_imul_high | nir_op_umul_high => {
+-                let signed = alu.op == nir_op_imul_high;
+-                let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
+-                dst64[1].into()
++                if alu.op == nir_op_umul_high
++                    && self.sm.sm() >= 50
++                    && self.sm.sm() < 70
++                    && nak_mulhi_enabled()
++                {
++                    b.xmad_umul_high(srcs(0), srcs(1)).into()
++                } else {
++                    let signed = alu.op == nir_op_imul_high;
++                    let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
++                    dst64[1].into()
++                }
+             }
+             nir_op_ine => {
+                 if alu.get_src(0).bit_size() == 1 {
+@@ -3389,19 +3575,45 @@
+                 };
+                 let addr = self.get_src(&srcs[0]);
+                 let uaddr = self.get_src(&srcs[1]);
+-                let pred = self.get_src(&srcs[2]);
+-                let dst = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
++                // SM50-69 has no load returning zero on a false source predicate:
++                // guard the load with the instruction predicate (no access when
++                // false) and select zero over each destination register.
++                let pred_is_true = srcs[2]
++                    .as_load_const()
++                    .is_some_and(|lc| unsafe { lc.values()[0].b });
++                if self.sm.sm() < 70 && !pred_is_true {
++                    let cond = self.get_ssa(srcs[2].as_def())[0];
++                    let loaded = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
++                    b.predicate(cond.into()).push_op(OpLd {
++                        dst: loaded.clone().into(),
++                        addr: addr,
++                        uniform_addr: uaddr,
++                        pred: true.into(),
++                        offset: intrin.base(),
++                        stride: OffsetStride::X1,
++                        access: access,
++                    });
++                    let mut vals = Vec::with_capacity(loaded.len());
++                    for v in loaded.iter() {
++                        vals.push(b.sel(cond.into(), (*v).into(), Src::ZERO));
++                    }
++                    let dst = SSARef::try_from(vals).unwrap();
++                    self.set_dst(&intrin.def, dst);
++                } else {
++                    let pred = self.get_src(&srcs[2]);
++                    let dst = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
+ 
+-                b.push_op(OpLd {
+-                    dst: dst.clone().into(),
+-                    addr: addr,
+-                    uniform_addr: uaddr,
+-                    pred: pred,
+-                    offset: intrin.base(),
+-                    stride: OffsetStride::X1,
+-                    access: access,
+-                });
+-                self.set_dst(&intrin.def, dst);
++                    b.push_op(OpLd {
++                        dst: dst.clone().into(),
++                        addr: addr,
++                        uniform_addr: uaddr,
++                        pred: pred,
++                        offset: intrin.base(),
++                        stride: OffsetStride::X1,
++                        access: access,
++                    });
++                    self.set_dst(&intrin.def, dst);
++                }
+             }
+             nir_intrinsic_ldtram_nv => {
+                 let ShaderIoInfo::Fragment(io) = &mut self.info.io else {
+@@ -4456,10 +4668,13 @@
+             && nb.cf_node.prev().is_none()
+             && nb.parent().as_loop().is_some()
+         {
+-            b.push_op(OpPCnt {
+-                target: self.get_block_label(nb),
+-            });
+-            self.push_crs(nb, SyncType::Cont);
++            let nl = nb.parent().as_loop().unwrap();
++            if self.loop_needs_crs(nl) {
++                b.push_op(OpPCnt {
++                    target: self.get_block_label(nb),
++                });
++                self.push_crs(nb, SyncType::Cont);
++            }
+         }
+ 
+         let mut goto = None;
+@@ -4514,17 +4729,21 @@
+ 
+         if self.sm.sm() < 70 {
+             if let Some(ni) = nb.following_if() {
+-                let fb = ni.following_block();
+-                b.push_op(OpSSy {
+-                    target: self.get_block_label(fb),
+-                });
+-                self.push_crs(fb, SyncType::Sync);
++                if self.if_needs_crs(ni) {
++                    let fb = ni.following_block();
++                    b.push_op(OpSSy {
++                        target: self.get_block_label(fb),
++                    });
++                    self.push_crs(fb, SyncType::Sync);
++                }
+             } else if let Some(nl) = nb.following_loop() {
+-                let fb = nl.following_block();
+-                b.push_op(OpPBk {
+-                    target: self.get_block_label(fb),
+-                });
+-                self.push_crs(fb, SyncType::Brk);
++                if self.loop_needs_crs(nl) {
++                    let fb = nl.following_block();
++                    b.push_op(OpPBk {
++                        target: self.get_block_label(fb),
++                    });
++                    self.push_crs(fb, SyncType::Brk);
++                }
+             }
+         }
+ 
+@@ -4644,7 +4863,7 @@
+         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_then_list());
+         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_else_list());
+ 
+-        if self.sm.sm() < 70 {
++        if self.sm.sm() < 70 && self.if_needs_crs(ni) {
+             let next_block = ni.cf_node.next().unwrap().as_block().unwrap();
+             self.pop_crs(next_block, SyncType::Sync);
+         }
+@@ -4658,7 +4877,7 @@
+     ) {
+         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
+ 
+-        if self.sm.sm() < 70 {
++        if self.sm.sm() < 70 && self.loop_needs_crs(nl) {
+             let header = nl.iter_body().next().unwrap().as_block().unwrap();
+             self.pop_crs(header, SyncType::Cont);
+             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();
+diff -ruN a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+--- a/src/nouveau/compiler/nak/ir.rs	2026-12-15 14:26:42
++++ b/src/nouveau/compiler/nak/ir.rs	2027-01-03 00:17:48
+@@ -4023,6 +4023,47 @@
+ }
+ impl_display_for_op!(OpIMad);
+ 
++/// Maxwell/Pascal extended multiply-add (XMAD): 16-bit half-selected multiply
++/// plus a 32-bit addend with PSL/MRG/CBCC result modes. A full 32-bit integer
++/// multiply is three XMADs on SM50-SM69; native IMAD/IMUL there are very slow.
++#[repr(C)]
++#[derive(SrcsAsSlice, DstsAsSlice)]
++pub struct OpXmad {
++    #[dst_type(GPR)]
++    pub dst: Dst,
++
++    #[src_type(ALU)]
++    pub srcs: [Src; 3],
++
++    pub psl: bool,
++    pub mrg: bool,
++    pub cmode: u8,
++    pub h1: [bool; 2],
++}
++
++impl DisplayOp for OpXmad {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "xmad")?;
++        if self.psl {
++            write!(f, ".psl")?;
++        }
++        if self.mrg {
++            write!(f, ".mrg")?;
++        }
++        if self.cmode != 0 {
++            write!(f, ".cm{}", self.cmode)?;
++        }
++        if self.h1[0] {
++            write!(f, ".h0")?;
++        }
++        if self.h1[1] {
++            write!(f, ".h1")?;
++        }
++        write!(f, " {} {} {}", self.srcs[0], self.srcs[1], self.srcs[2])
++    }
++}
++impl_display_for_op!(OpXmad);
++
+ /// Only used on SM50
+ #[repr(C)]
+ #[derive(SrcsAsSlice, DstsAsSlice)]
+@@ -4272,7 +4313,16 @@
+         overflow |= o;
+ 
+         f.set_u32_dst(self, &self.dst, dst);
+-        f.set_pred_dst(self, &self.overflow, overflow);
++        let overflow_is_carry = match &self.overflow {
++            Dst::SSA(ssa) => ssa.file() == RegFile::Carry,
++            Dst::Reg(reg) => reg.file() == RegFile::Carry,
++            Dst::None => false,
++        };
++        if overflow_is_carry {
++            f.set_carry_dst(self, &self.overflow, overflow);
++        } else {
++            f.set_pred_dst(self, &self.overflow, overflow);
++        }
+     }
+ }
+ 
+@@ -8159,6 +8209,7 @@
+     IMad(Box<OpIMad>),
+     IMad64(Box<OpIMad64>),
+     IMul(Box<OpIMul>),
++    Xmad(Box<OpXmad>),
+     IMnMx(Box<OpIMnMx>),
+     ISetP(Box<OpISetP>),
+     Lea(Box<OpLea>),
+@@ -8325,6 +8376,7 @@
+             // Integer ALU
+             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
+             Op::IMad(_) | Op::IMul(_) => sm >= 70,
++            Op::Xmad(_) => true,
+             Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -8508,6 +8560,7 @@
+             | Op::PopC(_)
+             | Op::IMad(_)
+             | Op::IMul(_)
++            | Op::Xmad(_)
+             | Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -9082,6 +9135,7 @@
+             | Op::IMad(_)
+             | Op::IMad64(_)
+             | Op::IMul(_)
++            | Op::Xmad(_)
+             | Op::IMnMx(_)
+             | Op::ISetP(_)
+             | Op::Lea(_)
+@@ -9429,6 +9483,8 @@
+     pub post_depth_coverage: bool,
+     pub early_fragment_tests: bool,
+     pub uses_sample_shading: bool,
++    pub z_min_bounded: bool,
++    pub z_max_bounded: bool,
+ }
+ 
+ #[derive(Debug)]
+diff -ruN a/src/nouveau/compiler/nak/legalize.rs b/src/nouveau/compiler/nak/legalize.rs
+--- a/src/nouveau/compiler/nak/legalize.rs	2026-12-15 14:26:38
++++ b/src/nouveau/compiler/nak/legalize.rs	2027-01-03 00:17:47
+@@ -691,7 +691,62 @@
+ // NVMTL_NAK_NOIMMHOIST=1 is the same-binary negative control (the per-iteration mov must come back).
+ const IMM_HOIST_MAX: usize = 4;
+ 
+-fn hoist_loop_imm_copies(f: &mut Function) {
++fn imm_copy_key(
++    instr: &Instr,
++    vec_used: &FxHashSet<SSAValue>,
++) -> Option<(u32, SSAValue)> {
++    let Op::Copy(op) = &instr.op else {
++        return None;
++    };
++    let (Dst::SSA(d), SrcRef::Imm32(u)) = (&op.dst, &op.src.src_ref) else {
++        return None;
++    };
++    if d.comps() == 1
++        && op.src.is_unmodified()
++        && instr.pred.is_true()
++        && d[0].file() == RegFile::GPR
++        && !vec_used.contains(&d[0])
++    {
++        Some((*u, d[0]))
++    } else {
++        None
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn hoist_imm_in_block(
++    f: &mut Function,
++    bi: usize,
++    h: usize,
++    p: usize,
++    vec_used: &FxHashSet<SSAValue>,
++    hoisted: &mut FxHashMap<(usize, u32), SSAValue>,
++    per_loop: &mut FxHashMap<usize, usize>,
++    moves: &mut Vec<(usize, Instr)>,
++    remap: &mut FxHashMap<SSAValue, SSAValue>,
++) {
++    let old = std::mem::take(&mut f.blocks[bi].instrs);
++    let mut keep = Vec::with_capacity(old.len());
++    for instr in old {
++        if let Some((u, dv)) = imm_copy_key(&instr, vec_used) {
++            if let Some(&hv) = hoisted.get(&(h, u)) {
++                remap.insert(dv, hv);
++                continue;
++            }
++            let n = per_loop.entry(h).or_insert(0);
++            if *n < IMM_HOIST_MAX {
++                *n += 1;
++                hoisted.insert((h, u), dv);
++                moves.push((p, instr));
++                continue;
++            }
++        }
++        keep.push(instr);
++    }
++    f.blocks[bi].instrs = keep;
++}
++
++fn hoist_loop_imm_copies(f: &mut Function, allow_cond: bool) {
+     if std::env::var_os("NVMTL_NAK_NOIMMHOIST").is_some() || !f.blocks.has_loop() {
+         return;
+     }
+@@ -730,40 +785,61 @@
+         if !every_iter {
+             continue;
+         }
+-        let old = std::mem::take(&mut f.blocks[bi].instrs);
+-        let mut keep = Vec::with_capacity(old.len());
+-        for instr in old {
+-            let mut key = None;
+-            if let Op::Copy(op) = &instr.op {
+-                if let (Dst::SSA(d), SrcRef::Imm32(u)) =
+-                    (&op.dst, &op.src.src_ref)
+-                {
+-                    if d.comps() == 1
+-                        && op.src.is_unmodified()
+-                        && instr.pred.is_true()
+-                        && d[0].file() == RegFile::GPR
+-                        && !vec_used.contains(&d[0])
+-                    {
+-                        key = Some((*u, d[0]));
+-                    }
+-                }
++        hoist_imm_in_block(
++            f, bi, h, p, &vec_used, &mut hoisted, &mut per_loop,
++            &mut moves, &mut remap,
++        );
++    }
++    // NVMTL test130: SM50-69 compute kernels also rematerialize immediates inside conditional blocks of a loop
++    // (e.g. GB Particle's per-interaction force block: 3 mov-imm per inner iteration). A pure Imm32 copy is
++    // loop-invariant there too; hoist from the single block per loop that has at least 2 eligible copies, shared
++    // with the strict budget above. One block per loop bounds the added live registers, which keeps the v2
++    // relooper regression (many per-state constants) out.
++    if allow_cond {
++        let mut best: FxHashMap<usize, (usize, usize)> = Default::default();
++        for bi in 0..f.blocks.len() {
++            let Some(h) = f.blocks.loop_header_index(bi) else {
++                continue;
++            };
++            if f.blocks.dom_parent_index(h).is_none() {
++                continue;
+             }
+-            if let Some((u, dv)) = key {
+-                if let Some(&hv) = hoisted.get(&(h, u)) {
+-                    remap.insert(dv, hv);
++            let every_iter = f.blocks.pred_indices(h).iter().all(|&l| {
++                !f.blocks.dominates(h, l) || f.blocks.dominates(bi, l)
++            });
++            if every_iter {
++                continue;
++            }
++            let cnt = f.blocks[bi]
++                .instrs
++                .iter()
++                .filter(|i| imm_copy_key(i, &vec_used).is_some())
++                .count();
++            if cnt < 2 {
++                continue;
++            }
++            let e = best.entry(h).or_insert((0, bi));
++            if cnt > e.0 {
++                *e = (cnt, bi);
++            }
++        }
++        if !best.is_empty() {
++            let mut offered: FxHashSet<usize> = Default::default();
++            for bi in 0..f.blocks.len() {
++                let Some(h) = f.blocks.loop_header_index(bi) else {
+                     continue;
++                };
++                if best.contains_key(&h) && offered.insert(h) {
++                    let target = best[&h].1;
++                    if let Some(p) = f.blocks.dom_parent_index(h) {
++                        hoist_imm_in_block(
++                            f, target, h, p, &vec_used, &mut hoisted,
++                            &mut per_loop, &mut moves, &mut remap,
++                        );
++                    }
+                 }
+-                let n = per_loop.entry(h).or_insert(0);
+-                if *n < IMM_HOIST_MAX {
+-                    *n += 1;
+-                    hoisted.insert((h, u), dv);
+-                    moves.push((p, instr));
+-                    continue;
+-                }
+             }
+-            keep.push(instr);
+         }
+-        f.blocks[bi].instrs = keep;
+     }
+     for (p, instr) in moves {
+         // Before the block's tail: its branch and the PhiSrcs that must stay next to it.
+@@ -833,7 +909,11 @@
+                 b.instrs = instrs;
+             }
+             cse_block_imm_copies(f);
+-            hoist_loop_imm_copies(f);
++            hoist_loop_imm_copies(
++                f,
++                sm.sm() < 70
++                    && matches!(self.info.stage, ShaderStageInfo::Compute(_)),
++            );
+         }
+     }
+ }
+diff -ruN a/src/nouveau/compiler/nak/lib.rs b/src/nouveau/compiler/nak/lib.rs
+--- a/src/nouveau/compiler/nak/lib.rs	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak/lib.rs	2027-01-03 00:17:48
+@@ -20,6 +20,7 @@
+ mod opt_instr_sched_postpass;
+ mod opt_instr_sched_prepass;
+ mod opt_jump_thread;
++mod opt_lea;
+ mod opt_lop;
+ mod opt_out;
+ mod opt_prmt;
+diff -ruN a/src/nouveau/compiler/nak/nvdisasm_tests.rs b/src/nouveau/compiler/nak/nvdisasm_tests.rs
+--- a/src/nouveau/compiler/nak/nvdisasm_tests.rs	2026-12-15 14:26:38
++++ b/src/nouveau/compiler/nak/nvdisasm_tests.rs	2027-01-03 00:17:49
+@@ -1834,3 +1834,77 @@
+         c.check(sm);
+     }
+ }
++
++// Encode a block of instructions to machine code without invoking nvdisasm.
++// Same shader scaffold as disassemble_instrs, but stops at encode_shader — so
++// this runs anywhere, with or without the CUDA tools installed.
++fn encode_instrs(instrs: Vec<Instr>, sm: u8) -> Vec<u32> {
++    let mut label_alloc = LabelAllocator::new();
++    let block = BasicBlock {
++        label: label_alloc.alloc(),
++        uniform: true,
++        instrs,
++    };
++
++    let mut cfg = CFGBuilder::<_, _, FxBuildHasher>::new();
++    cfg.add_node(0, block);
++
++    let f = Function {
++        ssa_alloc: SSAValueAllocator::new(),
++        phi_alloc: PhiAllocator::new(),
++        blocks: cfg.as_cfg(true),
++    };
++
++    let cs_info = ComputeShaderInfo {
++        local_size: [32, 1, 1],
++        smem_size: 0,
++    };
++    let info = ShaderInfo {
++        max_warps_per_sm: 0,
++        num_gprs: 0,
++        num_control_barriers: 0,
++        num_instrs: 0,
++        num_static_cycles: 0,
++        num_spills_to_mem: 0,
++        num_fills_from_mem: 0,
++        num_spills_to_reg: 0,
++        num_fills_from_reg: 0,
++        slm_size: 0,
++        max_crs_depth: 0,
++        uses_global_mem: true,
++        writes_global_mem: true,
++        uses_fp64: false,
++        stage: ShaderStageInfo::Compute(cs_info),
++        io: ShaderIoInfo::None,
++    };
++
++    let sm = ShaderModelInfo::new(sm, 0);
++    let s = Shader {
++        sm: &sm,
++        info,
++        functions: vec![f],
++    };
++    s.sm.encode_shader(&s)
++}
++
++// Regression test for the F2F immediate-encoding assert on SM50: an OpF2F whose
++// float immediate does not fit a signed 20-bit integer (e.g. 1.0f = 0x3f800000)
++// must be encoded via the f20 setter, which its legalize pass guarantees.  The
++// old code used the i20 setter and this panicked in encode_shader.  No nvdisasm.
++#[test]
++fn test_f2f_imm_f20_encodes() {
++    let r0 = RegRef::new(RegFile::GPR, 0, 1);
++    let instrs = vec![OpF2F {
++        dst: Dst::Reg(r0),
++        src: 0x3f800000_u32.into(), // 1.0f — low 12 bits zero, high bits not sign-extendable
++        src_type: FloatType::F32,
++        dst_type: FloatType::F16,
++        rnd_mode: FRndMode::Zero,
++        ftz: true,
++        integer_rnd: false,
++    }
++    .into()];
++    // Must not panic:
++    let code = encode_instrs(instrs, 50);
++    assert!(!code.is_empty());
++}
+diff -ruN a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs	2026-12-15 14:26:42
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs	2027-01-03 00:17:47
+@@ -118,6 +118,7 @@
+         | Op::PopC(_)
+         | Op::IMad(_)
+         | Op::IMul(_)
++        | Op::Xmad(_)
+         | Op::BMsk(_)
+         | Op::IAbs(_)
+         | Op::IAdd2(_)
+diff -ruN a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs	2026-12-15 14:26:38
++++ b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs	2027-01-03 00:17:48
+@@ -579,8 +579,17 @@
+                 );
+                 dep_instr.num_uses -= 1;
+                 if dep_instr.num_uses <= 0 {
+-                    future_ready_instrs
+-                        .insert(FutureReadyInstr::new(g, edge.head_idx));
++                    let label = &g.nodes[edge.head_idx].label;
++                    // dep_instr.ready_cycle is the earliest beginning cycle for the
++                    // instruction, but we need the earliest end cycle for the instruction.
++                    let ready_cycle = dep_instr
++                        .ready_cycle
++                        .saturating_sub(label.exec_latency);
++
++                    future_ready_instrs.insert(FutureReadyInstr {
++                        ready_cycle: Reverse(ready_cycle),
++                        index: edge.head_idx,
++                    });
+                 }
+             }
+ 
+diff -ruN a/src/nouveau/compiler/nak/opt_jump_thread.rs b/src/nouveau/compiler/nak/opt_jump_thread.rs
+--- a/src/nouveau/compiler/nak/opt_jump_thread.rs	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak/opt_jump_thread.rs	2027-01-03 00:17:47
+@@ -4,7 +4,7 @@
+ use crate::ir::*;
+ 
+ use compiler::cfg::CFGBuilder;
+-use rustc_hash::{FxBuildHasher, FxHashMap};
++use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+ 
+ fn clone_branch(op: &Op) -> Op {
+     match op {
+@@ -34,6 +34,33 @@
+     // enable a later optimization that converts branches to fallthrough.
+     let mut progress = false;
+ 
++    // NVMTL: SM50-69 structured control flow uses legacy CRS instructions
++    // (SSy/Sync/Brk/Cont/PCnt/PBk/BSSy) whose target labels encode
++    // reconvergence PCs.  Those targets must keep their blocks, and a block
++    // that executes a CRS branch (Sync/Brk/Cont) must not be jumped over.
++    let mut crs_targets: FxHashSet<Label> = Default::default();
++    for block in func.blocks.iter() {
++        for instr in block.instrs.iter() {
++            match &instr.op {
++                Op::SSy(OpSSy { target })
++                | Op::Sync(OpSync { target })
++                | Op::Brk(OpBrk { target })
++                | Op::PBk(OpPBk { target })
++                | Op::Cont(OpCont { target })
++                | Op::PCnt(OpPCnt { target }) => {
++                    crs_targets.insert(*target);
++                }
++                Op::BSSy(bssy) => {
++                    crs_targets.insert(bssy.target);
++                }
++                Op::Nop(OpNop { label: Some(label) }) => {
++                    crs_targets.insert(*label);
++                }
++                _ => (),
++            }
++        }
++    }
++
+     // A branch to label can be replaced with Op
+     let mut replacements: FxHashMap<Label, Op> = Default::default();
+ 
+@@ -71,14 +98,26 @@
+ 
+         // Is this block trivial?
+         let block_label = func.blocks[i].label;
++        if crs_targets.contains(&block_label) {
++            continue;
++        }
+         match &func.blocks[i].instrs[..] {
+             [instr] => {
+-                if instr.is_branch_always_taken() {
++                // Only plain unconditional OpBra/OpExit blocks are trivial.
++                // CRS branches (Sync/Brk/Cont) have reconvergence side effects
++                // and must stay in place.
++                if instr.pred.is_true()
++                    && instr.is_branch_always_taken()
++                    && matches!(&instr.op, Op::Bra(_) | Op::Exit(_))
++                {
+                     // Upholds invariant 2 because we updated the branch above
+                     replacements.insert(block_label, clone_branch(&instr.op));
+                 }
+             }
+             [] => {
++                if i + 1 >= func.blocks.len() {
++                    continue;
++                }
+                 // Empty block - falls through
+                 // Our successor might be trivial, so we need to
+                 // apply the rewrite map to uphold invariant 2
+@@ -125,6 +164,15 @@
+             match &control_flow.op {
+                 Op::Bra(bra) => {
+                     builder.add_edge(block.label, bra.target);
++                }
++                Op::Sync(sync) => {
++                    builder.add_edge(block.label, sync.target);
++                }
++                Op::Brk(brk) => {
++                    builder.add_edge(block.label, brk.target);
++                }
++                Op::Cont(cont) => {
++                    builder.add_edge(block.label, cont.target);
+                 }
+                 Op::Exit(_) => (),
+                 _ => unreachable!(),
+diff -ruN a/src/nouveau/compiler/nak/opt_lea.rs b/src/nouveau/compiler/nak/opt_lea.rs
+--- a/src/nouveau/compiler/nak/opt_lea.rs	1970-01-01 08:00:00
++++ b/src/nouveau/compiler/nak/opt_lea.rs	2027-01-03 00:17:48
+@@ -0,0 +1,123 @@
++// Copyright © 2026
++// SPDX-License-Identifier: MIT
++
++use crate::ir::*;
++
++use rustc_hash::FxHashMap;
++
++// Fuse a single-use 32-bit shift feeding an IAdd2 into OpLea (ISCADD on SM50-69):
++//   t = shl.w x, #s ; d = iadd2 y, t [cc]   ->   d = lea x, s, y [cc]
++// This covers both 32-bit shift-adds and the low word of 64-bit address
++// arithmetic lowered from iadd64(base, u2u64(ishl32(idx, s))): the carry-out
++// of the add matches the carry into the following IAdd2X.
++fn opt_lea_func(f: &mut Function) {
++    let mut use_counts: FxHashMap<SSAValue, u32> = FxHashMap::default();
++    let mut shl_info: FxHashMap<SSAValue, (Src, u8)> = FxHashMap::default();
++
++    for b in f.blocks.iter() {
++        for instr in b.instrs.iter() {
++            for src in instr.srcs() {
++                for ssa in src.iter_ssa() {
++                    *use_counts.entry(*ssa).or_insert(0) += 1;
++                }
++            }
++        }
++    }
++
++    for b in f.blocks.iter() {
++        for instr in b.instrs.iter() {
++            let Op::Shl(shl) = &instr.op else {
++                continue;
++            };
++            if !shl.wrap || !shl.shift.is_unmodified() || !shl.src.is_unmodified() {
++                continue;
++            }
++            let SrcRef::Imm32(shift) = shl.shift.src_ref else {
++                continue;
++            };
++            if shift >= 32 {
++                continue;
++            }
++            let valid_src = match &shl.src.src_ref {
++                SrcRef::Zero => true,
++                SrcRef::SSA(ssa) => {
++                    ssa.comps() == 1 && ssa.file() == RegFile::GPR
++                }
++                _ => false,
++            };
++            if !valid_src {
++                continue;
++            }
++            let Dst::SSA(dst) = &shl.dst else {
++                continue;
++            };
++            if dst.comps() != 1 || dst.file() != RegFile::GPR {
++                continue;
++            }
++            shl_info.insert(dst[0], (shl.src.clone(), shift as u8));
++        }
++    }
++
++    if shl_info.is_empty() {
++        return;
++    }
++
++    f.map_instrs(|mut instr, _| {
++        let new_op = match &instr.op {
++            Op::IAdd2(add) => {
++                let mut new_op = None;
++                for i in 0..2 {
++                    let src = &add.srcs[i];
++                    if !src.is_unmodified() {
++                        continue;
++                    }
++                    let SrcRef::SSA(ssa) = &src.src_ref else {
++                        continue;
++                    };
++                    if ssa.comps() != 1 {
++                        continue;
++                    }
++                    if use_counts.get(&ssa[0]).copied() != Some(1) {
++                        continue;
++                    }
++                    let Some((a, shift)) = shl_info.get(&ssa[0]) else {
++                        continue;
++                    };
++                    let b = &add.srcs[1 - i];
++                    if !b.is_unmodified() {
++                        continue;
++                    }
++                    new_op = Some(Op::Lea(Box::new(OpLea {
++                        dst: add.dst.clone(),
++                        overflow: add.carry_out.clone(),
++                        a: a.clone(),
++                        b: b.clone(),
++                        a_high: 0.into(),
++                        dst_high: false,
++                        shift: *shift,
++                        intermediate_mod: SrcMod::None,
++                    })));
++                    break;
++                }
++                new_op
++            }
++            _ => None,
++        };
++        if let Some(op) = new_op {
++            instr.op = op;
++        }
++        [instr].into()
++    });
++}
++
++impl Shader<'_> {
++    pub fn opt_lea(&mut self) {
++        let sm = self.sm;
++        if sm.sm() < 50 || sm.sm() >= 70 {
++            return;
++        }
++        for f in &mut self.functions {
++            opt_lea_func(f);
++        }
++    }
++}
+diff -ruN a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak/sm50.rs	2027-01-03 00:17:49
+@@ -80,7 +80,7 @@
+     }
+ 
+     fn crs_size(&self, max_crs_depth: u32) -> u32 {
+-        if max_crs_depth <= 16 {
++        if max_crs_depth < 16 {
+             0
+         } else if max_crs_depth <= 32 {
+             1024
+@@ -239,7 +239,11 @@
+         let mut sched = BitMutView::new(&mut self.sched);
+ 
+         sched.set_field(0..4, deps.delay);
+-        sched.set_bit(4, deps.yld);
++        // The bit is inverted compared to Volta: 0 lets another warp issue
++        // next, 1 stays with this one.  Yielding everywhere is the fastest
++        // choice measured, and stalls from 12 cycles on, like a BAR's, are
++        // only valid with it.
++        sched.set_bit(4, false);
+         sched.set_field(5..8, deps.wr_bar().unwrap_or(7));
+         sched.set_field(8..11, deps.rd_bar().unwrap_or(7));
+         sched.set_field(11..17, deps.wt_bar_mask);
+@@ -679,7 +683,8 @@
+             match &self.srcs[1].src_ref {
+                 SrcRef::Zero | SrcRef::Reg(_) => {
+                     e.set_opcode(0x5c68);
+-                    e.set_reg_src(20..28, &self.srcs[1]);
++                    // The shared fneg bit below covers the modifier
++                    e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
+                 }
+                 SrcRef::Imm32(imm32) => {
+                     e.set_opcode(0x3868);
+@@ -1226,6 +1231,53 @@
+     }
+ }
+ 
++impl SM50Op for OpLea {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        assert!(!self.dst_high);
++        assert!(self.intermediate_mod.is_none());
++        assert!(self.a.src_mod.is_none());
++        assert!(self.b.src_mod.is_none());
++        b.copy_alu_src_if_not_reg(&mut self.a, GPR, SrcType::GPR);
++        b.copy_alu_src_if_i20_overflow(&mut self.b, GPR, SrcType::I32);
++        if let SrcRef::CBuf(cb) = &self.b.src_ref {
++            if !matches!(cb.buf, CBuf::Binding(_)) {
++                b.copy_alu_src(&mut self.b, GPR, SrcType::I32);
++            }
++        }
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        let carry_out = match &self.overflow {
++            Dst::None => false,
++            Dst::Reg(reg) if reg.file() == RegFile::Carry => true,
++            dst => panic!("Invalid lea carry_out: {dst}"),
++        };
++        match &self.b.src_ref {
++            SrcRef::Zero | SrcRef::Reg(_) => {
++                e.set_opcode(0x5c18);
++                e.set_reg_src(20..28, &self.b);
++            }
++            SrcRef::Imm32(imm32) => {
++                e.set_opcode(0x3818);
++                e.set_src_imm_i20(20..39, 56, *imm32);
++                assert!(self.b.is_unmodified());
++            }
++            SrcRef::CBuf(cb) => {
++                e.set_opcode(0x4c18);
++                e.set_src_cb(20..39, cb);
++            }
++            src => panic!("Invalid lea src1: {src}"),
++        }
++        e.set_dst(&self.dst);
++        e.set_reg_src(8..16, &self.a);
++        e.set_field(39..44, u32::from(self.shift));
++        e.set_bit(47, carry_out); // .CC
++        e.set_bit(48, false); // negate addend
++        e.set_bit(49, false); // negate shifted source
++    }
++}
++
+ impl SM50Op for OpIAdd2 {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -1402,6 +1454,48 @@
+     }
+ }
+ 
++impl SM50Op for OpXmad {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let keep_imm_src1 = crate::builder::nak_xmad_imm16_enabled()
++            && !self.h1[1]
++            && self.srcs[1].is_unmodified()
++            && matches!(&self.srcs[1].src_ref, SrcRef::Imm32(v) if *v <= 0xffff);
++        for (i, src) in self.srcs.iter_mut().enumerate() {
++            if i == 1 && keep_imm_src1 {
++                continue;
++            }
++            b.copy_alu_src_if_not_reg(src, GPR, SrcType::ALU);
++        }
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        assert!(self.srcs.iter().all(|src| src.is_unmodified()));
++        assert!(self.cmode < 8);
++        // Register form 0x5b00, or src1 as a 16-bit immediate (0x3600, bits 20..36)
++        // when h1[1] is clear; legalize copies other immediates/CBufs to GPRs.
++        e.set_dst(&self.dst);
++        if let SrcRef::Imm32(imm) = &self.srcs[1].src_ref {
++            assert!(crate::builder::nak_xmad_imm16_enabled());
++            assert!(*imm <= 0xffff);
++            assert!(!self.h1[1]);
++            e.set_opcode(0x3600);
++            e.set_field(20..36, *imm);
++            e.set_reg_src(39..47, &self.srcs[2]);
++        } else {
++            e.set_opcode(0x5b00);
++            e.set_bit(35, self.h1[1]);
++            e.set_reg_src(20..28, &self.srcs[1]);
++            e.set_reg_src(39..47, &self.srcs[2]);
++        }
++        e.set_bit(36, self.psl);
++        e.set_bit(37, self.mrg);
++        e.set_field(50..53, self.cmode);
++        e.set_bit(53, self.h1[0]);
++        e.set_reg_src(8..16, &self.srcs[0]);
++    }
++}
++
+ impl SM50Op for OpIMul {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -1769,7 +1863,7 @@
+             }
+             SrcRef::Imm32(imm32) => {
+                 e.set_opcode(0x38a8);
+-                e.set_src_imm_i20(20..39, 56, *imm32);
++                e.set_src_imm_f20(20..39, 56, *imm32);
+                 assert!(src.is_unmodified());
+             }
+             SrcRef::CBuf(_) => {
+@@ -3303,6 +3397,7 @@
+             Op::DMnMx($x) => $y,
+             Op::DMul($x) => $y,
+             Op::DSetP($x) => $y,
++            Op::Lea($x) => $y,
+             Op::IAdd2($x) => $y,
+             Op::IAdd2X($x) => $y,
+             Op::Mov($x) => $y,
+@@ -3327,6 +3422,7 @@
+             Op::I2I($x) => $y,
+             Op::IMad($x) => $y,
+             Op::IMul($x) => $y,
++            Op::Xmad($x) => $y,
+             Op::IMnMx($x) => $y,
+             Op::ISetP($x) => $y,
+             Op::Tex($x) => $y,
+diff -ruN a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
+--- a/src/nouveau/compiler/nak.h	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak.h	2027-01-03 00:17:48
+@@ -209,8 +209,10 @@
+          bool post_depth_coverage;
+          bool uses_sample_shading;
+          bool early_fragment_tests;
++         bool z_min_bounded;
++         bool z_max_bounded;
+ 
+-         uint8_t _pad[135];
++         uint8_t _pad[133];
+       } fs;
+ 
+       struct {
+diff -ruN a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-27 02:09:02
++++ b/src/nouveau/compiler/nak_nir.c	2027-01-03 00:17:48
+@@ -2211,7 +2211,257 @@
+    return progress;
+ }
+ 
++/* NVMTL test129: hoist read-only texture/global loads (and the pure address/coordinate
++ * arithmetic that feeds them) before the ALU that consumes their results.  In a punrolled image
++ * loop the cloned NIR is sample -> convert -> accumulate -> sample -> ..., and NAK's prepass
++ * scheduler keeps that order, so each texture fetch is only issued after the previous sample's
++ * conversion and accumulate.  Blocks without stores/atomics/barriers and containing only
++ * read-only loads are reordered with a small topological schedule: loads first, then pure
++ * producers of load addresses, then their consumers.  Compute/kernel SM50-69 only.
++ * NVMTL_NAK_NO_HOIST=1 is the kill switch. */
++#define NAK_CG_HOIST_MAX 256
++
+ static bool
++nak_cg_hoist_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_HOIST");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
++static nir_def *
++nak_cg_hoist_def(nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++      return &nir_instr_as_alu(instr)->def;
++   case nir_instr_type_tex:
++      return &nir_instr_as_tex(instr)->def;
++   case nir_instr_type_intrinsic:
++      return &nir_instr_as_intrinsic(instr)->def;
++   case nir_instr_type_load_const:
++      return &nir_instr_as_load_const(instr)->def;
++   case nir_instr_type_undef:
++      return &nir_instr_as_undef(instr)->def;
++   default:
++      return NULL;
++   }
++}
++
++struct nak_cg_hoist_ctx {
++   nir_def **defs;
++   uint64_t *adj;
++   uint8_t *indeg;
++   unsigned dst;
++   bool bad;
++};
++
++static void
++nak_cg_hoist_edge(struct nak_cg_hoist_ctx *c, unsigned from, unsigned to)
++{
++   uint64_t bit = 1ull << (to & 63);
++   if (!(c->adj[from * 4 + (to >> 6)] & bit)) {
++      c->adj[from * 4 + (to >> 6)] |= bit;
++      c->indeg[to]++;
++   }
++}
++
++static bool
++nak_cg_hoist_src_cb(nir_src *src, void *data)
++{
++   struct nak_cg_hoist_ctx *c = data;
++   if (!src->ssa)
++      return true;
++   for (unsigned i = 0; i < c->dst; i++) {
++      if (c->defs[i] == src->ssa) {
++         nak_cg_hoist_edge(c, i, c->dst);
++         break;
++      }
++   }
++   return true;
++}
++
++/* 0 = block not eligible, 1 = pure ALU/const, 2 = read-only load-like, 3 = ldc_nv */
++static int
++nak_cg_hoist_kind(nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return 1;
++   case nir_instr_type_tex:
++      return 2;
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_global_nv:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant:
++         if (nir_intrinsic_has_access(intr) &&
++             (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
++            return 0;
++         return 2;
++      case nir_intrinsic_ldc_nv:
++         return 3;
++      default:
++         return 0;
++      }
++   }
++   default:
++      return 0;
++   }
++}
++
++static bool
++nak_cg_hoist_block(nir_block *block)
++{
++   nir_instr *instrs[NAK_CG_HOIST_MAX];
++   nir_def *defs[NAK_CG_HOIST_MAX];
++   uint8_t kind[NAK_CG_HOIST_MAX], key[NAK_CG_HOIST_MAX], indeg[NAK_CG_HOIST_MAX];
++   uint8_t done[NAK_CG_HOIST_MAX];
++   unsigned order[NAK_CG_HOIST_MAX];
++   uint64_t adj[NAK_CG_HOIST_MAX * 4];
++   unsigned n = 0;
++   bool has_load = false;
++
++   nir_foreach_instr(instr, block) {
++      if (instr->type == nir_instr_type_phi)
++         continue;
++      if (instr->type == nir_instr_type_jump) {
++         if (instr != nir_block_last_instr(block))
++            return false;
++         continue;
++      }
++      int k = nak_cg_hoist_kind(instr);
++      if (k == 0 || n >= NAK_CG_HOIST_MAX)
++         return false;
++      instrs[n] = instr;
++      defs[n] = nak_cg_hoist_def(instr);
++      kind[n] = k;
++      if (k == 2)
++         has_load = true;
++      n++;
++   }
++   if (!has_load || n < 2)
++      return false;
++
++   memset(adj, 0, sizeof(uint64_t) * 4 * n);
++   memset(indeg, 0, n);
++   struct nak_cg_hoist_ctx ctx = { defs, adj, indeg, 0, false };
++   for (unsigned j = 0; j < n; j++) {
++      ctx.dst = j;
++      nir_foreach_src(instrs[j], nak_cg_hoist_src_cb, &ctx);
++   }
++   int prev_load = -1;
++   for (unsigned i = 0; i < n; i++) {
++      if (kind[i] == 2) {
++         if (prev_load >= 0)
++            nak_cg_hoist_edge(&ctx, prev_load, i);
++         prev_load = i;
++      }
++   }
++
++   uint64_t feeds[4] = {0}, consumes[4] = {0};
++   for (int i = (int)n - 1; i >= 0; i--) {
++      bool f = kind[i] == 2;
++      if (!f) {
++         for (int w = 0; w < 4; w++)
++            if (adj[i * 4 + w] & feeds[w]) { f = true; break; }
++      }
++      if (f)
++         feeds[i >> 6] |= 1ull << (i & 63);
++   }
++   for (unsigned i = 0; i < n; i++) {
++      bool c = kind[i] == 2;
++      if (!c) {
++         for (unsigned p = 0; p < i; p++) {
++            if ((adj[p * 4 + (i >> 6)] & (1ull << (i & 63))) &&
++                (consumes[p >> 6] & (1ull << (p & 63)))) {
++               c = true;
++               break;
++            }
++         }
++      }
++      if (c)
++         consumes[i >> 6] |= 1ull << (i & 63);
++   }
++   for (unsigned i = 0; i < n; i++) {
++      bool f = feeds[i >> 6] & (1ull << (i & 63));
++      bool c = consumes[i >> 6] & (1ull << (i & 63));
++      if (kind[i] == 2)
++         key[i] = 0;
++      else if (f && !c)
++         key[i] = 1;
++      else
++         key[i] = 2;
++   }
++
++   memset(done, 0, n);
++   bool changed = false;
++   for (unsigned k = 0; k < n; k++) {
++      int best = -1;
++      for (unsigned i = 0; i < n; i++) {
++         if (done[i] || indeg[i] != 0)
++            continue;
++         if (best < 0 || key[i] < key[best] || (key[i] == key[best] && i < (unsigned)best))
++            best = (int)i;
++      }
++      if (best < 0)
++         return false; /* cycle: leave the block alone */
++      order[k] = best;
++      done[best] = 1;
++      if (order[k] != k)
++         changed = true;
++      for (int w = 0; w < 4; w++) {
++         uint64_t bits = adj[best * 4 + w];
++         while (bits) {
++            int b = __builtin_ctzll(bits);
++            bits &= bits - 1;
++            unsigned j = (unsigned)(w * 64 + b);
++            if (j < n)
++               indeg[j]--;
++         }
++      }
++   }
++   if (!changed)
++      return false;
++
++   nir_instr *anchor = NULL;
++   nir_instr *pivot = instrs[0];
++   for (unsigned k = 0; k < n; k++) {
++      nir_instr *ins = instrs[order[k]];
++      if (k == 0) {
++         nir_instr_move(nir_before_instr(pivot), ins);
++         anchor = ins;
++      } else {
++         nir_instr_move(nir_after_instr(anchor), ins);
++         anchor = ins;
++      }
++   }
++   return true;
++}
++
++static bool
++nak_cg_hoist_loads(nir_shader *nir)
++{
++   if (!nak_cg_hoist_enabled() ||
++       (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
++      return false;
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      bool p = false;
++      nir_foreach_block(block, impl)
++         p |= nak_cg_hoist_block(block);
++      progress |= nir_progress(p, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
++static bool
+ nak_cg_sink_loop_incs(nir_shader *nir)
+ {
+    if (!nak_cg_sink_enabled())
+@@ -2287,6 +2537,11 @@
+       case nir_instr_type_load_const:
+       case nir_instr_type_undef:
+          break;
++      case nir_instr_type_tex:
++         /* Texture reads are read-only and may be repeated in the chunk. They occupy the memory
++          * scoreboards like a load, so count them so the chunk stays within the budget (tex + load: F=4). */
++         (*loads)++;
++         break;
+       case nir_instr_type_intrinsic: {
+          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+          if (nak_cg_punroll_is_load(intr)) {
+@@ -2476,8 +2731,11 @@
+    return e ? e->data : def;
+ }
+ 
+-static void
+-nak_cg_punroll_apply(nir_shader *nir, struct nak_cg_punroll_plan *p)
++static bool
++nak_cg_punroll_plan_may_fold(struct nak_cg_punroll_plan *p);
++
++static nir_loop *
++nak_cg_punroll_apply(nir_shader *nir, struct nak_cg_punroll_plan *p, nir_def **root_out)
+ {
+    nir_loop *loop = p->loop;
+    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+@@ -2524,6 +2782,11 @@
+       g = nir_iand(&b, nir_ilt(&b, t0, p->n), g);
+    else if (p->exit_op == nir_op_uge)
+       g = nir_iand(&b, nir_ult(&b, t0, p->n), g);
++   /* NVMTL: keep the counter far below 2^32 so the affine load-offset fold below can prove
++    * that iv + c does not wrap inside a chunk; out-of-range loops just use the rolled tail.
++    * Only loops with a foldable global load pay for the extra compare. */
++   if (nak_cg_punroll_plan_may_fold(p))
++      g = nir_iand(&b, nir_ult(&b, &mphi[ivk]->def, nir_imm_int(&b, 0x7ff00000)), g);
+    nir_push_if(&b, nir_inot(&b, g));
+    nir_jump(&b, nir_jump_break);
+    nir_pop_if(&b, NULL);
+@@ -2564,9 +2827,438 @@
+       }
+       nir_src_rewrite(&ls->src, &mphi[k]->def);
+    }
++   if (root_out)
++      *root_out = &mphi[ivk]->def;
+    ralloc_free(lphi);
++   return m;
+ }
+ 
++
++/* NVMTL: fold affine index offsets of loads inside a punrolled chunk into the LDG immediate.
++ * nak_cg_punroll clones a loop body f times, so each clone's array load rebuilds
++ * base + (u2u64(i + c) << shift) and the backend cannot see that the addresses in one chunk
++ * differ by a constant. The guard above keeps iv < 0x7ff00000, so i + c cannot wrap 32 bits
++ * inside a chunk; a scalar 32-bit global load whose index is affine in the chunk's counter
++ * is rewritten to share the first load's address with the byte delta in the intrinsic base
++ * field (NAK's OpLd offset, the LDG immediate). Constant-offset clones then compile exactly
++ * like the translator's compile-time-unrolled form. Only load_global, load_global_constant and load_global_nv. */
++
++struct nak_cg_affine_ent { nir_def *def; uint32_t off; };
++struct nak_cg_affine_map {
++   struct nak_cg_affine_ent *ent;
++   unsigned count, cap;
++};
++
++static void
++nak_cg_affine_set(struct nak_cg_affine_map *m, nir_def *def, uint32_t off)
++{
++   for (unsigned i = 0; i < m->count; i++) {
++      if (m->ent[i].def == def) { m->ent[i].off = off; return; }
++   }
++   if (m->count == m->cap) {
++      unsigned cap = m->cap ? m->cap * 2 : 32;
++      struct nak_cg_affine_ent *e = realloc(m->ent, cap * sizeof(*e));
++      if (!e) return;
++      m->ent = e; m->cap = cap;
++   }
++   m->ent[m->count++] = (struct nak_cg_affine_ent){ def, off };
++}
++
++static bool
++nak_cg_affine_get(const struct nak_cg_affine_map *m, nir_def *def, uint32_t *off)
++{
++   for (unsigned i = 0; i < m->count; i++) {
++      if (m->ent[i].def == def) { *off = m->ent[i].off; return true; }
++   }
++   return false;
++}
++
++static bool
++nak_cg_src_u32_const(nir_src src, uint32_t *out)
++{
++   if (!nir_src_is_const(src) || nir_src_bit_size(src) != 32)
++      return false;
++   *out = (uint32_t)nir_src_comp_as_uint(src, 0);
++   return true;
++}
++
++static bool
++nak_cg_block_in_loop(nir_block *block, const nir_loop *loop)
++{
++   for (nir_cf_node *n = &block->cf_node; n != NULL; n = n->parent)
++      if (n == &loop->cf_node)
++         return true;
++   return false;
++}
++
++static bool
++nak_cg_def_in_loop(nir_def *def, const nir_loop *loop)
++{
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_load_const)
++      return false;
++   nir_block *block = instr->block;
++   return block != NULL && nak_cg_block_in_loop(block, loop);
++}
++
++/* Matches base + (u2u64(idx) << shift) or base + u2u64(ishl32(idx, shift)). */
++static bool
++nak_cg_match_scaled_index(nir_def *off64, nir_def **idx_out, unsigned *shift_out)
++{
++   if (off64->bit_size != 64 || off64->num_components != 1)
++      return false;
++   nir_alu_instr *a = nir_def_as_alu_or_null(off64);
++   if (!a)
++      return false;
++   if (a->op == nir_op_ishl) {
++      if (a->src[0].swizzle[0] != 0 || a->src[1].swizzle[0] != 0)
++         return false;
++      uint32_t sh;
++      if (!nak_cg_src_u32_const(a->src[1].src, &sh) || sh >= 32)
++         return false;
++      nir_alu_instr *u = nir_def_as_alu_or_null(a->src[0].src.ssa);
++      if (!u || u->op != nir_op_u2u64 || u->src[0].swizzle[0] != 0)
++         return false;
++      nir_def *idx = u->src[0].src.ssa;
++      if (idx->bit_size != 32 || idx->num_components != 1)
++         return false;
++      *idx_out = idx;
++      *shift_out = sh;
++      return true;
++   }
++   if (a->op == nir_op_u2u64) {
++      if (a->src[0].swizzle[0] != 0)
++         return false;
++      nir_def *inner = a->src[0].src.ssa;
++      if (inner->bit_size != 32 || inner->num_components != 1)
++         return false;
++      nir_alu_instr *s = nir_def_as_alu_or_null(inner);
++      if (s && s->op == nir_op_ishl && s->src[0].swizzle[0] == 0 && s->src[1].swizzle[0] == 0) {
++         uint32_t sh;
++         if (!nak_cg_src_u32_const(s->src[1].src, &sh) || sh >= 32)
++            return false;
++         nir_def *idx = s->src[0].src.ssa;
++         if (idx->bit_size != 32 || idx->num_components != 1)
++            return false;
++         *idx_out = idx;
++         *shift_out = sh;
++         return true;
++      }
++      *idx_out = inner;
++      *shift_out = 0;
++      return true;
++   }
++   return false;
++}
++
++/* Does the original (rolled) body have a scalar 32-bit global load whose index is an affine
++ * function of the loop counter? Only then can unrolling create foldable load groups. */
++static bool
++nak_cg_punroll_plan_may_fold(struct nak_cg_punroll_plan *p)
++{
++   struct nak_cg_affine_map aff = {0};
++   bool found = false;
++   nak_cg_affine_set(&aff, &p->iv->def, 0);
++   nir_block *blocks[2] = { p->a, p->z };
++   for (unsigned bi = 0; bi < 2 && !found; bi++) {
++      nir_foreach_instr(instr, blocks[bi]) {
++         if (instr->type == nir_instr_type_alu) {
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->def.bit_size != 32 || alu->def.num_components != 1)
++               continue;
++            if (alu->op == nir_op_iadd &&
++                alu->src[0].swizzle[0] == 0 && alu->src[1].swizzle[0] == 0) {
++               uint32_t c, o;
++               if (nak_cg_src_u32_const(alu->src[0].src, &c) &&
++                   nak_cg_affine_get(&aff, alu->src[1].src.ssa, &o))
++                  nak_cg_affine_set(&aff, &alu->def, o + c);
++               else if (nak_cg_src_u32_const(alu->src[1].src, &c) &&
++                        nak_cg_affine_get(&aff, alu->src[0].src.ssa, &o))
++                  nak_cg_affine_set(&aff, &alu->def, o + c);
++            } else if (alu->op == nir_op_mov && alu->src[0].swizzle[0] == 0) {
++               uint32_t o;
++               if (nak_cg_affine_get(&aff, alu->src[0].src.ssa, &o))
++                  nak_cg_affine_set(&aff, &alu->def, o);
++            }
++            continue;
++         }
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_global &&
++             intr->intrinsic != nir_intrinsic_load_global_constant &&
++             intr->intrinsic != nir_intrinsic_load_global_nv)
++            continue;
++         if (intr->def.bit_size != 32 || intr->def.num_components != 1)
++            continue;
++         nir_def *addr = intr->src[0].ssa;
++         nir_alu_instr *ia = nir_def_as_alu_or_null(addr);
++         if (addr->bit_size != 64 || addr->num_components != 1 || !ia ||
++             ia->op != nir_op_iadd || ia->src[0].swizzle[0] != 0 || ia->src[1].swizzle[0] != 0)
++            continue;
++         for (int t = 0; t < 2; t++) {
++            nir_def *ti = NULL;
++            unsigned ts = 0;
++            uint32_t off;
++            if (nak_cg_match_scaled_index(ia->src[t].src.ssa, &ti, &ts) &&
++                nak_cg_affine_get(&aff, ti, &off) && off < 0x100000) {
++               found = true;
++               break;
++            }
++         }
++         if (found)
++            break;
++      }
++   }
++   free(aff.ent);
++   return found;
++}
++
++struct nak_cg_load_match {
++   nir_intrinsic_instr *intr;
++   bool is_nv;
++   bool reorderable;
++   nir_def *addr;
++   nir_def *base;
++   uint32_t off;
++   unsigned shift;
++   int base_off;
++};
++
++static bool
++nak_cg_block_reorder_safe(nir_block *block)
++{
++   /* Moving a reorderable global load above texture samples and ALU is fine; keep stores, atomics,
++    * barriers and calls in place. */
++   nir_foreach_instr(instr, block) {
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_constant:
++      case nir_intrinsic_load_global_nv:
++         break;
++      default:
++         return false;
++      }
++   }
++   return true;
++}
++
++static bool
++nak_cg_fold_block(nir_block *block, const nir_loop *loop,
++                  struct nak_cg_affine_map *aff)
++{
++   bool changed = false;
++   struct nak_cg_load_match cand[64];
++   unsigned ncand = 0;
++
++   nir_foreach_instr_safe(instr, block) {
++      if (instr->type == nir_instr_type_alu) {
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         if (alu->def.bit_size != 32 || alu->def.num_components != 1)
++            continue;
++         if (alu->op == nir_op_iadd &&
++             alu->src[0].swizzle[0] == 0 && alu->src[1].swizzle[0] == 0) {
++            uint32_t c, o;
++            if (nak_cg_src_u32_const(alu->src[0].src, &c) &&
++                nak_cg_affine_get(aff, alu->src[1].src.ssa, &o))
++               nak_cg_affine_set(aff, &alu->def, o + c);
++            else if (nak_cg_src_u32_const(alu->src[1].src, &c) &&
++                     nak_cg_affine_get(aff, alu->src[0].src.ssa, &o))
++               nak_cg_affine_set(aff, &alu->def, o + c);
++         } else if (alu->op == nir_op_mov && alu->src[0].swizzle[0] == 0) {
++            uint32_t o;
++            if (nak_cg_affine_get(aff, alu->src[0].src.ssa, &o))
++               nak_cg_affine_set(aff, &alu->def, o);
++         }
++         continue;
++      }
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      bool is_nv;
++      if (intr->intrinsic == nir_intrinsic_load_global_nv)
++         is_nv = true;
++      else if (intr->intrinsic == nir_intrinsic_load_global ||
++               intr->intrinsic == nir_intrinsic_load_global_constant)
++         is_nv = false;
++      else
++         continue;
++      if (intr->def.bit_size != 32 || intr->def.num_components != 1)
++         continue;
++      nir_def *addr = intr->src[0].ssa;
++      if (addr->bit_size != 64 || addr->num_components != 1)
++         continue;
++      nir_alu_instr *ia = nir_def_as_alu_or_null(addr);
++      if (!ia || ia->op != nir_op_iadd ||
++          ia->src[0].swizzle[0] != 0 || ia->src[1].swizzle[0] != 0)
++         continue;
++      nir_def *s[2] = { ia->src[0].src.ssa, ia->src[1].src.ssa };
++      nir_def *idx = NULL, *base = NULL;
++      uint32_t idx_off = 0;
++      unsigned shift = 0;
++      for (int t = 0; t < 2; t++) {
++         nir_def *ti = NULL;
++         unsigned ts = 0;
++         uint32_t off;
++         if (!nak_cg_match_scaled_index(s[t], &ti, &ts))
++            continue;
++         if (!nak_cg_affine_get(aff, ti, &off))
++            continue;
++         if (nak_cg_def_in_loop(s[1 - t], loop))
++            continue;
++         idx = ti; base = s[1 - t]; shift = ts; idx_off = off;
++         break;
++      }
++      if (!idx || ncand == ARRAY_SIZE(cand))
++         continue;
++      int base_off = 0;
++      if (is_nv && nir_intrinsic_has_base(intr))
++         base_off = nir_intrinsic_base(intr);
++      bool reorderable = intr->intrinsic == nir_intrinsic_load_global_constant ||
++         (nir_intrinsic_has_access(intr) &&
++          (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) != 0);
++      cand[ncand++] = (struct nak_cg_load_match){ intr, is_nv, reorderable, addr, base, idx_off, shift, base_off };
++   }
++
++   for (unsigned a = 0; a < ncand; a++) {
++      if (!cand[a].intr)
++         continue;
++      unsigned anchor = a, gsize = 0;
++      bool ok = true, all_reorder = true;
++      for (unsigned j = 0; j < ncand; j++) {
++         if (!cand[j].intr || cand[j].base != cand[a].base || cand[j].shift != cand[a].shift)
++            continue;
++         if (gsize == 0)
++            anchor = j;                 /* first in program order: every other load moves earlier */
++         gsize++;
++         all_reorder &= cand[j].reorderable;
++         if (cand[j].off < cand[anchor].off)
++            ok = false;                 /* keep deltas non-negative for the LDG immediate */
++      }
++      if (!ok || gsize < 2 || cand[anchor].off >= 0x100000)
++         continue;
++      for (unsigned j = 0; j < ncand && ok; j++) {
++         if (!cand[j].intr || cand[j].base != cand[a].base || cand[j].shift != cand[a].shift)
++            continue;
++         if (cand[j].off >= 0x100000) { ok = false; break; }
++         int64_t nb = (((int64_t)cand[j].off - (int64_t)cand[anchor].off) << cand[j].shift) + cand[j].base_off;
++         if (nb < 0 || nb > 0x7fffff)
++            ok = false;
++      }
++      if (!ok)
++         continue;
++      nir_def *anchor_addr = cand[anchor].addr;
++      nir_instr *anchor_addr_instr = nir_def_instr(anchor_addr);
++      bool hoist = all_reorder && anchor_addr_instr->block == block && nak_cg_block_reorder_safe(block);
++      if (hoist) {
++         /* A pre-existing load_global_nv keeps its own uaddr/pred operands; only move it if they are
++          * defined outside this block and therefore dominate the new position. */
++         for (unsigned j = 0; j < ncand && hoist; j++) {
++            if (!cand[j].intr || !cand[j].is_nv ||
++                cand[j].base != cand[a].base || cand[j].shift != cand[a].shift)
++               continue;
++            nir_intrinsic_instr *intr = cand[j].intr;
++            for (unsigned si = 1; si < 3; si++) {
++               nir_def *d = intr->src[si].ssa;
++               nir_instr *di = nir_def_instr(d);
++               if (di->type != nir_instr_type_load_const && di->block == block)
++                  hoist = false;
++            }
++         }
++      }
++      nir_instr *cursor = hoist ? &cand[anchor].intr->instr : NULL;
++      for (unsigned j = 0; j < ncand; j++) {
++         if (!cand[j].intr || cand[j].base != cand[a].base || cand[j].shift != cand[a].shift)
++            continue;
++         if (j == anchor)
++            continue;
++         int new_base = (int)((((int64_t)cand[j].off - (int64_t)cand[anchor].off) << cand[j].shift) + cand[j].base_off);
++         nir_intrinsic_instr *intr = cand[j].intr;
++         if (cand[j].is_nv) {
++            nir_src_rewrite(&intr->src[0], anchor_addr);
++            nir_intrinsic_set_base(intr, new_base);
++            if (hoist) {
++               nir_instr_move(nir_after_instr(cursor), &intr->instr);
++               cursor = &intr->instr;
++            }
++            cand[j].intr = NULL;
++            changed = true;
++         } else if (hoist) {
++            /* Create the converted load at the shared address right after the previous group load:
++             * the address pair dies at the end of the chunk's load run instead of spanning its textures. */
++            nir_builder b = nir_builder_at(nir_after_instr(cursor));
++            nir_def *zero = nir_imm_zero(&b, 1, 64);
++            nir_def *tru = nir_imm_bool(&b, true);
++            nir_def *res = nir_load_global_nv(&b, intr->def.num_components, intr->def.bit_size,
++                                              anchor_addr, zero, tru);
++            nir_intrinsic_instr *nv = nir_def_as_intrinsic(res);
++            if (nir_intrinsic_has_access(intr)) {
++               enum gl_access_qualifier access = nir_intrinsic_access(intr);
++               if (intr->intrinsic == nir_intrinsic_load_global_constant)
++                  access |= ACCESS_CAN_REORDER;
++               nir_intrinsic_set_access(nv, access);
++            }
++            if (nir_intrinsic_has_align_mul(intr))
++               nir_intrinsic_set_align_mul(nv, nir_intrinsic_align_mul(intr));
++            if (nir_intrinsic_has_align_offset(intr))
++               nir_intrinsic_set_align_offset(nv, nir_intrinsic_align_offset(intr));
++            nir_intrinsic_set_base(nv, new_base);
++            cursor = &nv->instr;
++            nir_def_replace(&intr->def, res);
++            cand[j].intr = NULL;
++            changed = true;
++         } else {
++            nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
++            nir_def *zero = nir_imm_zero(&b, 1, 64);
++            nir_def *tru = nir_imm_bool(&b, true);
++            nir_def *res = nir_load_global_nv(&b, intr->def.num_components, intr->def.bit_size,
++                                              anchor_addr, zero, tru);
++            nir_intrinsic_instr *nv = nir_def_as_intrinsic(res);
++            if (nir_intrinsic_has_access(intr)) {
++               enum gl_access_qualifier access = nir_intrinsic_access(intr);
++               if (intr->intrinsic == nir_intrinsic_load_global_constant)
++                  access |= ACCESS_CAN_REORDER;
++               nir_intrinsic_set_access(nv, access);
++            }
++            if (nir_intrinsic_has_align_mul(intr))
++               nir_intrinsic_set_align_mul(nv, nir_intrinsic_align_mul(intr));
++            if (nir_intrinsic_has_align_offset(intr))
++               nir_intrinsic_set_align_offset(nv, nir_intrinsic_align_offset(intr));
++            nir_intrinsic_set_base(nv, new_base);
++            nir_def_replace(&intr->def, res);
++            cand[j].intr = NULL;
++            changed = true;
++         }
++      }
++      for (unsigned j = 0; j < ncand; j++) {
++         if (cand[j].intr && cand[j].base == cand[a].base && cand[j].shift == cand[a].shift)
++            cand[j].intr = NULL;
++      }
++   }
++   return changed;
++}
++
++static bool
++nak_cg_fold_affine_loads(nir_shader *nir, nir_function_impl *impl,
++                         nir_loop **loops, nir_def **roots, unsigned nloops)
++{
++   bool changed = false;
++   for (unsigned li = 0; li < nloops; li++) {
++      struct nak_cg_affine_map aff = {0};
++      nak_cg_affine_set(&aff, roots[li], 0);
++      nir_foreach_block(block, impl) {
++         if (!nak_cg_block_in_loop(block, loops[li]))
++            continue;
++         if (nak_cg_fold_block(block, loops[li], &aff))
++            changed = true;
++      }
++      free(aff.ent);
++   }
++   return changed;
++}
++
+ /* speed267 (patch_predload.py): NVMTL_NAK_NO_PREDLOAD=1 turns off nak_cg_predload and the stride-n punroll. */
+ static bool
+ nak_cg_predload_enabled(void)
+@@ -2752,15 +3444,23 @@
+             np++;
+       }
+       /* plans are disjoint innermost loops; only block indices go stale, and they were read above */
++      nir_loop *made[64];
++      nir_def *roots[64];
++      unsigned nmade = 0;
+       for (unsigned i = 0; i < np; i++) {
+-         nak_cg_punroll_apply(nir, &plans[i]);
++         nir_def *root = NULL;
++         nir_loop *nl = nak_cg_punroll_apply(nir, &plans[i], &root);
++         if (nl && root && nmade < ARRAY_SIZE(made)) { made[nmade] = nl; roots[nmade++] = root; }
+          /* punroll2: M(F/2) between M and L -- the remainder L then runs at most F/2 trips, not F */
+          if (nak_cg_punroll2_enabled() && plans[i].f >= 4) {
+             plans[i].f /= 2;
+-            nak_cg_punroll_apply(nir, &plans[i]);
++            root = NULL;
++            nl = nak_cg_punroll_apply(nir, &plans[i], &root);
++            if (nl && root && nmade < ARRAY_SIZE(made)) { made[nmade] = nl; roots[nmade++] = root; }
+          }
+       }
+-      progress |= nir_progress(np > 0, impl, nir_metadata_none);
++      bool folded = nmade ? nak_cg_fold_affine_loads(nir, impl, made, roots, nmade) : false;
++      progress |= nir_progress(np > 0 || folded, impl, nir_metadata_none);
+    }
+    return progress;
+ }
+@@ -2800,6 +3500,135 @@
+    return nir_shader_intrinsics_pass(nir, split_wide_global_load, nir_metadata_control_flow, NULL);
+ }
+ 
++/* On Maxwell/Pascal (sm50-69) a 32-bit multiply-add is three XMADs (see NAK's
++ * Builder::xmad_mul_to) while an add is one IADD2.  Mesa's algebraic pass only fuses
++ * iadd(imul(a, b), c) into imad when options->has_imad32 is set, which is false for
++ * these GPUs: the fusion duplicates a shared multiply into every add.  Fuse instead
++ * only a single-use imul that feeds an iadd in the same block, where replacing the
++ * multiply plus the add with one imad removes an instruction without cloning work.
++ */
++static bool
++nak_nir_fuse_single_use_imad(nir_shader *nir)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      bool this_progress = false;
++      nir_builder b = nir_builder_create(impl);
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_iadd ||
++                alu->def.bit_size != 32 || alu->def.num_components != 1)
++               continue;
++
++            for (unsigned k = 0; k < 2; k++) {
++               if (!alu->src[k].src.ssa || !alu->src[1 - k].src.ssa)
++                  continue;
++               if (nir_src_bit_size(alu->src[1 - k].src) != 32)
++                  continue;
++
++               nir_def *mul_def = alu->src[k].src.ssa;
++               if (mul_def->bit_size != 32 || mul_def->num_components != 1)
++                  continue;
++               if (!list_is_singular(&mul_def->uses))
++                  continue;
++
++               nir_alu_instr *mul = nir_def_as_alu_or_null(mul_def);
++               if (!mul || mul->op != nir_op_imul || mul->instr.block != block)
++                  continue;
++               if (!mul->src[0].src.ssa || !mul->src[1].src.ssa)
++                  continue;
++
++               nir_alu_instr *imad = nir_alu_instr_create(b.shader, nir_op_imad);
++               if (!imad)
++                  break;
++
++               nir_def_init(&imad->instr, &imad->def, 1, 32);
++               const nir_alu_src *srcs[3] = {
++                  &mul->src[0], &mul->src[1], &alu->src[1 - k],
++               };
++               for (unsigned i = 0; i < 3; i++) {
++                  imad->src[i].src = nir_src_for_ssa(srcs[i]->src.ssa);
++                  for (unsigned j = 0; j < NIR_MAX_VEC_COMPONENTS; j++)
++                     imad->src[i].swizzle[j] = srcs[i]->swizzle[j];
++               }
++
++               b.cursor = nir_before_instr(&alu->instr);
++               nir_builder_instr_insert(&b, &imad->instr);
++               nir_def_replace(&alu->def, &imad->def);
++               nir_instr_remove(&mul->instr);
++
++               this_progress = true;
++               progress = true;
++               break;
++            }
++         }
++      }
++
++      if (this_progress)
++         nir_progress(true, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
++/* Maxwell and Pascal do not keep system memory in L2, so an ordinary global load of it crosses the bus every time, and loads
++ * of one address wait for each other: a kernel that reads 20 words of settings per pixel took 1.8 s for 2144x2144 pixels.
++ * Loads the front end knows to be read-only go through the texture cache. Core Image's stitched kernels reach their settings
++ * through pointers the front end cannot trace, so look at the finished shader instead: when nothing in it can write a buffer
++ * and it has no barrier, no load can tell the difference. Image stores are allowed: Metal needs a fence before memory
++ * written through a texture may be read again. This runs last, so the flag only picks the cache and nothing is reordered.
++ * NVMTL_NAK_NO_ROCACHE=1 turns it off. */
++static bool
++nak_nir_cache_read_only_loads(nir_shader *nir, const struct nak_compiler *nak)
++{
++   if (nak->sm < 50 || nak->sm >= 70 || nir->info.stage != MESA_SHADER_COMPUTE)
++      return false;
++   const char *e = getenv("NVMTL_NAK_NO_ROCACHE");
++   if (e && e[0] == '1')
++      return false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return false;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++            if (!(nir_intrinsic_infos[op].flags & NIR_INTRINSIC_CAN_ELIMINATE) &&
++                op != nir_intrinsic_bindless_image_store)
++               return false;
++         }
++      }
++   }
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_global_nv)
++               continue;
++            const enum gl_access_qualifier access = nir_intrinsic_access(intr);
++            if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC | ACCESS_CAN_REORDER))
++               continue;
++            nir_intrinsic_set_access(intr, access | ACCESS_CAN_REORDER);
++            progress = true;
++         }
++      }
++      nir_progress(progress, impl, nir_metadata_all);
++   }
++   return progress;
++}
++
+ void
+ nak_postprocess_nir(nir_shader *nir,
+                     const struct nak_compiler *nak,
+@@ -3082,6 +3911,9 @@
+       }
+    } while (progress);
+ 
++   if (nak->sm >= 50 && nak->sm < 70)
++      OPT(nir, nak_nir_fuse_single_use_imad);
++
+    OPT(nir, nir_opt_move, nir_move_comparisons | nir_move_load_ubo);
+ 
+    if (nak->sm < 70) {
+@@ -3127,10 +3959,14 @@
+    /* The custom load-first scheduler lengthens simultaneously live values.
+     * Separate this pressure arm from the allocator cap to measure spills. */
+    if (!raw_pressure) OPT(nir, nak_cg_ldsink);
++   if (nak->sm >= 50 && nak->sm < 70)
++      OPT(nir, nak_cg_hoist_loads);
+ 
+    /* speed267: after GCM, sink_loop_incs and ldsink, which can move a uniform TEX handle back under the branch */
+    if (nak->sm >= 100 && getenv("NAK_TEX_UHANDLE") && getenv("NAK_TEX_UHANDLE")[0] == '1')
+       OPT(nir, nak_nir_rehoist_tex_uhandle);
++
++   OPT(nir, nak_nir_cache_read_only_loads, nak);
+ 
+    OPT(nir, nak_nir_remove_barriers);
+ 
+diff -ruN a/src/nouveau/compiler/nak_nir_algebraic.py b/src/nouveau/compiler/nak_nir_algebraic.py
+--- a/src/nouveau/compiler/nak_nir_algebraic.py	2026-10-31 06:57:07
++++ b/src/nouveau/compiler/nak_nir_algebraic.py	2027-01-03 00:20:50
+@@ -97,6 +97,15 @@
+             (('f2f32(contract)', (op + '(is_used_once)', (f2f16, 'a@32'))), (op, a)),
+     ]
+ 
++# Pascal and older compute half floats as f32 and convert around every
++# operation, at a quarter of the ALU rate.  Graphics shaders gain nothing from
++# the rounding in between.
++for f2f16 in ['f2f16_rtz', 'f2f16_rtne', 'f2f16']:
++    algebraic_lowering += [
++        (('f2f32', (f2f16, 'a@32')), a,
++            'nak->sm < 70 && (info->stage == MESA_SHADER_FRAGMENT || info->stage == MESA_SHADER_VERTEX)'),
++    ]
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--out', required=True, help='Output file.')
+diff -ruN a/src/nouveau/mme/mme_fermi_builder.c b/src/nouveau/mme/mme_fermi_builder.c
+--- a/src/nouveau/mme/mme_fermi_builder.c	2026-10-31 06:57:07
++++ b/src/nouveau/mme/mme_fermi_builder.c	2027-01-03 00:17:48
+@@ -349,6 +349,7 @@
+                                      struct mme_value x,
+                                      struct mme_value y)
+ {
++   mme_mov_to(b, dst, mme_zero());
+    mme_while (b, ine, x, mme_zero()) {
+       struct mme_value lsb = mme_and(b, x, mme_imm(1));
+       mme_if (b, ine, lsb, mme_zero()) {
+@@ -368,6 +369,7 @@
+                                      struct mme_value x,
+                                      struct mme_value64 y)
+ {
++   mme_mov64_to(b, dst, mme_imm64(0));
+    mme_while (b, ine, x, mme_zero()) {
+       struct mme_value lsb = mme_and(b, x, mme_imm(1));
+       mme_if (b, ine, lsb, mme_zero()) {
+diff -ruN a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c	2026-12-15 14:26:39
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c	2027-01-03 00:17:48
+@@ -1404,7 +1404,7 @@
+       struct nvk_push_descriptor_set *push_set = desc->sets[set_idx].push;
+       uint64_t push_set_addr;
+       result = nvk_cmd_buffer_upload_data(cmd, push_set->data,
+-                                          sizeof(push_set->data),
++                                          push_set->max_buffer_size,
+                                           min_cbuf_alignment,
+                                           &push_set_addr);
+       if (unlikely(result != VK_SUCCESS)) {
+@@ -1414,10 +1414,11 @@
+ 
+       struct nvk_buffer_address set_addr = {
+          .base_addr = push_set_addr,
+-         .size = sizeof(push_set->data),
++         .size = push_set->max_buffer_size,
+       };
+       nvk_descriptor_state_set_root(cmd, desc, sets[set_idx], set_addr);
+    }
++   desc->push_dirty = 0;
+ }
+ 
+ void
+diff -ruN a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
+--- a/src/nouveau/vulkan/nvk_cmd_copy.c	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_cmd_copy.c	2027-01-03 00:17:47
+@@ -304,7 +304,7 @@
+ 
+          src_layout = NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_BLOCKLINEAR;
+       } else {
+-         src_addr += copy->src.array_stride;
++         /* linear: the layer offset (offset_el.a * array_stride) is already in src_addr */
+          src_layout = NV90B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH;
+       }
+ 
+@@ -354,7 +354,7 @@
+ 
+          dst_layout = NV90B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_BLOCKLINEAR;
+       } else {
+-         dst_addr += copy->dst.array_stride;
++         /* linear: the layer offset (offset_el.a * array_stride) is already in dst_addr */
+          dst_layout = NV90B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH;
+       }
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c	2026-12-15 14:26:39
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c	2027-01-03 00:21:35
+@@ -12,6 +12,7 @@
+ #include "nvk_mme.h"
+ #include "nvk_physical_device.h"
+ #include "nvk_shader.h"
++#include "nvmtl_cfg.h"
+ 
+ #include "util/bitpack_helpers.h"
+ #include "util/compiler.h"
+@@ -252,6 +253,31 @@
+       P_INLINE_DATA(p, reg);
+    }
+ 
++   /* Mesa MR !44414 (12/12): allow ZCULL to operate reliably on vertices with
++    * position.z < 0.25 on Maxwell..Ampere when ZCULL is enabled. */
++   if (pdev->info.has_zcull_info &&
++       pdev->info.cls_eng3d >= MAXWELL_B && pdev->info.cls_eng3d < ADA_A) {
++      P_IMMD(p, NV9097, SET_ZCULL_DIR_FORMAT, {
++         .zdir = ZDIR_GREATER,
++         .zformat = ZFORMAT_ZF32_1,
++      });
++
++      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_PRIV_REG));
++      P_INLINE_DATA(p, 0);
++      P_INLINE_DATA(p, 0x8);
++      P_INLINE_DATA(p, 0x4188fc);
++
++      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_PRIV_REG));
++      P_INLINE_DATA(p, 0);
++      P_INLINE_DATA(p, 0x10000000);
++      P_INLINE_DATA(p, 0x418830);
++
++      P_IMMD(p, NV9097, SET_ZCULL_DIR_FORMAT, {
++         .zdir = ZDIR_LESS,
++         .zformat = ZFORMAT_ZF32_1,
++      });
++   }
++
+    /* Set CONSERVATIVE_RASTER_STATE to an invalid value, to ensure the
+     * hardware reg is always set the first time conservative rasterization
+     * is enabled */
+@@ -279,6 +305,28 @@
+ 
+    P_IMMD(p, NV9097, SET_CT_SELECT, { .target_count = 1 });
+ 
++   /* Pascal/Maxwell Hardware Tiled Caching (nerimoe 0019): rasterize overlapping
++    * translucent layers within 64x64 screen tiles so blending stays in L2 instead
++    * of thrashing 64-bit GDDR5 DRAM (~3x speedup for macOS Tahoe Liquid Glass).
++    * NVK_TILED=0 (env or nvrm610.conf) disables immediately. */
++   const char *tiled = nvmtl_cfg_getenv("NVK_TILED");
++   if (pdev->info.cls_eng3d >= MAXWELL_B && pdev->info.cls_eng3d < VOLTA_A &&
++       (tiled == NULL || tiled[0] != '0')) {
++      static const uint32_t mthds[][2] = {
++         { 0x0f64, 64 | 64 << 16 }, /* TiledCacheTileSize */
++         { 0x0f68, 0x00002212 },    /* TiledCacheUnknownConfig0 */
++         { 0x0f6c, 0x08080203 },    /* TiledCacheUnknownConfig1 */
++         { 0x0f70, 0x00080001 },    /* TiledCacheUnknownConfig3 */
++         { 0x1108, 0x00000008 },    /* TiledCacheUnknownConfig2 */
++         { 0x1134, 0 },             /* TiledCacheUnkFeatureEnable */
++         { 0x0f60, 1 },             /* TiledCacheEnable */
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(mthds); i++) {
++         __push_mthd_size(p, SUBC_NV9097, mthds[i][0], 0);
++         nv_push_val(p, mthds[i][0], mthds[i][1]);
++      }
++   }
++
+    /* TODO: The proprietary driver set method 0x15b4 to 0
+     * and the golden ctx set it to 1 so we should probably unset it.
+     * On the Gallium driver, the unofficial name of this is CSAA_ENABLE.
+@@ -4052,7 +4100,7 @@
+       mme_free_reg(b, val);
+ 
+       /* Check if all masks are common */
+-      struct mme_value temp = mme_add(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
++      struct mme_value temp = mme_and(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
+       mme_if(b, ine, first, temp) {
+          mme_mov_to(b, common_mask, mme_zero());
+       }
+@@ -4066,6 +4114,50 @@
+    mme_mthd(b, NV9097_SET_SINGLE_CT_WRITE_CONTROL);
+    mme_emit(b, common_mask);
+ }
++
++const struct nvk_mme_test_case nvk_mme_set_write_mask_tests[] = {{
++   .params = (uint32_t[]) { 1, 0x0 },
++   .expected = (struct nvk_mme_mthd_data[]) {
++      { NV9097_SET_CT_WRITE(0), 0x0000 },
++      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
++      { }
++   },
++}, {
++   .params = (uint32_t[]) { 1, 0xf },
++   .expected = (struct nvk_mme_mthd_data[]) {
++      { NV9097_SET_CT_WRITE(0), 0x1111 },
++      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
++      { }
++   },
++}, {
++   .params = (uint32_t[]) { 8, 0x0f0f8421 },
++   .expected = (struct nvk_mme_mthd_data[]) {
++      { NV9097_SET_CT_WRITE(0), 0x0001 },
++      { NV9097_SET_CT_WRITE(1), 0x0010 },
++      { NV9097_SET_CT_WRITE(2), 0x0100 },
++      { NV9097_SET_CT_WRITE(3), 0x1000 },
++      { NV9097_SET_CT_WRITE(4), 0x1111 },
++      { NV9097_SET_CT_WRITE(5), 0x0000 },
++      { NV9097_SET_CT_WRITE(6), 0x1111 },
++      { NV9097_SET_CT_WRITE(7), 0x0000 },
++      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 0 },
++      { }
++   },
++}, {
++   .params = (uint32_t[]) { 8, 0xffffffff },
++   .expected = (struct nvk_mme_mthd_data[]) {
++      { NV9097_SET_CT_WRITE(0), 0x1111 },
++      { NV9097_SET_CT_WRITE(1), 0x1111 },
++      { NV9097_SET_CT_WRITE(2), 0x1111 },
++      { NV9097_SET_CT_WRITE(3), 0x1111 },
++      { NV9097_SET_CT_WRITE(4), 0x1111 },
++      { NV9097_SET_CT_WRITE(5), 0x1111 },
++      { NV9097_SET_CT_WRITE(6), 0x1111 },
++      { NV9097_SET_CT_WRITE(7), 0x1111 },
++      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
++      { }
++   },
++}, {}};
+ 
+ static void
+ nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)
+diff -ruN a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c	2027-01-03 00:21:36
+@@ -12,6 +12,10 @@
+ 
+ #include "vk_format.h"
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include "nvmtl_cfg.h"
++
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90c0.h"
+ #include "nv_push_clb197.h"
+@@ -421,6 +425,110 @@
+    nvk_meta_end_compute(cmd, &save);
+ }
+ 
++
++/* Full-image copies of a 4-byte colour format between GOB-tiled 2D images and linear buffers are plain byte moves;
++ * the copy engine (NV90B5 LAUNCH_DMA) moves blocklinear data directly.  The meta path copies through a compute
++ * shader tile by tile, several times slower on the legacy-RM GP108 stack for these frames (PowerPoint's 3000x2000
++ * slideshow blit and surface readback).  Other formats, sub-regions, linear and compressed images keep the meta
++ * path.  NVK_CE_COPY=0 turns this off (kept only for processes that keep their environment). */
++static bool
++nvk_ce_copy_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_CE_COPY");
++      on = !(e && e[0] == '0');
++   }
++   return on;
++}
++
++static bool
++nvk_copy_ce_image_ok(const struct nvk_image *img, VkFormat format)
++{
++   if (img == NULL || img->is_compressed)
++      return false;
++   if (img->vk.image_type != VK_IMAGE_TYPE_2D ||
++       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
++       img->plane_count != 1)
++      return false;
++   if (vk_format_is_depth_or_stencil(format) ||
++       vk_format_is_compressed(format) ||
++       vk_format_get_ycbcr_info(format) != NULL)
++      return false;
++   if (vk_format_get_blocksize(format) != 4)
++      return false;
++
++   const struct nvk_image_plane *plane = &img->planes[0];
++   return plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_FERMI_COLOR;
++}
++
++static bool
++nvk_copy_ce_region_ok(const struct nvk_image *img, VkFormat format,
++                      const VkImageSubresourceLayers *sub,
++                      VkOffset3D offset, VkExtent3D extent)
++{
++   if (!nvk_copy_ce_image_ok(img, format))
++      return false;
++   if (sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
++      return false;
++   if (sub->mipLevel != 0 || sub->baseArrayLayer != 0 || sub->layerCount != 1)
++      return false;
++   if (offset.x != 0 || offset.y != 0 || offset.z != 0)
++      return false;
++   return extent.width == img->vk.extent.width &&
++          extent.height == img->vk.extent.height &&
++          extent.depth == 1;
++}
++
++static bool
++nvk_copy_memory_ce_ok(const struct nvk_image *img,
++                      const VkCopyDeviceMemoryImageInfoKHR *info)
++{
++   if (!info->regionCount)
++      return false;
++   for (uint32_t r = 0; r < info->regionCount; r++) {
++      const VkDeviceMemoryImageCopyKHR *reg = &info->pRegions[r];
++      if (!nvk_copy_ce_region_ok(img, img->vk.format, &reg->imageSubresource,
++                                 reg->imageOffset, reg->imageExtent))
++         return false;
++      const uint32_t row_stride_B =
++         (reg->addressRowLength ? reg->addressRowLength : reg->imageExtent.width) * 4u;
++      if (row_stride_B % 16 || (reg->addressRange.address & 15))
++         return false;
++   }
++   return true;
++}
++
++static bool
++nvk_copy_image_ce_ok(const struct nvk_image *src, const struct nvk_image *dst,
++                     const VkCopyImageInfo2 *info)
++{
++   if (!info->regionCount || src->vk.format != dst->vk.format)
++      return false;
++   if (!nvk_copy_ce_image_ok(src, src->vk.format) ||
++       !nvk_copy_ce_image_ok(dst, dst->vk.format))
++      return false;
++   if (src->vk.extent.width != dst->vk.extent.width ||
++       src->vk.extent.height != dst->vk.extent.height)
++      return false;
++   for (uint32_t r = 0; r < info->regionCount; r++) {
++      const VkImageCopy2 *reg = &info->pRegions[r];
++      if (!nvk_copy_ce_region_ok(src, src->vk.format, &reg->srcSubresource,
++                                 reg->srcOffset, reg->extent) ||
++          !nvk_copy_ce_region_ok(dst, dst->vk.format, &reg->dstSubresource,
++                                 reg->dstOffset, reg->extent))
++         return false;
++   }
++   return true;
++}
++
++static void
++nvk_copy_log_ce(int which, const struct nvk_image *img)
++{
++   (void)which;
++   (void)img;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                             const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+@@ -429,7 +537,10 @@
+    VK_FROM_HANDLE(nvk_image, src, pCopyMemoryInfo->image);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
++   if (nvk_ce_copy_enabled() && nvk_copy_memory_ce_ok(src, pCopyMemoryInfo)) {
++      nvk_copy_log_ce(0, src);
++      nvk_cmd_copy_image_to_memory_ce(cmd, pCopyMemoryInfo);
++   } else if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+        nvk_meta_image_copy_compute_supported(src)) {
+       nvk_cmd_copy_image_to_memory_meta(cmd, pCopyMemoryInfo);
+    } else {
+@@ -463,7 +574,10 @@
+    VK_FROM_HANDLE(nvk_image, dst, pCopyMemoryInfo->image);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
++   if (nvk_ce_copy_enabled() && nvk_copy_memory_ce_ok(dst, pCopyMemoryInfo)) {
++      nvk_copy_log_ce(1, dst);
++      nvk_cmd_copy_memory_to_image_ce(cmd, pCopyMemoryInfo);
++   } else if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+        nvk_meta_image_copy_gfx_supported(dst)) {
+       nvk_cmd_copy_memory_to_image_meta(cmd, pCopyMemoryInfo,
+                                         VK_PIPELINE_BIND_POINT_GRAPHICS);
+@@ -520,7 +634,10 @@
+    bool is_depth_to_color = !vk_format_is_depth_or_stencil(dst->vk.format) &&
+                             vk_format_is_depth_or_stencil(src->vk.format);
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
++   if (nvk_ce_copy_enabled() && nvk_copy_image_ce_ok(src, dst, pCopyImageInfo)) {
++      nvk_copy_log_ce(2, src);
++      nvk_cmd_copy_image_ce(cmd, pCopyImageInfo);
++   } else if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+        nvk_meta_image_copy_gfx_supported(src) &&
+        nvk_meta_image_copy_gfx_supported(dst) && !is_depth_to_color) {
+       nvk_cmd_copy_image_meta(cmd, pCopyImageInfo,
+diff -ruN a/src/nouveau/vulkan/nvk_cubin.c b/src/nouveau/vulkan/nvk_cubin.c
+--- a/src/nouveau/vulkan/nvk_cubin.c	2026-12-15 14:26:46
++++ b/src/nouveau/vulkan/nvk_cubin.c	2027-01-03 00:20:50
+@@ -532,6 +532,7 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   p_atomic_inc(&dev->shader_heap_update_count);
+    function->upload_size = function->info->code_size;
+    function->max_warps_per_sm = nak_max_warps_per_sm(function->info->gpr_count, nak);
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c	2026-12-15 14:26:38
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c	2027-01-03 00:17:49
+@@ -59,6 +59,8 @@
+    w->layout = layout;
+    w->set_map = push_set->data;
+    w->set_size_B = sizeof(push_set->data);
++
++   push_set->max_buffer_size = layout->max_buffer_size;
+ }
+ 
+ static void
+@@ -863,7 +865,7 @@
+ 
+    struct nvk_descriptor_writer w;
+    nvk_descriptor_writer_init_set(pdev, &w, set);
+-   for (uint32_t b = 0; b < layout->binding_count; b++) {
++   for (uint32_t b = 0; b < layout->immutable_sampler_binding_end; b++) {
+       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+           layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+          continue;
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set.h b/src/nouveau/vulkan/nvk_descriptor_set.h
+--- a/src/nouveau/vulkan/nvk_descriptor_set.h	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_descriptor_set.h	2027-01-03 00:17:48
+@@ -63,6 +63,7 @@
+ 
+ struct nvk_push_descriptor_set {
+    uint8_t data[NVK_PUSH_DESCRIPTOR_SET_SIZE];
++   uint32_t max_buffer_size;
+ };
+ 
+ void
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c	2026-12-15 14:26:38
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c	2027-01-03 00:17:49
+@@ -279,6 +279,8 @@
+       uint8_t max_plane_count = 1;
+ 
+       if (binding_has_immutable_samplers(binding)) {
++         layout->immutable_sampler_binding_end =
++            MAX2(layout->immutable_sampler_binding_end, b + 1);
+          layout->binding[b].immutable_samplers = samplers;
+          samplers += binding->descriptorCount;
+          for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_set_layout.h b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.h	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.h	2027-01-03 00:17:49
+@@ -60,6 +60,11 @@
+    /* Number of bindings in this descriptor set */
+    uint32_t binding_count;
+ 
++   /* One past the last binding with immutable samplers (0 if none): binding
++    * numbers can be sparse, so binding_count may be large.
++    */
++   uint32_t immutable_sampler_binding_end;
++
+    /* Address to the embedded sampler descriptor buffer.
+     *
+     * This is allocated from nvk_device::heap and has the size
+diff -ruN a/src/nouveau/vulkan/nvk_descriptor_table.c b/src/nouveau/vulkan/nvk_descriptor_table.c
+--- a/src/nouveau/vulkan/nvk_descriptor_table.c	2026-12-15 14:26:38
++++ b/src/nouveau/vulkan/nvk_descriptor_table.c	2027-01-03 00:20:50
+@@ -164,6 +164,7 @@
+                                   uint32_t *index_out)
+ {
+    VkResult result;
++   bool grow_failed = false;
+ 
+    while (1) {
+       uint32_t index;
+@@ -173,7 +174,8 @@
+        */
+       const bool can_take_fresh = table->next_desc < table->max_alloc;
+       if (table->free_count > 0 &&
+-          (table->free_count > table->free_quarantine || !can_take_fresh)) {
++          (table->free_count > table->free_quarantine || !can_take_fresh ||
++           grow_failed)) {
+          index = table->free_table[table->free_head];
+          table->free_head = (table->free_head + 1) % table->alloc;
+          table->free_count--;
+@@ -187,8 +189,12 @@
+ 
+          result = nvk_descriptor_table_grow_locked(dev, table,
+                                                    table->alloc * 2);
+-         if (result != VK_SUCCESS)
+-            return result;
++         if (result != VK_SUCCESS) {
++            if (table->free_count == 0)
++               return result;
++            grow_failed = true;
++            continue;
++         }
+ 
+          assert(table->next_desc < table->alloc);
+          index = table->next_desc++;
+diff -ruN a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
+--- a/src/nouveau/vulkan/nvk_device.h	2026-12-15 14:26:38
++++ b/src/nouveau/vulkan/nvk_device.h	2027-01-03 00:20:50
+@@ -61,6 +61,7 @@
+    struct nvk_heap qmd_heap;
+    struct nvk_slm_area slm;
+    struct nvkmd_mem *vab_memory;
++   uint64_t shader_heap_update_count;
+ 
+    struct u_printf_ctx printf;
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_heap.c b/src/nouveau/vulkan/nvk_heap.c
+--- a/src/nouveau/vulkan/nvk_heap.c	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_heap.c	2027-01-03 00:21:35
+@@ -13,14 +13,40 @@
+ #include "nv_push.h"
+ #include "nv_push_cl90b5.h"
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include "nvmtl_cfg.h"
++
++/* NVMTL: compact the pre-Volta contiguous shader heap VA reservation (default 256 MiB
++ * instead of 4 GiB) to cut device creation/teardown overhead. NVK_SHADER_HEAP_MB overrides
++ * (power of two in 1..4096; 4096 restores the 4 GiB arena). */
++static uint64_t
++nvk_shader_heap_max_B(void)
++{
++   static uint64_t size_B;
++   if (size_B)
++      return size_B;
++   unsigned mb = 256;
++   const char *env = nvmtl_cfg_getenv("NVK_SHADER_HEAP_MB");
++   if (env && env[0]) {
++      char *end = NULL;
++      unsigned long v = strtoul(env, &end, 10);
++      if (end && *end == '\0' && v >= 1 && v <= 4096 && (v & (v - 1)) == 0)
++         mb = (unsigned)v;
++   }
++   size_B = (uint64_t)mb << 20;
++   return size_B;
++}
++
+ VkResult
+ nvk_heap_init(struct nvk_device *dev, struct nvk_heap *heap,
+               enum nvkmd_mem_flags mem_flags,
+               enum nvkmd_mem_map_flags map_flags,
+               uint32_t overalloc, bool contiguous)
+ {
++   const uint64_t max_size_B = contiguous ? nvk_shader_heap_max_B() : NVK_MEM_ARENA_MAX_SIZE;
+    VkResult result = nvk_mem_arena_init(dev, &heap->arena, mem_flags, map_flags,
+-                                        contiguous, NVK_MEM_ARENA_MAX_SIZE);
++                                        contiguous, max_size_B);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_instance.h b/src/nouveau/vulkan/nvk_instance.h
+--- a/src/nouveau/vulkan/nvk_instance.h	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_instance.h	2027-01-03 00:17:47
+@@ -28,7 +28,11 @@
+ static inline uint32_t
+ nvk_min_ssbo_alignment(const struct nvk_instance *instance)
+ {
+-   return instance->drirc.misc.ssbo_align_4b ? 4 : 16;
++   /* Metal binds storage buffers at 4-byte offsets (MPSMatrix binds pivot index sub-buffers at +4); the
++    * 4-byte mode upstream provides for vkd3d (ssbo_align_4b) keeps the full 64-bit descriptor base_addr,
++    * so expose it for every application instead of binding such offsets to the dummy buffer. */
++   (void)instance;
++   return 4;
+ }
+ 
+ #endif
+diff -ruN a/src/nouveau/vulkan/nvk_mme.c b/src/nouveau/vulkan/nvk_mme.c
+--- a/src/nouveau/vulkan/nvk_mme.c	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_mme.c	2027-01-03 00:17:48
+@@ -49,6 +49,7 @@
+    [NVK_MME_SET_SHADING_RATE_CONTROL]      = nvk_mme_set_shading_rate_control_tests,
+    [NVK_MME_SET_ANTI_ALIAS]                = nvk_mme_set_anti_alias_tests,
+    [NVK_MME_SET_STATISTICS_COUNTERS]       = nvk_mme_set_statistics_counters_tests,
++   [NVK_MME_SET_WRITE_MASK]                = nvk_mme_set_write_mask_tests,
+ };
+ 
+ uint32_t *
+diff -ruN a/src/nouveau/vulkan/nvk_mme.h b/src/nouveau/vulkan/nvk_mme.h
+--- a/src/nouveau/vulkan/nvk_mme.h	2026-10-31 06:57:07
++++ b/src/nouveau/vulkan/nvk_mme.h	2027-01-03 00:17:48
+@@ -289,6 +289,7 @@
+ extern const struct nvk_mme_test_case nvk_mme_set_shading_rate_control_tests[];
+ extern const struct nvk_mme_test_case nvk_mme_set_anti_alias_tests[];
+ extern const struct nvk_mme_test_case nvk_mme_set_statistics_counters_tests[];
++extern const struct nvk_mme_test_case nvk_mme_set_write_mask_tests[];
+ 
+ void nvk_test_all_mmes(const struct nv_device_info *devinfo);
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c	2026-12-25 09:45:01
++++ b/src/nouveau/vulkan/nvk_physical_device.c	2027-01-03 00:17:48
+@@ -837,12 +837,12 @@
+       /* VK_EXT_shader_atomic_float */
+       .shaderBufferFloat32Atomics = true,
+       .shaderBufferFloat32AtomicAdd = true,
+-      .shaderBufferFloat64Atomics = true,
+-      .shaderBufferFloat64AtomicAdd = true,
++      .shaderBufferFloat64Atomics = info->cls_eng3d >= TURING_A,
++      .shaderBufferFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
+       .shaderSharedFloat32Atomics = true,
+       .shaderSharedFloat32AtomicAdd = true,
+-      .shaderSharedFloat64Atomics = true,
+-      .shaderSharedFloat64AtomicAdd = true,
++      .shaderSharedFloat64Atomics = info->cls_eng3d >= TURING_A,
++      .shaderSharedFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
+       .shaderImageFloat32Atomics = true,
+       .shaderImageFloat32AtomicAdd = true,
+       .sparseImageFloat32Atomics = true,
+diff -ruN a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+--- a/src/nouveau/vulkan/nvk_queue.c	2026-12-27 12:44:08
++++ b/src/nouveau/vulkan/nvk_queue.c	2027-01-03 00:21:35
+@@ -414,6 +414,45 @@
+ }
+ 
+ static VkResult
++nvk_queue_flush_shader_heap(struct nvk_queue *queue)
++{
++   struct nvk_device *dev = nvk_queue_device(queue);
++   nvk_heap_flush_maps(dev, &dev->shader_heap);
++
++   if (!(queue->engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE)))
++      return VK_SUCCESS;
++
++   const uint64_t shader_heap_update_count =
++      p_atomic_read(&dev->shader_heap_update_count);
++
++   if (queue->shader_heap_update_count == shader_heap_update_count)
++      return VK_SUCCESS;
++
++   uint32_t push_data[1];
++   struct nv_push push;
++   nv_push_init(&push, push_data, 1,
++                nvk_queue_subchannels_from_engines(queue->engines));
++   struct nv_push *p = &push;
++
++   if (queue->engines & NVKMD_ENGINE_3D) {
++      P_IMMD_WORD(p, NVA097, INVALIDATE_SHADER_CACHES_NO_WFI, {
++         .instruction = INSTRUCTION_TRUE,
++      });
++   } else if (queue->engines & NVKMD_ENGINE_COMPUTE) {
++      P_IMMD_WORD(p, NVA0C0, INVALIDATE_SHADER_CACHES_NO_WFI, {
++         .instruction = INSTRUCTION_TRUE,
++      });
++   }
++
++   VkResult result = nvk_queue_push(queue, p);
++   if (result != VK_SUCCESS)
++      return result;
++
++   queue->shader_heap_update_count = shader_heap_update_count;
++   return result;
++}
++
++static VkResult
+ nvk_queue_submit_exec(struct nvk_queue *queue,
+                       struct vk_queue_submit *submit)
+ {
+@@ -423,8 +462,11 @@
+    if (submit->command_buffer_count > 0) {
+       nvk_descriptor_table_flush_map(dev, &dev->images);
+       nvk_descriptor_table_flush_map(dev, &dev->samplers);
+-      nvk_heap_flush_maps(dev, &dev->shader_heap);
+       assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
++
++      result = nvk_queue_flush_shader_heap(queue);
++      if (result != VK_SUCCESS)
++         return result;
+ 
+       result = nvk_queue_heap_state_bind_dev_heaps(queue);
+       if (result != VK_SUCCESS)
+diff -ruN a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
+--- a/src/nouveau/vulkan/nvk_queue.h	2026-12-25 09:33:18
++++ b/src/nouveau/vulkan/nvk_queue.h	2027-01-03 00:20:50
+@@ -50,6 +50,8 @@
+    /* CB0 for all draw commands on this queue */
+    struct nvkmd_mem *draw_cb0;
+ 
++   uint64_t shader_heap_update_count;
++
+    /* Context restore push fragments for shared-GR backends (nvkmd/xnu) */
+    uint32_t *restore_init;
+    uint32_t restore_init_dw;
+diff -ruN a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+--- a/src/nouveau/vulkan/nvk_shader.c	2026-12-25 09:46:23
++++ b/src/nouveau/vulkan/nvk_shader.c	2027-01-03 00:20:50
+@@ -95,7 +95,7 @@
+    const uint64_t as_off = (as_s != NULL && as_s[0] == '0') ? 1 : 0;
+    return (no_cbufs ? 1 << 12 : 0)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+-      | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
++      | (1 << 14) /* nvk_min_ssbo_alignment is always 4 (nvk_instance.h); keeps the cache key distinct */
+       | (as_off << 15)
+       | (nak_flags << 48);
+ }
+@@ -780,6 +780,7 @@
+                                      total_size, alignment,
+                                      &shader->upload_addr);
+    if (result == VK_SUCCESS) {
++      p_atomic_inc(&dev->shader_heap_update_count);
+       shader->upload_size = total_size;
+ #ifdef __APPLE__
+       nvkmd_xnu_note_code(dev->nvkmd, shader->upload_addr + code_offset,
+@@ -1022,8 +1023,10 @@
+       }
+ 
+       P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
+-         .z_min_unbounded_enable = shader->info.fs.writes_depth,
+-         .z_max_unbounded_enable = shader->info.fs.writes_depth,
++         .z_min_unbounded_enable =
++            shader->info.fs.writes_depth && !shader->info.fs.z_min_bounded,
++         .z_max_unbounded_enable =
++            shader->info.fs.writes_depth && !shader->info.fs.z_max_bounded,
+       });
+ 
+       if (pdev->info.cls_eng3d >= TURING_A) {
+diff -ruN a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h	2026-12-20 18:21:21
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h	2027-01-03 00:20:50
+@@ -154,6 +154,9 @@
+    FILE *trace;
+    char *trace_path;
+    uint64_t exec_seq;
++   /* Monotonic highest kernel submit seq in native mode (used by nvkmd_nvrm_fence_snapshot
++    * so shared cmd-pool slabs never reuse pushbuffers still in flight on the GPU). */
++   uint64_t submitted_seq;
+    /* Compute program region (SET_PROGRAM_REGION_A/B) seen in pushes; Pascal
+     * QMD program offsets are relative to it. */
+    uint64_t prog_region;
+diff -ruN a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c	2026-12-25 09:32:52
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c	2027-01-03 00:20:50
+@@ -366,8 +366,14 @@
+       }
+       uint64_t seq = 0;
+       VkResult r = nvkmd_xnu_native_exec(dev, ctx, log_obj, exec_count, execs, &seq);
+-      if (r == VK_SUCCESS && seq != 0)
++      if (r == VK_SUCCESS && seq != 0) {
+          ctx->last_seq = seq;
++         uint64_t prev = __atomic_load_n(&dev->submitted_seq, __ATOMIC_RELAXED);
++         while (seq > prev &&
++                !__atomic_compare_exchange_n(&dev->submitted_seq, &prev, seq, true,
++                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++            ;
++      }
+       return r;
+    }
+ 
+diff -ruN a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c	2026-12-25 10:00:55
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c	2027-01-03 00:20:50
+@@ -315,7 +315,9 @@
+    if (_dev == NULL || _dev->ops != &nvkmd_xnu_dev_ops)
+       return;
+    struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
+-   uint64_t seq = __atomic_load_n(&dev->exec_seq, __ATOMIC_ACQUIRE);
++   uint64_t seq = dev->native
++      ? __atomic_load_n(&dev->submitted_seq, __ATOMIC_ACQUIRE)
++      : __atomic_load_n(&dev->exec_seq, __ATOMIC_ACQUIRE);
+    if (seq == 0)
+       return;
+    simple_mtx_lock(&g_xnu_fence_lock);
+@@ -346,7 +348,7 @@
+       struct nvkmd_xnu_dev *dev = g_xnu_fence_devs[i];
+       if (dev == NULL || g_xnu_fence_gens[i] != f->gen[i]) continue;
+       uint32_t done = __atomic_load_n(&dev->completed_seq, __ATOMIC_ACQUIRE);
+-      if ((int32_t)(done - (uint32_t)f->seq[i]) < 0) {
++      if (done == 0 || (int32_t)(done - (uint32_t)f->seq[i]) < 0) {
+          passed = false;
+          break;
+       }
+diff -ruN a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c	2026-12-27 12:44:08
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c	2027-01-03 00:21:35
+@@ -401,20 +401,27 @@
+    bool zc_enable = (zc_env && zc_env[0] == '1') ? true
+                   : (zc_env && zc_env[0] == '0') ? false
+                   : !is_ws;
+-   if (zc_enable && pdev->native && pdev->base.dev_info.chipset == 0x137 &&
+-       pdev->base.dev_info.gpc_count == 2 && pdev->base.dev_info.tpc_count == 5) {
++   if (zc_enable && pdev->native &&
++       (pdev->base.dev_info.chipset == 0x137 || pdev->base.dev_info.chipset == 0x138) &&
++       pdev->base.dev_info.gpc_count >= 1 && pdev->base.dev_info.gpc_count <= 2 &&
++       pdev->base.dev_info.tpc_count >= 1 && pdev->base.dev_info.tpc_count <= 6) {
++      const uint32_t gpc = pdev->base.dev_info.gpc_count;
++      const uint32_t tpc = pdev->base.dev_info.tpc_count;
++      const uint32_t ctxsw_sz = (pdev->base.dev_info.chipset == 0x138 && gpc == 1) ? 0x18400 : 0x50400;
++      const uint32_t byte_mult = 64u * gpc;
++      const uint32_t aliquot_tot = (ctxsw_sz - 0x400u) / byte_mult;
+       pdev->base.dev_info.zcull_info = (struct nv_zcull_device_info) {
+-         .width_align_pixels = 80,            /* 16 * 5 TPC banks */
++         .width_align_pixels = 16u * tpc,
+          .height_align_pixels = 32,
+-         .pixel_squares_by_aliquots = 1280,   /* 256 * 5 TPC banks */
+-         .aliquot_total = 2560,               /* 2560 * 128 B = 0x50000 <= sZcull 0x50400 */
+-         .zcull_region_byte_multiplier = 128, /* 64 * 2 GPCs */
+-         .zcull_region_header_size = 256,     /* >= 32 * 2 GPCs (safe margin) */
+-         .zcull_subregion_header_size = 768,  /* >= 192 * 2 GPCs (safe margin) */
++         .pixel_squares_by_aliquots = 256u * tpc,
++         .aliquot_total = aliquot_tot,
++         .zcull_region_byte_multiplier = byte_mult,
++         .zcull_region_header_size = 128u * gpc,
++         .zcull_subregion_header_size = 384u * gpc,
+          .subregion_count = 16,
+-         .subregion_width_align_pixels = 80,
++         .subregion_width_align_pixels = 16u * tpc,
+          .subregion_height_align_pixels = 64,
+-         .ctxsw_size = 0x50400,
++         .ctxsw_size = ctxsw_sz,
+          .ctxsw_align = 4096,
+       };
+       pdev->base.dev_info.has_zcull_info = true;
+diff -ruN a/src/vulkan/runtime/vk_instance.c b/src/vulkan/runtime/vk_instance.c
+--- a/src/vulkan/runtime/vk_instance.c	2026-10-31 06:57:07
++++ b/src/vulkan/runtime/vk_instance.c	2027-01-03 00:17:47
+@@ -307,9 +307,18 @@
+    if (name == NULL)
+       return NULL;
+ 
++#if defined(__APPLE__)
++/* NVMTL: weak entrypoint stubs are real pointers in the table; an unimplemented entrypoint must
++ * still read as NULL here, as it did when the unresolved weak import was zero. */
+ #define LOOKUP_VK_ENTRYPOINT(entrypoint) \
++   if (strcmp(name, "vk" #entrypoint) == 0) { \
++      PFN_vkVoidFunction func = (PFN_vkVoidFunction)entrypoints->entrypoint; \
++      return func != NULL && !vk_function_is_stub(func) ? func : NULL; }
++#else
++#define LOOKUP_VK_ENTRYPOINT(entrypoint) \
+    if (strcmp(name, "vk" #entrypoint) == 0) \
+       return (PFN_vkVoidFunction)entrypoints->entrypoint
++#endif
+ 
+    LOOKUP_VK_ENTRYPOINT(EnumerateInstanceExtensionProperties);
+    LOOKUP_VK_ENTRYPOINT(EnumerateInstanceLayerProperties);
+diff -ruN a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+--- a/src/vulkan/runtime/vk_meta_copy_fill_update.c	2026-10-31 06:57:07
++++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c	2027-01-03 00:20:50
+@@ -1072,8 +1072,11 @@
+     * that's fine because we pass a write_mask to store_global.
+     */
+    assert(texel->num_components >= comp_count);
++   /* Buffer offsets and strides are whole texels. Without this the store is split into one per component, and on hardware
++    * that does not cache system memory each of them is a bus request of its own. */
+    nir_store_global(b, texel, copy_img_buf_addr(b, buf_pfmt, copy_id),
+-                    .write_mask = nir_component_mask(comp_count));
++                    .write_mask = nir_component_mask(comp_count),
++                    .align_mul = 1 << (ffs(blk_sz) - 1));
+ 
+    nir_pop_if(b, NULL);
+ 
+@@ -2503,7 +2506,10 @@
+    nir_def *dst_addr = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 8));
+    nir_def *data = nir_load_global(b, chunk_comp_count, chunk_bit_size,
+                                          nir_iadd(b, src_addr, offset),
+-                                         .align_mul = chunk_bit_size / 8);
++                                         /* The chunk's alignment, as for the store below. With the alignment of one
++                                          * component a backend splits a 16-byte load into four, and each of them is
++                                          * a request of its own on the bus when the source is system memory. */
++                                         .align_mul = key->chunk_size);
+ 
+    nir_store_global(b, data, nir_iadd(b, dst_addr, offset),
+                           .align_mul = key->chunk_size);
+diff -ruN a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
+--- a/src/vulkan/util/vk_dispatch_table_gen.py	2026-10-31 06:57:07
++++ b/src/vulkan/util/vk_dispatch_table_gen.py	2027-01-03 00:17:47
+@@ -69,6 +69,10 @@
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
+ #endif
+ 
++#if defined(__APPLE__)
++bool vk_function_is_stub(PFN_vkVoidFunction func);
++#endif
++
+ <%def name="dispatch_table(entrypoints)">
+ % for e in entrypoints:
+   % if e.alias:
+@@ -567,6 +571,58 @@
+    }
+ }
+ 
++#if defined(__APPLE__)
++/* NVMTL: the entrypoint generators emit hidden weak stub definitions of every entrypoint into the
++ * __TEXT,__vkstub section so that Mach-O has no unresolved weak imports at dlopen time (each one
++ * costs a slow dyld lookup across all loaded images). Pointers into that section are stubs and must
++ * not enter a dispatch table, exactly like the MSVC alternatename stubs are skipped there. */
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include <pthread.h>
++
++VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
++
++__attribute__((section("__TEXT,__vkstub"), used))
++VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
++{
++   UNREACHABLE("Entrypoint not implemented");
++}
++
++static uintptr_t g_vk_stub_lo, g_vk_stub_hi;
++
++static void vk_stub_range_init(void)
++{
++   Dl_info di;
++   if (!dladdr((const void *)&vk_stub_range_init, &di) || !di.dli_fbase)
++      return;
++   const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
++   if (mh->magic != MH_MAGIC_64)
++      return;
++   const struct load_command *lc = (const struct load_command *)(mh + 1);
++   for (uint32_t i = 0; i < mh->ncmds; i++) {
++      if (lc->cmd == LC_SEGMENT_64) {
++         const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
++         const struct section_64 *sec = (const struct section_64 *)(seg + 1);
++         for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
++            if (!strncmp(sec->sectname, "__vkstub", sizeof(sec->sectname))) {
++               g_vk_stub_lo = (uintptr_t)di.dli_fbase + (uintptr_t)sec->addr;
++               g_vk_stub_hi = g_vk_stub_lo + (uintptr_t)sec->size;
++            }
++         }
++      }
++      lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
++   }
++}
++
++bool vk_function_is_stub(PFN_vkVoidFunction func)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, vk_stub_range_init);
++   uintptr_t p = (uintptr_t)func;
++   return g_vk_stub_hi && p >= g_vk_stub_lo && p < g_vk_stub_hi;
++}
++#endif
++
+ #ifdef _MSC_VER
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ {
+@@ -612,6 +668,8 @@
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (entry[i] == NULL || vk_function_is_stub(entry[i]))
+ #else
+             if (entry[i] == NULL)
+ #endif
+@@ -626,6 +684,8 @@
+ #ifdef _MSC_VER
+             assert(entry[i] != NULL);
+             if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
++#elif defined(__APPLE__)
++            if (disp[disp_index] == NULL && entry[i] != NULL && !vk_function_is_stub(entry[i]))
+ #else
+             if (disp[disp_index] == NULL)
+ #endif
+diff -ruN a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+--- a/src/vulkan/util/vk_entrypoints_gen.py	2026-10-31 06:57:07
++++ b/src/vulkan/util/vk_entrypoints_gen.py	2027-01-03 00:17:47
+@@ -158,6 +158,53 @@
+ #define VK_ENTRY_USE_WEAK 1
+ #include "${header}"
+ 
++/* NVMTL: on Mach-O, unresolved weak imports make dyld search every loaded image for each entrypoint
++ * symbol at dlopen time (thousands of symbols, hundreds of milliseconds per process). Define every
++ * entrypoint weakly into one section instead; a real implementation elsewhere in the image overrides
++ * the weak definition, and the dispatch table builders skip pointers into __vkstub, so unimplemented
++ * entrypoints still resolve to NULL. */
++#if defined(__APPLE__)
++VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
++% if gen_weak:
++% for p in instance_prefixes:
++% for e in instance_entrypoints:
++% if e.guard is not None:
++#ifdef ${e.guard}
++% endif
++__attribute__((weak, visibility("hidden"), section("__TEXT,__vkstub")))
++VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) { __builtin_trap(); }
++% if e.guard is not None:
++#endif
++% endif
++% endfor
++% endfor
++% for p in physical_device_prefixes:
++% for e in physical_device_entrypoints:
++% if e.guard is not None:
++#ifdef ${e.guard}
++% endif
++__attribute__((weak, visibility("hidden"), section("__TEXT,__vkstub")))
++VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) { __builtin_trap(); }
++% if e.guard is not None:
++#endif
++% endif
++% endfor
++% endfor
++% for p in device_prefixes:
++% for e in device_entrypoints:
++% if e.guard is not None:
++#ifdef ${e.guard}
++% endif
++__attribute__((weak, visibility("hidden"), section("__TEXT,__vkstub")))
++VKAPI_ATTR ${e.return_type} VKAPI_CALL ${p}_${e.name}(${e.decl_params()}) { __builtin_trap(); }
++% if e.guard is not None:
++#endif
++% endif
++% endfor
++% endfor
++% endif
++#endif
++
+ /* Weak aliases for all potential implementations. These will resolve to
+  * NULL if they're not defined, which lets the resolve_entrypoint() function
+  * either pick the correct entry point.
+@@ -209,7 +256,7 @@
+     % endif
+     .${e.name} = ${p}_${e.name},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__APPLE__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+@@ -226,7 +273,7 @@
+     % endif
+     .${e.name} = ${tmpl_prefix}_${e.name}${v},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__APPLE__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif

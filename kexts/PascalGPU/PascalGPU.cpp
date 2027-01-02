@@ -664,6 +664,7 @@ private:
     bool nvVram();
     bool nvIdle(uint32_t tmoMs);
     bool nvChanIdle(NvChan &ch, uint32_t tmoMs);
+    bool nvChanWaitIdleUnlocked(uint32_t cid, uint32_t tmoMs);
     bool nvTlb(uint32_t pd3 = 0);
     int nvSlot(uint32_t cid, uint64_t handle) const;
     uint32_t nvTable();
@@ -4972,6 +4973,41 @@ bool PascalGPU::nvChanIdle(NvChan &ch, uint32_t tmoMs) {
 
 bool PascalGPU::nvIdle(uint32_t tmoMs) { return nvChanIdle(fNvCh[0], tmoMs); }
 
+// 0.46.41: wait for cid's hardware channel to go idle while dropping fCmdLock between polls whenever the
+// channel is actually busy, so a background app's nvUnbind/nvBoFree never stalls WindowServer on channel 0.
+// Called with fCmdLock held; returns with fCmdLock held (and fV refreshed on true).
+bool PascalGPU::nvChanWaitIdleUnlocked(uint32_t cid, uint32_t tmoMs) {
+    const uint64_t t0 = nowNs();
+    uint64_t step250us = 0;
+    nanoseconds_to_absolutetime(250000ull, &step250us);
+    for (uint32_t i = 0;; i++) {
+        if (!fNvMap || !fNvBo || fNvGen != fOpenGen || fSession != 1 ||
+            !cid || cid > kNvClients || !fNvCtx[cid].used || fNvCtx[cid].state != kNvCtxActive || !nvVram())
+            return false;
+        nvSync();
+        NvChan &ch = fNvCh[fNvCtx[cid].ch];
+        if (!ch.hwUp || cid != ch.cur) return true;
+        const bool singleHw = (fNvHwChActive <= 1u);
+        auto isIdle = [&]() -> bool {
+            return (int32_t)(vR(ch.sem + kNvSemOff) - ch.seq) >= 0 && vR(ch.userd + 0x88u) == ch.put &&
+                   (!singleHw || !(rd32(NV_PFIFO_ENGN_STAT + 0 * 8) & 0x80000000u));
+        };
+        if (isIdle()) {
+            IODelay(2);
+            if (isIdle()) return true;
+        }
+        if (nowNs() - t0 > (uint64_t)tmoMs * 1000000ull) return false;
+        fV = nullptr;
+        IOLockUnlock(fCmdLock);
+        if (i < 16) IODelay(15);
+        else if (i < 96) {
+            assert_wait_deadline((event_t)&fNvSeq, THREAD_INTERRUPTIBLE, mach_absolute_time() + step250us);
+            thread_block(THREAD_CONTINUE_NULL);
+        } else IOSleep(1);
+        IOLockLock(fCmdLock);
+    }
+}
+
 bool PascalGPU::nvTlb(uint32_t pd3) {
     if (!pd3) pd3 = kGdPd3;
     OSSynchronizeIO();
@@ -5074,9 +5110,16 @@ uint32_t PascalGPU::nvPt(uint32_t cid, uint64_t va, bool alloc) {
 }
 
 void PascalGPU::nvClear(uint32_t cid, uint64_t va, uint64_t size) {
+    uint64_t cachedSpan = UINT64_MAX;
+    uint32_t cachedPt = 0;
     for (uint64_t o = 0; o < size; o += 0x1000) {
-        uint32_t pt = nvPt(cid, va + o, false);
-        if (pt) ptSet(pt, (uint32_t)(((va + o) >> 12) & 0x1ff), 0, 0);
+        const uint64_t cur = va + o;
+        const uint64_t span = cur >> 21;
+        if (span != cachedSpan) {
+            cachedPt = nvPt(cid, cur, false);
+            cachedSpan = span;
+        }
+        if (cachedPt) ptSet(cachedPt, (uint32_t)((cur >> 12) & 0x1ff), 0, 0);
     }
 }
 
@@ -5203,6 +5246,28 @@ IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint6
     if (!cid || cid > kNvClients || !size || (size & 0xfff) || size > kNvBoMax || (flags & ~1ull)) return kIOReturnBadArgument;
     if (!fCmdLock) return kIOReturnNotReady;
     const bool wantVram = (flags & 1ull) != 0;
+    // 0.46.41: allocate, wire, DMA-bind, and zero sysmem BOs outside fCmdLock so large allocations
+    // never stall WindowServer GPU submissions / fence waits on other channels.
+    IOBufferMemoryDescriptor *preBmd = nullptr;
+    IODMACommand *preDma = nullptr;
+    if (!wantVram) {
+        preBmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, 0x000000FFFFFFF000ULL);
+        if (preBmd && preBmd->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(preBmd);
+        if (preBmd) {
+            // 64 address bits: never bounce (the GPU must see the very pages the CPU maps); the
+            // 40-bit limit of the PTE is checked page by page at bind time
+            preDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 4096);
+            if (!preDma || preDma->setMemoryDescriptor(preBmd) != kIOReturnSuccess) {
+                OSSafeReleaseNULL(preDma);
+                preBmd->complete();
+                OSSafeReleaseNULL(preBmd);
+            }
+        }
+        if (!preBmd) return kIOReturnNoMemory;
+        bzero(preBmd->getBytesNoCopy(), (size_t)size);
+        OSSynchronizeIO();
+    }
     IOLockLock(fCmdLock);
     IOReturn r = kIOReturnSuccess;
     int slot = -1;
@@ -5240,32 +5305,19 @@ IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint6
     } else if (r == kIOReturnSuccess) {
         NvBo &b = fNvBo[slot];
         b = {};
-        IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, 0x000000FFFFFFF000ULL);
-        if (bmd && bmd->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(bmd);
-        if (bmd) {
-            // 64 address bits: never bounce (the GPU must see the very pages the CPU maps); the
-            // 40-bit limit of the PTE is checked page by page at bind time
-            b.dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 4096);
-            if (!b.dma || b.dma->setMemoryDescriptor(bmd) != kIOReturnSuccess) {
-                OSSafeReleaseNULL(b.dma); bmd->complete(); OSSafeReleaseNULL(bmd);
-            }
-        }
-        if (!bmd) r = kIOReturnNoMemory;
-        else {
-            bzero(bmd->getBytesNoCopy(), (size_t)size);
-            OSSynchronizeIO();
-            b.md = bmd;
-            b.used = true; b.isVram = false; b.isImported = false;
-            b.size = size; b.maps = 0; b.bound = false; b.cid = cid;
-            b.gen = (++fNvBoGen) & 0xfffff;
-            if (!b.gen) b.gen = (++fNvBoGen) & 0xfffff;
-            fNvTotal += size;
-            out[0] = ((uint64_t)b.gen << 12) | (uint64_t)(slot + 1);
-            out[1] = size;
-        }
+        b.md = preBmd; preBmd = nullptr;
+        b.dma = preDma; preDma = nullptr;
+        b.used = true; b.isVram = false; b.isImported = false;
+        b.size = size; b.maps = 0; b.bound = false; b.cid = cid;
+        b.gen = (++fNvBoGen) & 0xfffff;
+        if (!b.gen) b.gen = (++fNvBoGen) & 0xfffff;
+        fNvTotal += size;
+        out[0] = ((uint64_t)b.gen << 12) | (uint64_t)(slot + 1);
+        out[1] = size;
     }
     IOLockUnlock(fCmdLock);
+    if (preDma) { preDma->clearMemoryDescriptor(); OSSafeReleaseNULL(preDma); }
+    if (preBmd) { preBmd->complete(); OSSafeReleaseNULL(preBmd); }
     return r;
 }
 
@@ -5403,11 +5455,18 @@ IOReturn PascalGPU::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t
     uint64_t done = 0;
     if (r == kIOReturnSuccess) {
         NvBo &b = fNvBo[s];
+        uint64_t cachedSpan = UINT64_MAX;
+        uint32_t cachedPt = 0;
         if (b.isVram) {
             for (; done < size; done += 0x1000) {
-                uint32_t pt = nvPt(cid, va + done, true);
-                if (!pt) { r = kIOReturnNoResources; break; }
-                ptSet(pt, (uint32_t)(((va + done) >> 12) & 0x1ff), b.vramPhys + off + done, kPteVram | (kind << 56));
+                const uint64_t cur = va + done;
+                const uint64_t span = cur >> 21;
+                if (span != cachedSpan) {
+                    cachedPt = nvPt(cid, cur, true);
+                    cachedSpan = span;
+                }
+                if (!cachedPt) { r = kIOReturnNoResources; break; }
+                ptSet(cachedPt, (uint32_t)((cur >> 12) & 0x1ff), b.vramPhys + off + done, kPteVram | (kind << 56));
             }
         } else while (r == kIOReturnSuccess && done < size) {
             IODMACommand::Segment64 seg[16]; UInt32 n = 16; UInt64 at = off + done;
@@ -5415,9 +5474,14 @@ IOReturn PascalGPU::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t
             for (UInt32 i = 0; r == kIOReturnSuccess && i < n && done < size; i++) {
                 if ((seg[i].fIOVMAddr & 0xfff) || (seg[i].fLength & 0xfff) || seg[i].fIOVMAddr + seg[i].fLength > (1ULL << 40)) { r = kIOReturnVMError; break; }
                 for (UInt64 p = 0; p < seg[i].fLength && done < size; p += 0x1000, done += 0x1000) {
-                    uint32_t pt = nvPt(cid, va + done, true);
-                    if (!pt) { r = kIOReturnNoResources; break; }
-                    ptSet(pt, (uint32_t)(((va + done) >> 12) & 0x1ff), seg[i].fIOVMAddr + p, kPteSys | (kind << 56));
+                    const uint64_t cur = va + done;
+                    const uint64_t span = cur >> 21;
+                    if (span != cachedSpan) {
+                        cachedPt = nvPt(cid, cur, true);
+                        cachedSpan = span;
+                    }
+                    if (!cachedPt) { r = kIOReturnNoResources; break; }
+                    ptSet(cachedPt, (uint32_t)((cur >> 12) & 0x1ff), seg[i].fIOVMAddr + p, kPteSys | (kind << 56));
                 }
             }
         }
@@ -5457,9 +5521,14 @@ IOReturn PascalGPU::nvUnbind(uint32_t cid, uint64_t va, uint64_t size) {
         for (int32_t k = fNvCtx[cid].mapHead; k >= 0 && m < 0; k = fNvMap[k].nextCid)
             if (fNvMap[k].va == va && fNvMap[k].size == size) m = (int)k;
         if (m < 0) r = kIOReturnBadArgument;
-        else {
-            NvChan &ch = fNvCh[fNvCtx[cid].ch];
-            if (ch.hwUp && cid == ch.cur && !nvChanIdle(ch, 2000)) r = kIOReturnBusy;   // only drain this channel
+        else if (!nvChanWaitIdleUnlocked(cid, 2000)) {
+            r = (fSession == 1 && fNvGen == fOpenGen) ? kIOReturnBusy : (fSession == 2 ? kIOReturnNotReady : kIOReturnNotOpen);
+        } else {
+            // Re-locate mapping under fCmdLock in case another thread of cid modified it while unlocked.
+            m = -1;
+            for (int32_t k = fNvCtx[cid].mapHead; k >= 0 && m < 0; k = fNvMap[k].nextCid)
+                if (fNvMap[k].va == va && fNvMap[k].size == size) m = (int)k;
+            if (m < 0) r = kIOReturnBadArgument;
         }
     }
     if (r == kIOReturnSuccess) {
@@ -5483,22 +5552,28 @@ IOReturn PascalGPU::nvBoFree(uint32_t cid, uint64_t handle) {
     int s = fNvBo ? nvSlot(cid, handle) : -1;
     if (s < 0) r = kIOReturnBadArgument;
     else if (fNvBo[s].maps && fNvGen == fOpenGen && fSession == 1 && nvVram()) {
-        // still bound in the live session: unbind first (drain only this channel, clear PTEs, flush this PDB)
-        NvChan &ch = fNvCh[fNvCtx[cid].ch];
-        if (ch.hwUp && cid == ch.cur && !nvChanIdle(ch, 2000)) r = kIOReturnBusy;
-        else {
-            for (int32_t k = fNvCtx[cid].mapHead; k >= 0; ) {
-                int32_t nxt = fNvMap[k].nextCid;
-                if (fNvMap[k].bo == (uint32_t)s) { nvClear(cid, fNvMap[k].va, fNvMap[k].size); nvMapUnlink(k); }
-                k = nxt;
+        // still bound in the live session: drain only this channel (dropping fCmdLock if busy), then re-validate & unbind
+        if (!nvChanWaitIdleUnlocked(cid, 2000)) {
+            if (fNvGen == fOpenGen && fSession == 1) r = kIOReturnBusy;
+            fV = nullptr;
+        } else {
+            s = fNvBo ? nvSlot(cid, handle) : -1;
+            if (s < 0) r = kIOReturnBadArgument;
+            else if (fNvBo[s].maps) {
+                NvChan &ch = fNvCh[fNvCtx[cid].ch];
+                for (int32_t k = fNvCtx[cid].mapHead; k >= 0; ) {
+                    int32_t nxt = fNvMap[k].nextCid;
+                    if (fNvMap[k].bo == (uint32_t)s) { nvClear(cid, fNvMap[k].va, fNvMap[k].size); nvMapUnlink(k); }
+                    k = nxt;
+                }
+                fNvBo[s].maps = 0;
+                if (ch.hwUp && cid == ch.cur && !nvTlb(ch.pd3)) nvFail("TLB dopo bo-free");
+                else { fNvBo[s].bound = false; nvRelease((uint32_t)s, true); }   // translations gone, channel idle
             }
-            fNvBo[s].maps = 0;
-            if (ch.hwUp && cid == ch.cur && !nvTlb(ch.pd3)) nvFail("TLB dopo bo-free");
-            else { fNvBo[s].bound = false; nvRelease((uint32_t)s, true); }   // translations gone, channel idle
+            fV = nullptr;
         }
-        fV = nullptr;
     }
-    if (r == kIOReturnSuccess && fNvBo[s].used) {
+    if (r == kIOReturnSuccess && s >= 0 && fNvBo && fNvBo[s].used) {
         // never mapped, or mapped in a stale/stopped session: release only if no channel may still run
         // those PTEs (fNvMayUse), else quarantine
         for (int32_t k = fNvCtx[cid].mapHead; k >= 0; ) {
@@ -5642,7 +5717,8 @@ IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t 
         IOLockUnlock(fCmdLock);
         if (stop) break;
         if (i < 20) IODelay(15);
-        else if (i < 44) {
+        else if (i < 120) {
+            // 0.46.41: extend 250 us high-precision tier to ~25 ms so 60 Hz / Liquid Glass frames never hit coarse IOSleep(1).
             assert_wait_deadline((event_t)&fNvSeq, THREAD_INTERRUPTIBLE, mach_absolute_time() + step250us);
             thread_block(THREAD_CONTINUE_NULL);
         } else IOSleep(1);
@@ -7203,9 +7279,9 @@ IOReturn PascalGPU::pmu580Boot(uint64_t out[4], bool skipSec2) {
             return kIOReturnIOError;
         }
     }
-    // 0.46.38: fAcrCfg bit 0x200 = modalita' "PMU-rtos originale upstream" (nessun reset/ricarica manuale:
-    // l'HS ha gia' caricato il PMU dalla WPR con lazy=0; l'host scrive solo args e fa partire il bootloader).
-    const bool pmuOrig = (fAcrCfg & 0x200u) != 0;
+    // 0.46.38/0.46.41: upstream PMU-RTOS WPR mode (default on MX350 1c94 and on 1c91 with bit 0x200 set).
+    // Only run the experimental 1c91 falcon reset + PIO reload when on 1c91 without bit 0x200.
+    const bool pmuOrig = !fGtx1050 || (fAcrCfg & 0x200u) != 0;
     put32("PS-pmu580-orig", pmuOrig ? 1u : 0u);
     if (skipSec2 && !pmuOrig) {
         // 0.46.5: reset HW del falcon PMU (nvkm_falcon_reset: disable -> enable, gp102_flcn_reset_eng).

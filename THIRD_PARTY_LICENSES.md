@@ -50,7 +50,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 - **Copyright**: Copyright © 2026 NullMoth Systems and contributors.
 - **License**: Upstream `nullmoth/nvidia-macos-driver` is licensed under `GPL-3.0-only` (note: `kexts/PG106Accel/pg106-accel.cpp` preserves its original `PolyForm-Noncommercial-1.0.0` file header from its upstream snapshot).
 - **Source**: https://github.com/nullmoth/nvidia-macos-driver
-- Subsequent MX350 / Intel Gen9 modifications (`meqinxi-hub`) preserve all upstream copyright headers and attribution.
+- Subsequent MX350 / Intel Gen9 modifications (`meqinxi-hub`) and community Pascal/NVMTL/NAK patches integrated in v8.0 (`TomHeaven/macOS-Driver-NV-MX250`, `nerimoe/pascal-macos`, `NoStyle27/honor-magicbook-pro-2020-tahoe-mx350`, `Game-5040/nvmtl-perfpack-macos`, `pdlayer/nvidia-macos-driver`, `kodeaqua/nvidia-macos-driver-nvk`, `januory`, `pyquick`, `mihaicosmini`, `insideee`, `weslleysans`, `ahmedtarek-ios`) preserve all upstream copyright headers and open-source attributions.
 
 ### LLVM Project (`air-runtime/libLLVM.dylib`)
 - **License**: Apache License v2.0 with LLVM Exceptions (`Apache-2.0 WITH LLVM-exception`)

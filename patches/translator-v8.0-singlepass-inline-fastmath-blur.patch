@@ -1,0 +1,1071 @@
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/lib.rs b/translator/translator/src/lib.rs
+--- a/translator/translator/src/lib.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/lib.rs	2027-01-02 20:50:26
+@@ -20,6 +20,7 @@
+ pub mod mesh_lower;
+ pub mod meta;
+ pub mod native;
++mod null_local;
+ pub mod passes;
+ mod passthrough;
+ pub mod reflect;
+@@ -903,13 +904,33 @@
+     }
+ }
+ 
++/// The refused helper shapes above announce themselves; a texture READ through a local object does not. The entry stores
++/// the texture parameter into a struct, a helper Metal left out of line loads it back, and the emitter, which has no
++/// address for a descriptor, stores null in the local: the module validates, then reads through that null and returns
++/// zero or faults the GPU channel at address 0 (igloo.inc's leaf simulation through ANGLE, #790). A module of that shape
++/// whose translation does dereference a null local is translated once more with the helpers inlined. The first result
++/// stands when nothing was inlined or the inlined module was refused, so no module that translated before is refused now.
++fn stored_texture_inline_retry(
++    san_ll: &str,
++    first: Result<Vec<u8>, String>,
++    again: impl FnOnce(&str) -> Result<Vec<u8>, String>,
++) -> Result<Vec<u8>, String> {
++    let bytes = first?;
++    if !native::helper_loads_a_stored_texture(san_ll) || !null_local::dereferences_a_null_local(&bytes) {
++        return Ok(bytes);
++    }
++    let inlined = native::inline_all_internal_calls_for_retry(san_ll).and_then(|inlined| again(&inlined).ok());
++    Ok(inlined.unwrap_or(bytes))
++}
++
+ pub fn translate_native_no_retry_constructed_with_options(
+     san_ll: &str,
+     stage: passes::Stage,
+     options: passes::TransformOptions,
+ ) -> Result<Vec<u8>, String> {
+     let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
+-    ray_query_inline_retry(san_ll, first, |inlined| translate_native_no_retry_constructed_once(inlined, stage, options))
++    let first = ray_query_inline_retry(san_ll, first, |inlined| translate_native_no_retry_constructed_once(inlined, stage, options));
++    stored_texture_inline_retry(san_ll, first, |inlined| translate_native_no_retry_constructed_once(inlined, stage, options))
+ }
+ 
+ fn translate_native_no_retry_constructed_once(
+@@ -1414,10 +1435,14 @@
+     let first = translate_sanitized_with_meta_prevalidated_carrier(
+         san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
+     );
+-    ray_query_inline_retry(san_ll, first, |inlined| {
++    let first = ray_query_inline_retry(san_ll, first, |inlined| {
++        translate_sanitized_with_meta_prevalidated_carrier(inlined, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone())
++    })
++    .map(|finished| finished.bytes);
++    stored_texture_inline_retry(san_ll, first, |inlined| {
+         translate_sanitized_with_meta_prevalidated_carrier(inlined, stage, frag, vert, kern, entry_name, tmp, options, datalayout)
++            .map(|finished| finished.bytes)
+     })
+-    .map(|finished| finished.bytes)
+ }
+ 
+ fn translate_sanitized_with_meta_prevalidated_carrier(
+@@ -1947,5 +1972,97 @@
+         let first: Result<u8, String> = Err("ray query: the acceleration structure operand %1 has no definition".into());
+         let out = ray_query_inline_retry("define void @k() {\n  ret void\n}\n", first, |_| Ok(1));
+         assert!(out.is_err(), "nothing to inline: no second attempt");
++    }
++}
++
++#[cfg(test)]
++mod stored_texture_inline_tests {
++    use super::{native, null_local, passes, stored_texture_inline_retry, translate_native_no_retry_constructed_with_options as translate};
++
++    // AIR of a fragment function whose helper, left out of line, reads a texture through `struct { thread texture2d *t; }`
++    const REAL: &str = include_str!("native/tests/data/stored_texture_read.ll");
++
++    // The same in small: a texture kept in a local struct that a helper reads back.
++    fn module(op: &str) -> String {
++        format!(r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%tex = type {{ ptr addrspace(1) }}
++%envs = type {{ ptr }}
++
++define internal fastcc void @helper(ptr %out, ptr %env) {{
++entry:
++  %field = getelementptr inbounds %envs, ptr %env, i64 0, i32 0
++  %local = load ptr, ptr %field, align 8
++  %slot = getelementptr inbounds %tex, ptr %local, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr %slot, align 8
++{op}
++  ret void
++}}
++
++define <4 x float> @frag(ptr addrspace(1) %src, <4 x float> %pos) {{
++entry:
++  %local = alloca %tex, align 8
++  %env = alloca %envs, align 8
++  %out = alloca <4 x float>, align 16
++  %slot = getelementptr inbounds %tex, ptr %local, i64 0, i32 0
++  store ptr addrspace(1) %src, ptr %slot, align 8
++  %field = getelementptr inbounds %envs, ptr %env, i64 0, i32 0
++  store ptr %local, ptr %field, align 8
++  call fastcc void @helper(ptr %out, ptr %env)
++  %r = load <4 x float>, ptr %out, align 16
++  ret <4 x float> %r
++}}
++
++declare ptr addrspace(2) @air.get_read_sampler()
++declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++
++!air.fragment = !{{!0}}
++!0 = !{{ptr @frag, !1, !3}}
++!1 = !{{!2}}
++!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"o"}}
++!3 = !{{!4, !5}}
++!4 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"src"}}
++!5 = !{{i32 1, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}}
++"#)
++    }
++    const READ: &str = "  %s = tail call ptr addrspace(2) @air.get_read_sampler()\n  %a = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %a, 0\n  store <4 x float> %v, ptr %out, align 16";
++
++    #[test]
++    fn a_read_through_a_stored_texture_uses_the_bound_image() {
++        let ll = module(READ);
++        assert!(native::helper_loads_a_stored_texture(&ll));
++        let spv = translate(&ll, passes::Stage::Fragment, passes::TransformOptions::default()).expect("translate");
++        let words = spv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
++        let (mut at, mut fetches, mut from_integers) = (5usize, 0, 0);
++        while at < words.len() {
++            match words[at] & 0xffff { 95 | 98 => fetches += 1, 120 | 124 => from_integers += 1, _ => {} }
++            at += (words[at] >> 16) as usize;
++        }
++        assert_eq!((fetches, from_integers), (1, 0), "one read, of an image that is not made from an integer");
++    }
++
++    #[test]
++    fn negative_control_other_shapes_keep_the_ordinary_path() {
++        let unused = module("  store <4 x float> zeroinitializer, ptr %out, align 16");
++        assert!(!native::helper_loads_a_stored_texture(&unused), "loaded, but no texture operation names it");
++        let nothing_stored = module(READ).replace("  store ptr addrspace(1) %src, ptr %slot, align 8\n", "");
++        assert!(!native::helper_loads_a_stored_texture(&nothing_stored));
++        let from_table = module(READ).replace("%t = load ptr addrspace(1), ptr %slot", "%t = load ptr addrspace(1), ptr addrspace(2) %slot");
++        assert!(!native::helper_loads_a_stored_texture(&from_table), "a handle read from an argument buffer is a real bindless handle");
++    }
++
++    #[test]
++    fn the_first_translation_stands_unless_the_inlined_one_replaces_it() {
++        let first = super::translate_native_no_retry_constructed_once(REAL, passes::Stage::Fragment, passes::TransformOptions::default()).expect("translate");
++        assert!(null_local::dereferences_a_null_local(&first), "the ordinary path still reads through a null local");
++        let fixed = translate(REAL, passes::Stage::Fragment, passes::TransformOptions::default()).expect("translate");
++        assert!(!null_local::dereferences_a_null_local(&fixed));
++        let ll = REAL;
++        assert_eq!(stored_texture_inline_retry(ll, Ok(first.clone()), |_| Err("refused".into())), Ok(first.clone()));
++        assert_eq!(stored_texture_inline_retry(ll, Ok(first), |_| Ok(vec![1])), Ok(vec![1]));
++        // a translation without the null dereference is never made again
++        assert_eq!(stored_texture_inline_retry(ll, Ok(vec![0; 20]), |_| panic!("no second attempt")), Ok(vec![0; 20]));
++        assert_eq!(stored_texture_inline_retry(ll, Err("no".into()), |_| panic!("no second attempt")), Err("no".into()));
+     }
+ }
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/blocks.rs b/translator/translator/src/native/cfg/blocks.rs
+--- a/translator/translator/src/native/cfg/blocks.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/blocks.rs	2027-01-02 20:50:25
+@@ -770,16 +770,13 @@
+         let Some(header_idx) = order.get(&header.name).copied() else {
+             continue;
+         };
+-        let header_reachable = reachable_from(&header.name, &successors);
+         let back_preds = predecessors
+             .get(&header.name)
+             .into_iter()
+             .flat_map(|preds| preds.iter())
+             .filter(|pred| {
+-                header_reachable.contains(*pred)
+-                    && doms
+-                        .as_ref()
+-                        .is_some_and(|d| d.dominates(&header.name, pred))
++                doms.as_ref()
++                    .is_some_and(|d| d.dominates(&header.name, pred))
+                     && order
+                         .get(*pred)
+                         .copied()
+@@ -888,7 +885,7 @@
+     reachable
+         .iter()
+         .filter(|(target, _)| loop_nodes.contains(*target))
+-        .find(|(_, seen)| back_preds.iter().all(|pred| seen.contains(pred)))
++        .find(|(_, seen)| back_preds.iter().all(|pred| seen.contains(pred.as_str())))
+         .map(|(target, _)| (*target).clone())
+         .or_else(|| {
+             back_preds
+@@ -926,7 +923,7 @@
+         .iter()
+         .skip(header_idx + 1)
+         .map(|block| &block.name)
+-        .find(|candidate| reachable.iter().all(|seen| seen.contains(*candidate)))
++        .find(|candidate| reachable.iter().all(|seen| seen.contains(candidate.as_str())))
+         .cloned()
+ }
+ 
+@@ -963,7 +960,7 @@
+         for candidate in blocks.iter().skip(start) {
+             if reachable
+                 .iter()
+-                .all(|(_, seen)| seen.contains(&candidate.name))
++                .all(|(_, seen)| seen.contains(candidate.name.as_str()))
+                 && reachable
+                     .iter()
+                     .all(|(target, _)| all_paths_reach_target(target, &candidate.name, &successors))
+@@ -1873,7 +1870,7 @@
+         for candidate in blocks.iter().skip(start) {
+             if !reachable
+                 .iter()
+-                .all(|(_, seen)| seen.contains(&candidate.name))
++                .all(|(_, seen)| seen.contains(candidate.name.as_str()))
+             {
+                 continue;
+             }
+@@ -1925,7 +1922,7 @@
+         .collect::<HashSet<_>>();
+     let bypass_preds = blocks
+         .iter()
+-        .filter(|block| block.name != intermediate && reachable_from_cases.contains(&block.name))
++        .filter(|block| block.name != intermediate && reachable_from_cases.contains(block.name.as_str()))
+         .filter(|block| block_successors(block).iter().any(|target| target == merge))
+         .map(|block| block.name.clone())
+         .collect::<Vec<_>>();
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/graph.rs b/translator/translator/src/native/cfg/graph.rs
+--- a/translator/translator/src/native/cfg/graph.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/graph.rs	2027-01-02 20:50:25
+@@ -23,7 +23,6 @@
+     pub(in crate::native) entry: String,
+     pub(in crate::native) successors: HashMap<String, Vec<String>>,
+     pub(in crate::native) predecessors: HashMap<String, Vec<String>>,
+-    names: HashSet<String>,
+     order: Vec<String>,
+ }
+ 
+@@ -32,7 +31,7 @@
+         #[cfg(test)]
+         cfg_builds_bump();
+         let entry = blocks.first()?.name.clone();
+-        let names: HashSet<String> = blocks.iter().map(|b| b.name.clone()).collect();
++        let names: HashSet<&str> = blocks.iter().map(|b| b.name.as_str()).collect();
+         let successors: HashMap<String, Vec<String>> = blocks
+             .iter()
+             .map(|b| {
+@@ -56,13 +55,12 @@
+             entry,
+             successors,
+             predecessors,
+-            names,
+             order: blocks.iter().map(|b| b.name.clone()).collect(),
+         })
+     }
+ 
+     pub(in crate::native) fn contains(&self, name: &str) -> bool {
+-        self.names.contains(name)
++        self.successors.contains_key(name)
+     }
+ 
+     pub(in crate::native) fn reachable_from(&self, start: &str) -> HashSet<String> {
+@@ -190,10 +188,10 @@
+     }
+ }
+ 
+-pub(super) fn reachable_from(
+-    start: &str,
+-    successors: &HashMap<String, Vec<String>>,
+-) -> HashSet<String> {
++pub(super) fn reachable_from<'a>(
++    start: &'a str,
++    successors: &'a HashMap<String, Vec<String>>,
++) -> HashSet<&'a str> {
+     let mut seen: HashSet<&str> = HashSet::default();
+     let mut stack: Vec<&str> = vec![start];
+     while let Some(block) = stack.pop() {
+@@ -204,7 +202,7 @@
+             stack.extend(next.iter().map(String::as_str));
+         }
+     }
+-    seen.into_iter().map(str::to_string).collect()
++    seen
+ }
+ 
+ pub(in crate::native) use crate::spirv_module::block_successors_by_label as spirv_block_successors_by_label;
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/loopforest.rs b/translator/translator/src/native/cfg/loopforest.rs
+--- a/translator/translator/src/native/cfg/loopforest.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/loopforest.rs	2027-01-02 20:50:25
+@@ -155,11 +155,11 @@
+         })
+         .collect();
+ 
+-    let bodies: Vec<HashSet<String>> = loops
++    let bodies: Vec<HashSet<&str>> = loops
+         .iter()
+-        .map(|l| l.body.iter().cloned().collect())
++        .map(|l| l.body.iter().map(String::as_str).collect())
+         .collect();
+-    let headers: Vec<String> = loops.iter().map(|l| l.header.clone()).collect();
++    let headers: Vec<&str> = loops.iter().map(|l| l.header.as_str()).collect();
+     let parents: Vec<Option<String>> = (0..loops.len())
+         .map(|i| {
+             let mut best: Option<usize> = None;
+@@ -167,7 +167,7 @@
+                 if i == j || headers[i] == headers[j] {
+                     continue;
+                 }
+-                if bodies[j].contains(&headers[i])
++                if bodies[j].contains(headers[i])
+                     && bodies[i].is_subset(&bodies[j])
+                     && bodies[i].len() < bodies[j].len()
+                 {
+@@ -177,7 +177,7 @@
+                     }
+                 }
+             }
+-            best.map(|j| headers[j].clone())
++            best.map(|j| headers[j].to_string())
+         })
+         .collect();
+     for (i, parent) in parents.into_iter().enumerate() {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/structured_emit/loop_merges.rs b/translator/translator/src/native/cfg/structured_emit/loop_merges.rs
+--- a/translator/translator/src/native/cfg/structured_emit/loop_merges.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/structured_emit/loop_merges.rs	2027-01-02 20:50:25
+@@ -56,14 +56,13 @@
+             let info = &loop_merges[&loop_header];
+             let selection_names = blocks
+                 .iter()
++                .filter(|block| {
++                    branch_merges_by_header.get(&block.name) == Some(&info.continue_target)
++                        && !loop_merges.contains_key(&block.name)
++                })
+                 .map(|block| block.name.clone())
+                 .collect::<Vec<_>>();
+             for selection_name in selection_names {
+-                if loop_merges.contains_key(&selection_name)
+-                    || branch_merges_by_header.get(&selection_name) != Some(&info.continue_target)
+-                {
+-                    continue;
+-                }
+                 let Some((true_target, false_target)) = blocks
+                     .iter()
+                     .find(|block| block.name == selection_name)
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/structured_emit/plan.rs b/translator/translator/src/native/cfg/structured_emit/plan.rs
+--- a/translator/translator/src/native/cfg/structured_emit/plan.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/structured_emit/plan.rs	2027-01-02 20:50:25
+@@ -380,7 +380,7 @@
+     }
+     if blocks.len() <= CROSS_ARM_EDGE_MAX_BLOCKS {
+         for &(dcv, dbr) in &[(true, true), (force_converge, false), (true, false)] {
+-            let cloned = privatize_synthesized_cross_arm_shared(blocks, dcv, dbr);
++            let cloned = super::plan_cache::cross_arm_cached(blocks, dcv, dbr);
+             if cloned.len() != blocks.len() && cloned.len() <= CROSS_ARM_EDGE_MAX_BLOCKS {
+                 for &(cv, br) in &[(force_converge, false), (true, false), (true, true)] {
+                     if let Some(plan) =
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/structured_emit/plan_cache.rs b/translator/translator/src/native/cfg/structured_emit/plan_cache.rs
+--- a/translator/translator/src/native/cfg/structured_emit/plan_cache.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/structured_emit/plan_cache.rs	2027-01-02 20:50:25
+@@ -4,7 +4,7 @@
+ //! and on privatized copies, again after `finalize_loop_role_switches`), and `structured_reject_reason` walks the same ladder
+ //! once more. Each attempt needs `forest_loop_merges` and the selection synthesis, and both depend only on the blocks and a few
+ //! of the attempt's flags, so attempts that differ in the other flags compute the same thing again. This module caches those two
+-//! results for the duration of one planner call and returns a clone of a stored value for an equal input.
++//! results, and the privatized copy made from them, for the duration of one planner call and returns a clone of a stored value for an equal input.
+ //!
+ //! An entry remembers its whole input: the blocks, the flags that affect the step, and the merge tables the selection synthesis
+ //! reads. Blocks hold their body in an `Arc` that is never changed in place while it is shared, so two blocks with the same name,
+@@ -13,7 +13,7 @@
+ //!
+ //! The cache lives only while a `Scope` is held on this thread; outside one it is off. Each table is capped at `MAX_ENTRIES`: a
+ //! lookup that misses while the table is full is computed but not stored, which bounds the linear scan. A later `Scope` starts
+-//! empty because dropping the outermost one clears both tables.
++//! empty because dropping the outermost one clears every table.
+ use super::*;
+ use std::cell::RefCell;
+ use std::marker::PhantomData;
+@@ -31,7 +31,7 @@
+ /// `(header, merge, continue_target)` loop merges. Every field is kept, so distinct tables never compare equal.
+ type MapsKey = (Vec<(String, String)>, Vec<(String, String, String)>);
+ 
+-const MAX_ENTRIES: usize = 24;
++const MAX_ENTRIES: usize = 256;
+ 
+ #[cfg(test)]
+ thread_local! {
+@@ -52,11 +52,18 @@
+     value: Selection,
+ }
+ 
++struct CrossArmEntry {
++    flags: [bool; 2],
++    input: Vec<BodyBlock>,
++    value: Vec<BodyBlock>,
++}
++
+ #[derive(Default)]
+ struct Cache {
+     depth: usize,
+     loop_merges: Vec<LoopMergesEntry>,
+     selection: Vec<SelectionEntry>,
++    cross_arm: Vec<CrossArmEntry>,
+ }
+ 
+ /// Kept apart from `CACHE`: a body's text is asked for while a lookup holds `CACHE` borrowed.
+@@ -131,6 +138,7 @@
+             if cache.depth == 0 {
+                 cache.loop_merges.clear();
+                 cache.selection.clear();
++                cache.cross_arm.clear();
+                 TEXTS.with(|texts| texts.borrow_mut().clear());
+             }
+         });
+@@ -218,6 +226,45 @@
+     value
+ }
+ 
++/// `privatize_synthesized_cross_arm_shared`: up to 16 rounds of loop and selection synthesis, and the ladder asks for the same
++/// ones with and without a bare exit.
++pub(super) fn cross_arm_cached(
++    blocks: &[BodyBlock],
++    converge_inloop: bool,
++    break_aware: bool,
++) -> Vec<BodyBlock> {
++    let compute = || privatize_synthesized_cross_arm_shared(blocks, converge_inloop, break_aware);
++    if !active() {
++        return compute();
++    }
++    let flags = [converge_inloop, break_aware];
++    let hit = CACHE.with(|cache| {
++        cache
++            .borrow()
++            .cross_arm
++            .iter()
++            .find(|e| e.flags == flags && same_blocks(&e.input, blocks))
++            .map(|e| e.value.clone())
++    });
++    if let Some(value) = hit {
++        #[cfg(test)]
++        HITS.with(|hits| hits.set(hits.get() + 1));
++        return value;
++    }
++    let value = compute();
++    CACHE.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        if cache.cross_arm.len() < MAX_ENTRIES {
++            cache.cross_arm.push(CrossArmEntry {
++                flags,
++                input: blocks.to_vec(),
++                value: value.clone(),
++            });
++        }
++    });
++    value
++}
++
+ /// The selection synthesis of `structured_plan_inner8`, from `lblocks` to the normalized `sblocks` and their merge tables.
+ #[allow(clippy::too_many_arguments)]
+ pub(super) fn selection_cached(
+@@ -515,6 +562,35 @@
+         forest_loop_merges_cached(&second_input, false, true);
+         forest_loop_merges_cached(&self_loop(2), false, false);
+         assert_eq!(hits(), 1);
++    }
++
++    #[test]
++    fn a_repeated_cross_arm_request_hits_and_another_flag_misses() {
++        reset_hits();
++        let blocks = vec![
++            bb("%entry", &["br i1 %a, label %left, label %right"]),
++            bb("%left", &["br i1 %b, label %shared, label %merge"]),
++            bb("%right", &["br i1 %c, label %shared, label %merge"]),
++            bb("%shared", &["br label %merge"]),
++            bb("%merge", &["ret void"]),
++        ];
++        let without = privatize_synthesized_cross_arm_shared(&blocks, true, false);
++        assert!(without.len() > blocks.len(), "the shared arm is cloned");
++        let _scope = Scope::enter();
++        cross_arm_cached(&blocks, true, false);
++        reset_hits();
++        let again = cross_arm_cached(&blocks, true, false);
++        assert_eq!(hits(), 1);
++        assert_eq!(format!("{again:?}"), format!("{without:?}"));
++        assert!(!CACHE.with(|cache| {
++            cache
++                .borrow()
++                .cross_arm
++                .iter()
++                .any(|entry| entry.flags == [true, true])
++        }));
++        cross_arm_cached(&blocks, true, true);
++        assert_eq!(CACHE.with(|cache| cache.borrow().cross_arm.len()), 2);
+     }
+ 
+     #[test]
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/cfg/structured_emit/straddle.rs b/translator/translator/src/native/cfg/structured_emit/straddle.rs
+--- a/translator/translator/src/native/cfg/structured_emit/straddle.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/cfg/structured_emit/straddle.rs	2027-01-02 20:50:25
+@@ -655,7 +655,8 @@
+     converge_inloop: bool,
+     break_aware: bool,
+ ) -> Option<Vec<BodyBlock>> {
+-    let (lblocks, loop_merges) = forest_loop_merges(blocks, converge_inloop, false);
++    let (lblocks, loop_merges) =
++        super::plan_cache::forest_loop_merges_cached(blocks, converge_inloop, false);
+     let lforest = analyze(&lblocks);
+     for l in &lforest.loops {
+         if !loop_merges.contains_key(&l.header) {
+@@ -912,7 +913,8 @@
+     break_aware: bool,
+     out: &mut Vec<String>,
+ ) {
+-    let (lblocks, loop_merges) = forest_loop_merges(blocks, converge_inloop, false);
++    let (lblocks, loop_merges) =
++        super::plan_cache::forest_loop_merges_cached(blocks, converge_inloop, false);
+     let lforest = analyze(&lblocks);
+     for loop_info in &lforest.loops {
+         if !loop_merges.contains_key(&loop_info.header) {
+@@ -1427,7 +1429,8 @@
+     converge_inloop: bool,
+     break_aware: bool,
+ ) -> Option<(String, String)> {
+-    let (lblocks, loop_merges) = forest_loop_merges(blocks, converge_inloop, false);
++    let (lblocks, loop_merges) =
++        super::plan_cache::forest_loop_merges_cached(blocks, converge_inloop, false);
+     let lforest = analyze(&lblocks);
+     for l in &lforest.loops {
+         if !loop_merges.contains_key(&l.header) {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+--- a/translator/translator/src/native/emitter/functions.rs	2027-01-03 00:49:29
++++ b/translator/translator/src/native/emitter/functions.rs	2027-01-02 20:50:26
+@@ -200,7 +200,7 @@
+     anchored
+ }
+ 
+-pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool {
++pub(in crate::native) fn is_air_texture_operation(callee: &str) -> bool {
+     callee.starts_with("air.sample_texture")
+         || callee.starts_with("air.sample_depth")
+         || callee.starts_with("air.sample_compare_depth")
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/emitter/memory/device_addr.rs b/translator/translator/src/native/emitter/memory/device_addr.rs
+--- a/translator/translator/src/native/emitter/memory/device_addr.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/emitter/memory/device_addr.rs	2027-01-02 20:50:26
+@@ -1,5 +1,15 @@
+ use super::*;
+ 
++fn no_half_words() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_HALF_WORDS").is_some())
++}
++
++fn no_const_nonwritable() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_CONST_NONWRITABLE").is_some())
++}
++
+ impl Emitter {
+     pub(in crate::native::emitter) fn emit_raw_load(
+         &mut self,
+@@ -56,7 +66,7 @@
+                     && lanes % 2 == 0
+                     && self.raw_byte_array_root_len(raw).is_none()
+                     && self.raw_word_access_can_use_word_index(raw, extra, access_align)
+-                    && std::env::var_os("NVMTL_NO_HALF_WORDS").is_none()
++                    && !no_half_words()
+                 {
+                     let first = self.emit_raw_word_index_for_access(
+                         raw,
+@@ -496,7 +506,7 @@
+     }
+ 
+     fn nonwritable_psb_wrapper(&mut self, ty: &LlType) -> Result<Option<Word>, String> {
+-        if !self.constant_space_load || std::env::var_os("NVMTL_NO_CONST_NONWRITABLE").is_some() {
++        if !self.constant_space_load || no_const_nonwritable() {
+             return Ok(None);
+         }
+         let plain = |t: &LlType| {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/emitter/types.rs b/translator/translator/src/native/emitter/types.rs
+--- a/translator/translator/src/native/emitter/types.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/emitter/types.rs	2027-01-02 20:50:25
+@@ -541,6 +541,7 @@
+             },
+             LlValue::Float32Bits(bits) => match self.resolve_type(ty)? {
+                 LlType::Float => self.const_float32_bits(*bits),
++                LlType::Half => self.const_float16_bits(f32_to_f16_bits(f32::from_bits(*bits))),
+                 other => Err(format!(
+                     "native emitter: float32 bit literal f0x{bits:08x} used as non-float type {other:?}"
+                 )),
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
+--- a/translator/translator/src/native/inline.rs	2027-01-03 00:49:29
++++ b/translator/translator/src/native/inline.rs	2027-01-02 20:50:26
+@@ -88,6 +88,38 @@
+     })
+ }
+ 
++/// True when a texture handle crosses a helper call through thread memory: some function stores one of its own
++/// `ptr addrspace(1)` parameters into a local object, and an internal helper loads such a pointer back and names it as
++/// the texture of an AIR texture operation. ANGLE's `ANGLE_TextureEnv { thread T *texture; ... }` is this shape once
++/// `ANGLE__0_main` is too long for Metal's inliner. A sample of it is refused (needs_helper_inline in lib.rs); a read is
++/// not, it validates as a bindless read of whatever 64 bits the local holds, and returns zero or faults the channel.
++pub(super) fn helper_loads_a_stored_texture(san_ll: &str) -> bool {
++    let Some(items) = parse_items(san_ll) else { return false };
++    let (mut stored, mut loaded) = (false, false);
++    for item in &items {
++        let Item::Func(f) = item else { continue };
++        let Some(sig) = parse_def_header(&f.header) else { continue };
++        stored = stored || f.body.iter().any(|line| {
++            let Some(rest) = line.trim().strip_prefix("store ptr addrspace(1) ") else { return false };
++            let mut operands = rest.split(',').map(str::trim);
++            let value = operands.next().unwrap_or("");
++            operands.next().is_some_and(|slot| slot.starts_with("ptr %")) && sig.params.iter().any(|p| p == value)
++        });
++        if !sig.internal || loaded {
++            continue;
++        }
++        let handles = f.body.iter().filter_map(|line| {
++            let (name, load) = line.trim().split_once(" = load ptr addrspace(1), ")?;
++            load.starts_with("ptr %").then_some(name)
++        }).collect::<HashSet<_>>();
++        loaded = !handles.is_empty() && f.body.iter().filter_map(|line| parse_call(line)).any(|call| {
++            super::emitter::functions::is_air_texture_operation(call.callee.trim_start_matches('@'))
++                && call.args.first().is_some_and(|texture| handles.contains(texture.as_str()))
++        });
++    }
++    stored && loaded
++}
++
+ #[cfg(test)]
+ pub(super) fn inline_nonrecursive_internal_calls(san_ll: &str) -> String {
+     match try_inline(san_ll, None) {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/ir/mod.rs b/translator/translator/src/native/ir/mod.rs
+--- a/translator/translator/src/native/ir/mod.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/ir/mod.rs	2027-01-02 20:50:25
+@@ -676,6 +676,14 @@
+                 };
+                 operand_scale(lhs)?.checked_add(operand_scale(rhs)?)
+             }
++            TirOpcode::InsertElement
++            | TirOpcode::ExtractElement
++            | TirOpcode::ZExt
++            | TirOpcode::Trunc => inst
++                .operands
++                .iter()
++                .map(operand_scale)
++                .try_fold(0, |widest, scale| Some(widest.max(scale?))),
+             _ => {
+                 let mut scale = Some(0);
+                 inst.visit_uses(|use_name| {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/local_field_forward.rs b/translator/translator/src/native/local_field_forward.rs
+--- a/translator/translator/src/native/local_field_forward.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/local_field_forward.rs	2027-01-02 20:50:26
+@@ -10,6 +10,10 @@
+ //! Only a field whose every store sits in one block, whose last store there writes a parameter or a global (a value
+ //! that is valid everywhere), and whose loads that block dominates is forwarded. The object must not escape: every use
+ //! of it is a field address, a lifetime marker, or a pointer cast used only by lifetime markers.
++//!
++//! A field may also hold the address of another local object: ANGLE's `ANGLE_TextureEnv { thread T *texture; ... }`
++//! names the local that holds the texture. That address is forwarded the same way, and the next round then sees the
++//! texture's own store and load on one object.
+ 
+ use std::collections::{HashMap, HashSet};
+ 
+@@ -169,6 +173,7 @@
+     // local objects and their field addresses
+     let mut allocas: HashSet<String> = HashSet::new();
+     let mut field_of: HashMap<String, (String, String)> = HashMap::new(); // gep name -> (object, indices)
++    let mut field_types: HashMap<String, HashSet<String>> = HashMap::new(); // object -> the types its fields are named through
+     let mut lifetime_casts: HashSet<String> = HashSet::new();
+     for line in body.iter() {
+         let Some((lhs, rhs)) = assigned(line) else { continue };
+@@ -182,6 +187,7 @@
+             let (base, idx) = match after.split_once(", ") { Some((b, i)) => (Some(b.trim()), i), None => (None, "") };
+             let idx = idx.split(", !").next().unwrap_or("").trim();
+             if let Some(base) = base.filter(|b| allocas.contains(*b)) {
++                field_types.entry(base.to_string()).or_default().insert(rest[..at].to_string());
+                 if idx.split(", ").all(|p| p.starts_with("i64 ") || p.starts_with("i32 ")) && !idx.contains('%') {
+                     field_of.insert(lhs.to_string(), (base.to_string(), idx.to_string()));
+                 }
+@@ -273,6 +279,17 @@
+             }
+         }
+     }
++    // The address of a local object in a field of another one. Fields are told apart by their index text, so the object
++    // must be addressed through one type and no accessed field may contain another: two names of the same bytes would
++    // hide a store.
++    let holds_local_address = |key: &(String, String), s: &Store| {
++        s.ty == "ptr"
++            && allocas.contains(&s.value)
++            && field_types.get(&key.0).is_some_and(|types| types.len() == 1)
++            && stores.keys().chain(loads.keys()).filter(|other| other.0 == key.0 && other.1 != key.1).all(|other| {
++                !other.1.starts_with(&format!("{}, ", key.1)) && !key.1.starts_with(&format!("{}, ", other.1))
++            })
++    };
+     let mut renames: Vec<(String, String)> = Vec::new();
+     let mut drop_lines: HashSet<usize> = HashSet::new();
+     for (key, ss) in &stores {
+@@ -281,11 +298,12 @@
+             continue;
+         }
+         let last = ss.iter().max_by_key(|s| s.line).unwrap();
+-        if !last.ty.starts_with("ptr addrspace(") {
++        let local_address = holds_local_address(key, last);
++        if !last.ty.starts_with("ptr addrspace(") && !local_address {
+             continue;
+         }
+         let v = last.value.as_str();
+-        if !(ps.contains(v) || v.starts_with('@') || v == "null") {
++        if !(local_address || ps.contains(v) || v.starts_with('@') || v == "null") {
+             continue;
+         }
+         let Some(ls) = loads.get(key) else { continue };
+@@ -320,7 +338,7 @@
+         if escaped.contains(obj) || field_uses_ok.get(obj) == Some(&false) {
+             continue;
+         }
+-        if !ss.iter().all(|s| s.ty.starts_with("ptr addrspace(")) {
++        if !ss.iter().all(|s| s.ty.starts_with("ptr addrspace(") || holds_local_address(key, s)) {
+             continue;
+         }
+         let unread = loads.get(key).is_none_or(|ls| ls.iter().all(|(line, _, _)| drop_lines.contains(line)));
+@@ -503,6 +521,52 @@
+             .replace("  br label %next", "  br i1 true, label %a, label %b\n\na:\n  store ptr addrspace(1) %as, ptr %f1, align 8\n  br label %next\n\nb:\n  store ptr addrspace(1) %tab, ptr %f1, align 8\n  br label %next");
+         let out = forward_local_pointer_fields(&s).unwrap_or_else(|| s.clone());
+         assert!(out.contains("load ptr addrspace(1), ptr %g1"), "{out}");
++    }
++
++    // ANGLE's texture environment after the inline retry: %env.texture holds the address of %tex, %tex holds the texture.
++    const ENV: &str = "define void @f(ptr addrspace(1) %src, ptr addrspace(2) %smp) {
++  %tex = alloca %T, align 8
++  %sam = alloca %S, align 8
++  %env = alloca %E, align 8
++  %h = getelementptr inbounds %T, ptr %tex, i64 0, i32 0
++  store ptr addrspace(1) %src, ptr %h, align 8
++  %hs = getelementptr inbounds %S, ptr %sam, i64 0, i32 0
++  store ptr addrspace(2) %smp, ptr %hs, align 8
++  %e0 = getelementptr inbounds %E, ptr %env, i64 0, i32 0, i32 0
++  store ptr %tex, ptr %e0, align 8, !tbaa !1
++  %e1 = getelementptr inbounds %E, ptr %env, i64 0, i32 0, i32 1
++  store ptr %sam, ptr %e1, align 8, !tbaa !1
++  %l0 = getelementptr inbounds %E, ptr %env, i64 0, i32 0, i32 0
++  %p = load ptr, ptr %l0, align 8, !tbaa !1
++  %q = getelementptr inbounds %T, ptr %p, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr %q, align 8, !tbaa !2
++  call void @air.read(ptr addrspace(1) %t)
++  ret void
++}
++";
++
++    #[test]
++    fn a_texture_behind_the_address_of_a_local_reaches_its_read() {
++        let out = forward_local_pointer_fields(ENV).expect("forwarded");
++        assert!(out.contains("@air.read(ptr addrspace(1) %src)"), "{out}");
++        assert!(!out.contains("store ptr"), "no pointer is left in function memory: {out}");
++    }
++
++    #[test]
++    fn negative_control_a_local_address_with_two_possible_values_is_kept() {
++        let s = ENV.replace("  %l0 = ", "  br i1 true, label %a, label %b\n\na:\n  store ptr %sam, ptr %e0, align 8\n  br label %b\n\nb:\n  %l0 = ");
++        let out = forward_local_pointer_fields(&s).unwrap_or(s);
++        assert!(out.contains("%p = load ptr, ptr %l0"), "{out}");
++    }
++
++    #[test]
++    fn negative_control_a_field_with_a_second_name_is_kept() {
++        // byte 0 of %env under another type, and a field that contains the accessed one: either could be the same bytes
++        for other in ["%x = getelementptr inbounds i8, ptr %env, i64 0", "%x = getelementptr inbounds %E, ptr %env, i64 0, i32 0"] {
++            let s = ENV.replace("  %l0 = ", &format!("  {other}\n  store ptr %sam, ptr %x, align 8\n  %l0 = "));
++            let out = forward_local_pointer_fields(&s).unwrap_or(s);
++            assert!(out.contains("%p = load ptr, ptr %l0"), "{out}");
++        }
+     }
+ 
+     #[test]
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/mod.rs b/translator/translator/src/native/mod.rs
+--- a/translator/translator/src/native/mod.rs	2027-01-03 00:49:29
++++ b/translator/translator/src/native/mod.rs	2027-01-02 20:50:26
+@@ -15,6 +15,11 @@
+ mod inline;
+ mod local_field_forward;
+ 
++/// See inline::helper_loads_a_stored_texture.
++pub(crate) fn helper_loads_a_stored_texture(san_ll: &str) -> bool {
++    inline::helper_loads_a_stored_texture(san_ll)
++}
++
+ /// The whole-module inline the emitter uses for an unmodeled placeholder, for a caller outside the emitter: the
+ /// ray-query lowering runs after emission and sees the same shape only there.
+ pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String> {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/tests/textures.rs b/translator/translator/src/native/tests/textures.rs
+--- a/translator/translator/src/native/tests/textures.rs	2027-01-03 00:49:30
++++ b/translator/translator/src/native/tests/textures.rs	2027-01-02 20:50:25
+@@ -6532,6 +6532,50 @@
+ }
+ 
+ #[test]
++fn native_kernel_imageblock_scale_survives_rebuilding_the_coordinate_by_lane() {
++    let ll = r#"
++target triple = "spirv-unknown-vulkan1.2"
++%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
++
++define void @k(%"struct.metal::_imageblock_base" %img_blk, ptr addrspace(1) %dst, <2 x i16> %gid, <2 x i16> %tid) {
++entry:
++  %x = extractelement <2 x i16> %tid, i64 0
++  %x2 = shl i16 %x, 1
++  %half_built = insertelement <2 x i16> undef, i16 %x2, i64 0
++  %y = extractelement <2 x i16> %tid, i64 1
++  %y2 = shl i16 %y, 1
++  %base = insertelement <2 x i16> %half_built, i16 %y2, i64 1
++  %c0 = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %base, i32 0, i16 0)
++  store <4 x half> zeroinitializer, ptr addrspace(4) %c0, align 8
++  %left = extractelement <2 x i16> %base, i64 0
++  %next = or i16 %left, 1
++  %right = insertelement <2 x i16> %base, i16 %next, i64 0
++  %c1 = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %right, i32 0, i16 0)
++  store <4 x half> zeroinitializer, ptr addrspace(4) %c1, align 8
++  %origin = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> zeroinitializer, i32 0, i16 0)
++  tail call void @air.write_imageblock_slice_to_texture_2d.v4f16(ptr addrspace(1) %dst, ptr addrspace(4) %origin, i1 true, <2 x i16> zeroinitializer, <2 x i16> splat (i16 4), <2 x i16> %gid, i16 0, i1 false, i32 2)
++  ret void
++}
++
++declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
++declare void @air.write_imageblock_slice_to_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(4), i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !5, !6, !7}
++!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !4, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<ImageBlockData, layout_explicit>", !"air.arg_name", !"imgBlk"}
++!4 = !{i32 0, i32 8, i32 0, !"half4", !"v"}
++!5 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"dst"}
++!6 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"gid"}
++!7 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tid"}
++"#;
++    let ir = super::super::ir::LlModule::parse(ll).expect("parse");
++    assert_eq!(ir.imageblock_cell_scale, Some(2));
++    assert_eq!(ir.imageblock_cell_scale_xy, Some([2, 2]));
++}
++
++#[test]
+ fn native_kernel_imageblock_refuses_a_nonlinear_cell_coordinate() {
+     let ll = r#"
+ target triple = "spirv-unknown-vulkan1.2"
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/tir/lower.rs b/translator/translator/src/native/tir/lower.rs
+--- a/translator/translator/src/native/tir/lower.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/tir/lower.rs	2027-01-02 20:50:25
+@@ -377,8 +377,25 @@
+         .next()
+         .unwrap_or("")
+         .to_string();
+-    let fast_math = rhs_of(line).split_whitespace().nth(1) == Some("fast");
+-    let float_math_mode = granted_float_relaxations(rhs_of(line));
++    let (fast_math, float_math_mode) = {
++        let mut fast_math = rhs_of(line).split_whitespace().nth(1) == Some("fast");
++        let mut fmm = granted_float_relaxations(rhs_of(line));
++        if let Some(forced) = super::forced_fast_math_bits() {
++            fast_math = true;
++            match fmm.as_mut() {
++                Some(m) => {
++                    m.not_nan |= forced.not_nan;
++                    m.not_inf |= forced.not_inf;
++                    m.signed_zero_insignificant |= forced.signed_zero_insignificant;
++                    m.allow_reciprocal |= forced.allow_reciprocal;
++                    m.allow_contract |= forced.allow_contract;
++                    m.allow_reassociate |= forced.allow_reassociate;
++                }
++                None => fmm = Some(forced),
++            }
++        }
++        (fast_math, fmm)
++    };
+     let alloca_ty = if opcode == "alloca" {
+         resolve_alloca_ty(line)
+     } else {
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/native/tir/mod.rs b/translator/translator/src/native/tir/mod.rs
+--- a/translator/translator/src/native/tir/mod.rs	2026-12-15 06:08:22
++++ b/translator/translator/src/native/tir/mod.rs	2027-01-02 20:50:25
+@@ -732,6 +732,49 @@
+     }
+ }
+ 
++// METAL2VULKAN_FAST_MATH: force float relaxations on every fp mul/add regardless of the AIR's own
++// math mode, so the backend may fuse mul+add into one FMA (ALLOW_CONTRACT) and reorder reduction
++// chains for ILP (ALLOW_REASSOC). Off by default; opt-in because reassoc/nsz/nnan/ninf change results.
++// Value: "all"/"1"/"fast" (every relaxation), or a comma list of contract,reassoc,nsz,nnan,ninf,arcp.
++pub(in crate::native) fn forced_fast_math_bits() -> Option<FloatMathMode> {
++    use std::sync::OnceLock;
++    static CACHE: OnceLock<Option<FloatMathMode>> = OnceLock::new();
++    *CACHE.get_or_init(|| {
++        // Default to contract (safe: one rounding per mul+add, usually more accurate) so the built
++        // translator matches what the shipped driver already does. METAL2VULKAN_FAST_MATH=0/off
++        // restores the strict (no relaxation) codegen; reassoc/nsz/nnan/ninf/arcp/all are opt-in.
++        let v = std::env::var("METAL2VULKAN_FAST_MATH").ok();
++        let lv = v
++            .map(|s| s.to_ascii_lowercase())
++            .unwrap_or_else(|| "contract".to_string());
++        if lv.is_empty() || lv == "0" || lv == "off" || lv == "none" {
++            return None;
++        }
++        let all = lv == "all" || lv == "1" || lv.contains("fast");
++        let mut m = FloatMathMode::default();
++        if all || lv.contains("contract") {
++            m.allow_contract = true;
++        }
++        if all || lv.contains("reassoc") {
++            m.allow_reassociate = true;
++            m.allow_contract = true;
++        }
++        if all || lv.contains("nsz") {
++            m.signed_zero_insignificant = true;
++        }
++        if all || lv.contains("nnan") {
++            m.not_nan = true;
++        }
++        if all || lv.contains("ninf") {
++            m.not_inf = true;
++        }
++        if all || lv.contains("arcp") {
++            m.allow_reciprocal = true;
++        }
++        Some(m)
++    })
++}
++
+ #[derive(Clone, Debug)]
+ struct TirInstDetails {
+     fast_math: bool,
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/translator/src/null_local.rs b/translator/translator/src/null_local.rs
+--- a/translator/translator/src/null_local.rs	1970-01-01 08:00:00
++++ b/translator/translator/src/null_local.rs	2027-01-02 20:50:26
+@@ -0,0 +1,122 @@
++//! Finds an address made from a local that only ever holds null: `ConvertUToPtr` of a value loaded from a Function
++//! variable whose every store is `OpConstantNull`. Such an access faults or reads zero whatever the caller binds.
++
++use std::collections::{HashMap, HashSet};
++
++const CONSTANT_NULL: u32 = 46;
++const VARIABLE: u32 = 59;
++const LOAD: u32 = 61;
++const STORE: u32 = 62;
++const COPY_MEMORY: u32 = 63;
++const COPY_MEMORY_SIZED: u32 = 64;
++const FUNCTION_CALL: u32 = 57;
++const ACCESS_CHAIN: u32 = 65;
++const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
++const CONVERT_U_TO_PTR: u32 = 120;
++const I_ADD: u32 = 128;
++const STORAGE_FUNCTION: u32 = 7;
++
++/// A Function variable and the constant index path into it.
++type Slot = (u32, Vec<u32>);
++
++fn overlap(a: &Slot, b: &Slot) -> bool {
++    a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y)
++}
++
++pub(crate) fn dereferences_a_null_local(bytes: &[u8]) -> bool {
++    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
++    let mut slots: HashMap<u32, Slot> = HashMap::new();
++    let mut nulls: HashSet<u32> = HashSet::new();
++    let mut stores: Vec<(Slot, u32)> = Vec::new();
++    let mut opaque: HashSet<u32> = HashSet::new(); // variables written in a way this does not follow
++    let mut loads: HashMap<u32, Slot> = HashMap::new();
++    let mut sums: HashMap<u32, [u32; 2]> = HashMap::new();
++    let mut addresses: Vec<u32> = Vec::new();
++    let mut at = 5;
++    while at < words.len() {
++        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
++        if count == 0 || at + count > words.len() {
++            return false;
++        }
++        let a = &words[at + 1..at + count];
++        at += count;
++        match (op, a) {
++            (CONSTANT_NULL, [_, id]) => { nulls.insert(*id); }
++            (VARIABLE, [_, id, storage, initializer @ ..]) if *storage == STORAGE_FUNCTION => {
++                slots.insert(*id, (*id, Vec::new()));
++                if let [value] = initializer { stores.push(((*id, Vec::new()), *value)); }
++            }
++            (ACCESS_CHAIN | IN_BOUNDS_ACCESS_CHAIN, [_, id, base, path @ ..]) => {
++                if let Some((variable, prefix)) = slots.get(base) {
++                    let slot = (*variable, prefix.iter().chain(path).copied().collect());
++                    slots.insert(*id, slot);
++                }
++            }
++            (STORE, [pointer, value, ..]) => {
++                if let Some(slot) = slots.get(pointer) { stores.push((slot.clone(), *value)); }
++            }
++            (LOAD, [_, id, pointer, ..]) => {
++                if let Some(slot) = slots.get(pointer) { loads.insert(*id, slot.clone()); }
++            }
++            (COPY_MEMORY | COPY_MEMORY_SIZED, [target, ..]) => { opaque.extend(slots.get(target).map(|slot| slot.0)); }
++            (FUNCTION_CALL, [_, _, _, arguments @ ..]) => opaque.extend(arguments.iter().filter_map(|id| slots.get(id)).map(|slot| slot.0)),
++            (I_ADD, [_, id, left, right]) => { sums.insert(*id, [*left, *right]); }
++            (CONVERT_U_TO_PTR, [_, _, value]) => addresses.push(*value),
++            _ => {}
++        }
++    }
++    addresses.into_iter().any(|address| {
++        let (mut pending, mut seen) = (vec![address], HashSet::new());
++        while let Some(id) = pending.pop() {
++            if !seen.insert(id) {
++                continue;
++            }
++            pending.extend(sums.get(&id).into_iter().flatten());
++            let Some(slot) = loads.get(&id).filter(|slot| !opaque.contains(&slot.0)) else { continue };
++            let mut written = stores.iter().filter(|(target, _)| overlap(target, slot)).map(|(_, value)| value).peekable();
++            if written.peek().is_some() && written.all(|value| nulls.contains(value)) {
++                return true;
++            }
++        }
++        false
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::dereferences_a_null_local as check;
++
++    fn module(instructions: &[&[u32]]) -> Vec<u8> {
++        let mut words = vec![0x0723_0203, 0x1_0500, 0, 100, 0];
++        for i in instructions {
++            words.push(((i.len() as u32) << 16) | i[0]);
++            words.extend(&i[1..]);
++        }
++        words.iter().flat_map(|w| w.to_le_bytes()).collect()
++    }
++    // %9 null, %8 a constant, %20 a local; its field %7 is stored, loaded back, offset and made an address
++    fn shape(value: u32, extra: &[&[u32]]) -> Vec<u8> {
++        let mut i: Vec<&[u32]> = vec![&[46, 1, 9], &[59, 2, 20, 7], &[65, 3, 21, 20, 7]];
++        let store = [62, 21, value];
++        i.push(&store);
++        i.extend(extra);
++        i.extend::<[&[u32]; 4]>([&[66, 3, 22, 20, 7], &[61, 1, 23, 22], &[128, 1, 24, 23, 8], &[120, 4, 25, 24]]);
++        module(&i)
++    }
++
++    #[test]
++    fn an_address_from_a_null_local_is_found() {
++        assert!(check(&shape(9, &[])));
++    }
++
++    #[test]
++    fn negative_control_a_local_that_may_hold_an_address_is_not() {
++        assert!(!check(&shape(8, &[])), "a real value");
++        assert!(!check(&shape(9, &[&[62, 21, 8]])), "null, then a real value");
++        assert!(!check(&shape(9, &[&[62, 20, 8]])), "the whole object is written");
++        assert!(!check(&shape(9, &[&[57, 1, 30, 31, 20]])), "a call may write it");
++        assert!(!check(&shape(9, &[&[63, 20, 40]])), "a copy may write it");
++        assert!(check(&shape(9, &[&[65, 3, 26, 20, 6], &[62, 26, 8]])), "another field does not matter");
++        assert!(!check(&[]), "no module");
++    }
++}
+diff -ruN --exclude=*.orig --exclude=*.rej --exclude=target --exclude=Cargo.lock --exclude=data --exclude=ptr_byte_loop.rs --exclude=argument_buffer_* --exclude=struct_scalar_fields_vector_loads.rs a/translator/wrapper/src/buffer_addresses.rs b/translator/wrapper/src/buffer_addresses.rs
+--- a/translator/wrapper/src/buffer_addresses.rs	2026-12-15 06:08:22
++++ b/translator/wrapper/src/buffer_addresses.rs	2027-01-02 20:50:26
+@@ -93,8 +93,13 @@
+     for (pos, t) in places { m.types_global_values.insert(pos, t); }
+ }
+ 
++fn no_air_align() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("NVMTL_NO_AIR_ALIGN").is_some())
++}
++
+ fn keep_stated_align(scalar: u32, stated: Option<&Operand>) -> u32 {
+-    if std::env::var_os("NVMTL_NO_AIR_ALIGN").is_some() { return scalar; }
++    if no_air_align() { return scalar; }
+     match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= 16 => scalar.max(*a), _ => scalar }
+ }
+ 

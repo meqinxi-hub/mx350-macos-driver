@@ -110,6 +110,32 @@ static bool ifb_nv_has(const char *key)
     return has;
 }
 static char gIfbTrail[900];   // intelfb-0004: room for the first-call tokens
+// Per-channel display gamma scale, 16.16 fixed point (1.0 unless WindowServer sets another value).
+// CoreDisplay queries these at the login window; unanswered, it skips display calibration until unlock.
+static uintptr_t gIfbGammaScale[3] = { 0x10000, 0x10000, 0x10000 };
+static uintptr_t gIfbGammaScaleConn[4] = { 0x10000, 0x10000, 0x10000, 0x10000 };   // rgsc, ggsc, bgsc, gsc
+static unsigned gIfbGammaSetCount, gIfbGammaGetCount, gIfbGammaTableCount;
+static unsigned gIfbConnGammaSetCount, gIfbConnGammaGetCount;
+static inline int ifbConnGammaIdx(IOSelect a)
+{
+    return a == kConnectionRedGammaScale ? 0 : (a == kConnectionGreenGammaScale ? 1 :
+           (a == kConnectionBlueGammaScale ? 2 : (a == kConnectionGammaScale ? 3 : -1)));
+}
+// Built-in eDP physical panel size in mm (default 345x194 mm = 15.6" 16:9; override via ifb_mm_w / ifb_mm_h boot-args).
+static void ifbEdpPanelMm(uint32_t *wMm, uint32_t *hMm)
+{
+    static uint32_t sW = 0, sH = 0;
+    if (!sW) {
+        uint32_t w = 345u, h = 194u;
+        (void)PE_parse_boot_argn("ifb_mm_w", &w, sizeof w);
+        (void)PE_parse_boot_argn("ifb_mm_h", &h, sizeof h);
+        if (w < 100u || w > 2000u) w = 345u;
+        if (h < 60u || h > 1500u) h = 194u;
+        sW = w; sH = h;
+    }
+    if (wMm) *wMm = sW;
+    if (hMm) *hMm = sH;
+}
 static void ifb_trail(const char *step)
 {
     if (strlen(gIfbTrail) + strlen(step) + 2 >= sizeof(gIfbTrail)) return;
@@ -688,8 +714,10 @@ public:
         edid[10] = 0x10; edid[11] = 0x01; // Product ID 0x0110
         edid[12] = 0x01; edid[16] = 0x01; edid[17] = 36; // 2026
         edid[18] = 0x01; edid[19] = 0x03; // EDID 1.3
+        uint32_t mmW = 345u, mmH = 194u;
+        ifbEdpPanelMm(&mmW, &mmH);
         edid[20] = 0x80; // Digital input
-        edid[21] = 29; edid[22] = 18; // ~13.3" 16:10 physical size (cm)
+        edid[21] = (UInt8)((mmW + 5u) / 10u); edid[22] = (UInt8)((mmH + 5u) / 10u); // physical size (cm)
         edid[23] = 120; // gamma 2.2
         edid[24] = 0x0A; // RGB + preferred timing mode
         // Standard sRGB chromaticity
@@ -717,8 +745,8 @@ public:
         d[8] = (UInt8)(hSo & 0xFFu); d[9] = (UInt8)(hSw & 0xFFu);
         d[10] = (UInt8)(((vSo & 0x0Fu) << 4) | (vSw & 0x0Fu));
         d[11] = (UInt8)((((hSo >> 8) & 3u) << 6) | (((hSw >> 8) & 3u) << 4) | (((vSo >> 4) & 3u) << 2) | ((vSw >> 4) & 3u));
-        d[12] = (UInt8)(286 & 0xFF); d[13] = (UInt8)(179 & 0xFF);
-        d[14] = (UInt8)(((286 >> 4) & 0xF0) | ((179 >> 8) & 0x0F));
+        d[12] = (UInt8)(mmW & 0xFFu); d[13] = (UInt8)(mmH & 0xFFu);
+        d[14] = (UInt8)(((mmW >> 4) & 0xF0u) | ((mmH >> 8) & 0x0Fu));
         d[17] = 0x18; // digital separate sync
         // Monitor Name Descriptor (bytes 72..89)
         static const char kName[13] = "Built-in eDP";
@@ -788,6 +816,10 @@ public:
             if (dataWidth <= 16u) return ((const uint16_t *)data)[off] >> (dataWidth - 8u);
             return ((const uint32_t *)data)[off] >> (dataWidth - 8u);
         };
+        const unsigned gt = gIfbGammaTableCount++;
+        if (gt < 16) IFBLOG("gamma-table #%u: ch=%u n=%u w=%u r=[%u %u %u] gmid=%u bmid=%u pipe=%u hdmi=%u",
+                            gt + 1, channelCount, dataCount, dataWidth, sample8(0, 0), sample8(0, dataCount / 2), sample8(0, dataCount - 1),
+                            sample8(1, dataCount / 2), sample8(2, dataCount / 2), fPipe, fIsHdmi ? 1u : 0u);
         for (UInt32 i = 0; i < 256u; i++) {
             uint32_t r = sample8(0, i) & 0xffu;
             uint32_t g = sample8(1, i) & 0xffu;
@@ -842,6 +874,12 @@ public:
     }
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
         ifb_attr("sa", (uint32_t)attribute);
+        if (attribute == kIOFBRedGammaScaleAttribute || attribute == kIOFBGreenGammaScaleAttribute || attribute == kIOFBBlueGammaScaleAttribute) {
+            const unsigned c = attribute == kIOFBRedGammaScaleAttribute ? 0 : (attribute == kIOFBGreenGammaScaleAttribute ? 1 : 2);
+            gIfbGammaScale[c] = value;
+            if (gIfbGammaSetCount++ < 12) IFBLOG("gamma-scale set %c = 0x%lx (#%u)", "rgb"[c], (unsigned long)value, gIfbGammaSetCount);
+            return kIOReturnSuccess;
+        }
         if (attribute == kIOWindowServerActiveAttribute) {
             static unsigned nwsa; if (nwsa++ < 16) IFBLOG("wsa: set value 0x%lx (#%u)", (unsigned long)value, nwsa);
             return kIOReturnSuccess;
@@ -858,6 +896,12 @@ public:
     }
     IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
         ifb_attr("sc", (uint32_t)attribute);
+        const int cg = ifbConnGammaIdx(attribute);
+        if (cg >= 0) {
+            gIfbGammaScaleConn[cg] = value;
+            if (gIfbConnGammaSetCount++ < 12) IFBLOG("conn gamma-scale set %c = 0x%lx (#%u)", "rgb "[cg], (unsigned long)value, gIfbConnGammaSetCount);
+            return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
+        }
         switch (attribute) {
         case kConnectionPower: case kConnectionColorModesSupported: case kConnectionColorDepthsSupported:
         case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported: case kConnectionColorMode:
@@ -874,6 +918,12 @@ public:
     IODeviceMemory *getVRAMRange() override { IFB_ONCE("vram"); return getApertureRange(kIOFBSystemAperture); }
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         ifb_attr("ga", (uint32_t)attribute);
+        if (attribute == kIOFBRedGammaScaleAttribute || attribute == kIOFBGreenGammaScaleAttribute || attribute == kIOFBBlueGammaScaleAttribute) {
+            const unsigned c = attribute == kIOFBRedGammaScaleAttribute ? 0 : (attribute == kIOFBGreenGammaScaleAttribute ? 1 : 2);
+            if (value) *value = gIfbGammaScale[c];
+            if (gIfbGammaGetCount++ < 12) IFBLOG("gamma-scale get %c -> 0x%lx (#%u)", "rgb"[c], (unsigned long)gIfbGammaScale[c], gIfbGammaGetCount);
+            return kIOReturnSuccess;
+        }
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
         if (attribute == kIOHardwareCursorAttribute) {
             static unsigned ngc; if (ngc++ < 8) IFBLOG("hwcursor: getAttribute crsr -> %d (#%u)", fCurReady ? 1 : 0, ngc);
@@ -899,12 +949,15 @@ OSDefineMetaClassAndStructors(NMIntelFB, IOFramebuffer)
 // handler is that service, attached below the framebuffer before IOFramebuffer::start(); IODisplay finds it and sends
 // "brightness"/"linear-brightness" (0-100) here. Applied from a thread call: IODisplay holds the framebuffer lock.
 static const SInt32 kIfbMinBacklight = 5;   // never 0: some panels switch the backlight off completely
+static const OSSymbol *gIfbBrightnessProbeKey = nullptr;
+static const OSSymbol *gIfbLinearBrightnessProbeKey = nullptr;
 class NMIntelFBBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(NMIntelFBBacklight)
     NMIntelFB *fFB = nullptr;
     thread_call_t fApply = nullptr;
     volatile SInt32 fPending = -1;
     SInt32 fLevel = 100;
+    OSDictionary *fParameters = nullptr;
     static void applyFire(thread_call_param_t me, thread_call_param_t);
 public:
     static NMIntelFBBacklight *withFB(NMIntelFB *fb, int level);
@@ -930,6 +983,7 @@ NMIntelFBBacklight *NMIntelFBBacklight::withFB(NMIntelFB *fb, int level)
 void NMIntelFBBacklight::free()
 {
     if (fApply) { thread_call_cancel(fApply); while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); } fApply = nullptr; }
+    OSSafeReleaseNULL(fParameters);
     IODisplayParameterHandler::free();
 }
 
@@ -940,25 +994,42 @@ bool NMIntelFBBacklight::setDisplay(IODisplay *display)
     if (!display) return false;
     OSObject *old = display->copyProperty(gIODisplayParametersKey);
     OSDictionary *cur = OSDynamicCast(OSDictionary, old);
-    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
+    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(4);
     OSSafeReleaseNULL(old);
     if (!params) return false;
-    IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, 100);
-    IODisplay::setParameter(params, gIODisplayBrightnessKey, fLevel);
-    IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, 100);
-    IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, fLevel);
+    if (!gIfbBrightnessProbeKey) gIfbBrightnessProbeKey = OSSymbol::withCString("brightness-probe");
+    if (!gIfbLinearBrightnessProbeKey) gIfbLinearBrightnessProbeKey = OSSymbol::withCString("linear-brightness-probe");
+    const OSSymbol *keys[4] = { gIODisplayBrightnessKey, gIODisplayLinearBrightnessKey, gIfbBrightnessProbeKey, gIfbLinearBrightnessProbeKey };
+    for (unsigned i = 0; i < 4; i++) {
+        if (!keys[i]) continue;
+        IODisplay::addParameter(params, keys[i], 0, 100);
+        IODisplay::setParameter(params, keys[i], fLevel);
+    }
     display->setProperty(gIODisplayParametersKey, params);
-    params->release();
+    OSSafeReleaseNULL(fParameters);
+    fParameters = params;
     IFBLOG("backlight: brightness parameters on %s, panel at %d%%", display->getName(), (int)fLevel);
     ifb_trail("bl-display");
     return true;
 }
 
-bool NMIntelFBBacklight::doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value)
+bool NMIntelFBBacklight::doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value)
 {
-    if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
-    fPending = value > 100 ? 100 : (SInt32)value;
+    (void)params;
+    const bool probe = (paramName == gIfbBrightnessProbeKey || paramName == gIfbLinearBrightnessProbeKey);
+    if (!probe && paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
+    const UInt32 v = value > 100 ? 100 : value;
+    if (probe) {
+        if (!fParameters) return false;
+        const OSSymbol *other = (paramName == gIfbBrightnessProbeKey) ? gIfbLinearBrightnessProbeKey : gIfbBrightnessProbeKey;
+        return other ? IODisplay::setParameter(fParameters, other, (SInt32)v) : false;
+    }
+    fPending = (SInt32)v;
     thread_call_enter(fApply);
+    if (fParameters) {
+        const OSSymbol *other = (paramName == gIODisplayBrightnessKey) ? gIODisplayLinearBrightnessKey : gIODisplayBrightnessKey;
+        IODisplay::setParameter(fParameters, other, (SInt32)v);
+    }
     return true;
 }
 
@@ -1575,6 +1646,12 @@ IOReturn NMIntelFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplay
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeNativeFlag | (hidpiDef ? 0u : kDisplayModeDefaultFlag);
     }
     info->refreshRate = fRefresh16;
+    if (!fIsHdmi) {
+        uint32_t mmW = 345u, mmH = 194u;
+        ifbEdpPanelMm(&mmW, &mmH);
+        info->imageWidth = (UInt16)mmW;
+        info->imageHeight = (UInt16)mmH;
+    }
     return kIOReturnSuccess;
 }
 
@@ -1594,12 +1671,21 @@ IOReturn NMIntelFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOP
 IOReturn NMIntelFB::getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value)
 {
     ifb_attr("gc", (uint32_t)attr);
-    if (idx != 0 || !value) return kIOReturnBadArgument;
+    if (idx != 0) return kIOReturnBadArgument;
+    // IODisplay::readFramebufferEDID() calls kConnectionSupportsHLDDCSense/LLDDCSense with value == NULL.
+    if (!value && attr != kConnectionSupportsLLDDCSense && attr != kConnectionSupportsHLDDCSense) return kIOReturnBadArgument;
     switch (attr) {
+    case kConnectionRedGammaScale: case kConnectionGreenGammaScale: case kConnectionBlueGammaScale: case kConnectionGammaScale: {
+        const int cg = ifbConnGammaIdx(attr);
+        value[0] = gIfbGammaScaleConn[cg]; value[1] = 0; value[2] = (uintptr_t)(1u << 16);
+        if (gIfbConnGammaGetCount++ < 12) IFBLOG("conn gamma-scale get %c -> value=0x%lx min=0 max=0x10000 (#%u)", "rgb "[cg], (unsigned long)value[0], gIfbConnGammaGetCount);
+        return kIOReturnSuccess;
+    }
     case kConnectionEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
     case kConnectionCheckEnable: *value = fIsHdmi ? (gIfbHdmiLive ? 1 : 0) : 1; return kIOReturnSuccess;
     case kConnectionFlags: *value = fIsHdmi ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
-    case kConnectionSupportsHLDDCSense: return fIsHdmi ? kIOReturnSuccess : kIOReturnUnsupported;
+    case kConnectionSupportsLLDDCSense: case kConnectionSupportsHLDDCSense:
+        return (fIsHdmi ? true : (fWidth > 0 && fHeight > 0)) ? kIOReturnSuccess : kIOReturnUnsupported;
     // the colour answers NVRMFB gives (RGB, 8 bits per component), which WindowServer asks before compositing
     case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:

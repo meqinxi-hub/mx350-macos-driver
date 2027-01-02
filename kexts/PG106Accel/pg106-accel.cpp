@@ -271,7 +271,15 @@ static IOReturn pgaKif(IOService *svc, const char *fn, void *req)
     if (!svc) return kIOReturnNotAttached;
     // Every kif call takes PG106's (or PG106FB's) gate and may sleep. The family's calling contexts are not all
     // reconstructed, so a call from where sleeping is not allowed is refused here, and the caller takes its fallback.
-    if (!preemption_enabled() || ml_at_interrupt_context()) return kIOReturnNotPermitted;
+    // PG106FB_KIF_FN_INFO on NMIntelFB only fills a caller struct and never sleeps; allow it from the pre-pair poll
+    // timer so boot-time pairing never gets permanently stuck if the context guard flags it.
+    const bool isFbInfo = (strcmp(fn, PG106FB_KIF_FN_INFO) == 0);
+    const bool badCtx = (!preemption_enabled() || ml_at_interrupt_context());
+    if (badCtx && !isFbInfo) return kIOReturnNotPermitted;
+    if (badCtx && isFbInfo) {
+        static unsigned ctxLogs;
+        if (ctxLogs < 4) { ctxLogs++; PGA_LOG("pgaKif %s bypassing context guard (preempt=%d intr=%d)", fn, preemption_enabled() ? 1 : 0, ml_at_interrupt_context() ? 1 : 0); }
+    }
     const OSSymbol *sym = pgaCachedSym(fn);
     if (!sym) return kIOReturnNoMemory;
     IOReturn r = svc->callPlatformFunction(sym, false, req, (void *)(uintptr_t)PG106_KIF_ABI, nullptr, nullptr);
@@ -683,6 +691,7 @@ public:
     IOService *fFB[kPgaMaxHeads] = {};     // paired framebuffers with display pipes
     IOLock *fPairLock = nullptr;           // serialises pairing (found_framebuffer may sleep in the family)
     bool fFBDecided[kPgaMaxHeads] = {};
+    unsigned fPairAttempts[kPgaMaxHeads] = {};   // bounded retries for transient boot-time pairLocked failures
     bool fPairFailed = false;
     enum pga_fb_verdict fFBVerdict = PGA_FB_NOT_READY;
     IOAccelDisplayMachine *fDM = nullptr;
@@ -948,12 +957,14 @@ static IORangeAllocator *pgaVaRange() { return gPga ? gPga->fVa : nullptr; }
 // in flight at a time; a frame WindowServer presents while one is in flight past PGA's bound replaces the one queued
 // behind it (NVAccel's async swap, kexts/NVRM/accel).
 struct PgaSrcMap { IOSurface *surf; IOMemoryDescriptor *md; unsigned id; uint64_t bytes, va; uint64_t use; uint32_t epoch; };
-static constexpr unsigned kPgaCpuSrcSlots = 6;   // 6-slot LRU per head (independent per-head worker threads)
-struct PgaCpuSrcMap { IOMemoryDescriptor *md; IOMemoryMap *map; unsigned id; uint64_t use; };
+static constexpr unsigned kPgaCpuSrcSlots = 4;   // 4-slot retained-IOSurface LRU per head (independent per-head worker threads)
+static constexpr uint64_t kPgaCpuSrcIdleUs = 2000000ULL;   // 2 s TTL auto-eviction
+struct PgaCpuSrcMap { IOSurface *surf; IOMemoryDescriptor *md; IOMemoryMap *map; unsigned id; uint64_t bytes; uint64_t use; uint64_t lastUs; };
 struct PgaRingBuf { struct pg106_kif_vram v; };
 struct PgaHeadSlot {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *kick = nullptr;
+    IOTimerEventSource *cpuSweep = nullptr;
     bool busy = false;
     IOSurface *cur = nullptr, *next = nullptr;   // retained
     void *pipe = nullptr;
@@ -961,6 +972,8 @@ struct PgaHeadSlot {
     bool infoValid = false;
     PgaCpuSrcMap cpuSrc[kPgaCpuSrcSlots] = {};
     uint64_t cpuSrcTick = 0;
+    uint32_t cpuSrcPurgeSeen = 0;
+    volatile uint32_t cpuSrcWantPurge = 0;
     const unsigned long long *ramPages[3] = {};
     PgaRowHash ramHash[3] = {};
     unsigned ramLogs = 0;
@@ -1014,7 +1027,11 @@ IOReturn PG106Accel::pgMessage(void *target, void *, UInt32 type, IOService *, v
                         (int)__atomic_load_n(&gPgaCpuCopies, __ATOMIC_SEQ_CST), waited);
         }
         gW.infoValid = false;
-        for (unsigned i = 0; i < PG106Accel::kPgaMaxHeads; i++) gW.h[i].infoValid = false;
+        for (unsigned i = 0; i < PG106Accel::kPgaMaxHeads; i++) {
+            gW.h[i].infoValid = false;
+            __atomic_fetch_add(&gW.h[i].cpuSrcWantPurge, 1u, __ATOMIC_RELEASE);
+            if (gW.h[i].cpuSweep) gW.h[i].cpuSweep->setTimeoutMS(1);
+        }
         if (me) me->setState("GPU asleep (system sleep): frames dropped until PG106 is ready again");
         PGA_LOG("PG106: GPU going to sleep: no BAR1 access until it is back (waited %u ms for CPU copies)", waited);
         return kIOReturnSuccess;
@@ -1037,7 +1054,16 @@ static bool pgaFbInfo(IOService *fb, struct pg106fb_kif_info *out)
 {
     pgaKifInit(*out);
     pgaTrail("info-enter");
-    const bool ok = pgaKif(fb, PG106FB_KIF_FN_INFO, out) == kIOReturnSuccess;
+    const IOReturn rc = pgaKif(fb, PG106FB_KIF_FN_INFO, out);
+    const bool ok = rc == kIOReturnSuccess;
+    if (!ok) {
+        static unsigned failLogs;
+        if (failLogs++ < 8)
+            PGA_LOG("pgaFbInfo(%s) failed rc=0x%x (preempt=%d intr=%d size=%u abi=0x%x online=%u kva=0x%llx bar1=0x%llx %ux%u)",
+                    fb ? fb->getName() : "?", (unsigned)rc, preemption_enabled() ? 1 : 0, ml_at_interrupt_context() ? 1 : 0,
+                    (unsigned)out->size, (unsigned)out->abi, (unsigned)out->online, (unsigned long long)out->kva,
+                    (unsigned long long)out->bar1_phys, (unsigned)out->width, (unsigned)out->height);
+    }
     pgaTrail(ok ? "info-ok" : "info-fail");
     return ok;
 }
@@ -1164,26 +1190,92 @@ __attribute__((noinline)) static void pgaSrcDrop(PgaSrcMap *e)
     if (e->surf) reinterpret_cast<OSObject *>(e->surf)->release();
     bzero(e, sizeof *e);
 }
+__attribute__((noinline)) static void pgaCpuSrcDropSlot(PgaCpuSrcMap *e)
+{
+    if (!e) return;
+    if (e->map) { e->map->release(); e->map = nullptr; }
+    if (e->md) { e->md->complete(); e->md->release(); e->md = nullptr; }
+    if (e->surf) { reinterpret_cast<OSObject *>(e->surf)->release(); e->surf = nullptr; }
+    bzero(e, sizeof *e);
+}
 static void pgaSrcDropHead(unsigned head)
 {
     if (head >= PG106Accel::kPgaMaxHeads) return;
     PgaHeadSlot &hs = gW.h[head];
-    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
-        if (hs.cpuSrc[i].map) { hs.cpuSrc[i].map->release(); hs.cpuSrc[i].map = nullptr; }
-        if (hs.cpuSrc[i].md) { hs.cpuSrc[i].md->complete(); hs.cpuSrc[i].md->release(); hs.cpuSrc[i].md = nullptr; }
-        hs.cpuSrc[i].id = 0; hs.cpuSrc[i].use = 0;
-    }
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) pgaCpuSrcDropSlot(&hs.cpuSrc[i]);
+    hs.cpuSrcPurgeSeen = __atomic_load_n(&hs.cpuSrcWantPurge, __ATOMIC_ACQUIRE);
 }
 static void pgaSrcDropAll()
 {
     for (unsigned i = 0; i < kPgaSrcSlots; i++) pgaSrcDrop(&gW.src[i]);
-    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
-        if (gW.cpuSrc[i].map) { gW.cpuSrc[i].map->release(); gW.cpuSrc[i].map = nullptr; }
-        if (gW.cpuSrc[i].md) { gW.cpuSrc[i].md->complete(); gW.cpuSrc[i].md->release(); gW.cpuSrc[i].md = nullptr; }
-        gW.cpuSrc[i].id = 0; gW.cpuSrc[i].use = 0;
-    }
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) pgaCpuSrcDropSlot(&gW.cpuSrc[i]);
     for (unsigned h = 0; h < PG106Accel::kPgaMaxHeads; h++) pgaSrcDropHead(h);
     if (gW.fbMap) { gW.fbMap->release(); gW.fbMap = nullptr; gW.fbMapPhys = gW.fbMapBytes = 0; }
+}
+// Safe 4-slot per-head retained-IOSurface CPU mapping LRU (serialized on hs.loop).
+// Retains both IOSurface* and IOMemoryDescriptor* so backing pages cannot be reclaimed while mapped,
+// and auto-evicts slots after 2 s idle or on mode-change / GPU_OFF / stop().
+static bool pgaCpuSrcCacheOn()
+{
+    static int sOn = -1;
+    if (sOn < 0) { uint32_t v = 1; pgaBootArg("pga_cpusrc_cache", &v); sOn = v ? 1 : 0; }
+    return sOn != 0;
+}
+static void pgaCpuSrcSweepHead(unsigned head, bool forceAll)
+{
+    if (head >= PG106Accel::kPgaMaxHeads) return;
+    PgaHeadSlot &hs = gW.h[head];
+    const uint32_t want = __atomic_load_n(&hs.cpuSrcWantPurge, __ATOMIC_ACQUIRE);
+    if (forceAll || want != hs.cpuSrcPurgeSeen) {
+        pgaSrcDropHead(head);
+        return;
+    }
+    const uint64_t nowUs = pgaNowUs();
+    bool anyLeft = false;
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
+        PgaCpuSrcMap &e = hs.cpuSrc[i];
+        if (!e.map) continue;
+        if (nowUs >= e.lastUs && (nowUs - e.lastUs) >= kPgaCpuSrcIdleUs) pgaCpuSrcDropSlot(&e);
+        else anyLeft = true;
+    }
+    if (anyLeft && hs.cpuSweep) hs.cpuSweep->setTimeoutMS(1000);
+}
+static void pgaCpuSweepRun0(OSObject *, IOTimerEventSource *) { pgaCpuSrcSweepHead(0, false); }
+static void pgaCpuSweepRun1(OSObject *, IOTimerEventSource *) { pgaCpuSrcSweepHead(1, false); }
+static const uint8_t *pgaCpuSrcAcquire(unsigned head, IOSurface *s, IOMemoryDescriptor *md, uint64_t need)
+{
+    if (head >= PG106Accel::kPgaMaxHeads || !s || !md || md->getLength() < need) return nullptr;
+    PgaHeadSlot &hs = gW.h[head];
+    const uint32_t want = __atomic_load_n(&hs.cpuSrcWantPurge, __ATOMIC_ACQUIRE);
+    if (want != hs.cpuSrcPurgeSeen) pgaSrcDropHead(head);
+    const unsigned sid = s->getSurfaceID();
+    const uint64_t nowUs = pgaNowUs();
+    PgaCpuSrcMap *victim = &hs.cpuSrc[0];
+    for (unsigned i = 0; i < kPgaCpuSrcSlots; i++) {
+        PgaCpuSrcMap &e = hs.cpuSrc[i];
+        if (e.map && e.surf == s && e.md == md && e.id == sid && e.bytes >= need) {
+            e.use = ++hs.cpuSrcTick;
+            e.lastUs = nowUs;
+            return (const uint8_t *)e.map->getVirtualAddress();
+        }
+        if (e.map && nowUs >= e.lastUs && (nowUs - e.lastUs) >= kPgaCpuSrcIdleUs) pgaCpuSrcDropSlot(&e);
+        if (!e.map) { victim = &e; }
+        else if (victim->map && e.use < victim->use) { victim = &e; }
+    }
+    pgaCpuSrcDropSlot(victim);
+    if (md->prepare() != kIOReturnSuccess) return nullptr;
+    IOMemoryMap *m = md->map(kIOMapReadOnly);
+    if (!m) { md->complete(); return nullptr; }
+    reinterpret_cast<OSObject *>(s)->retain();
+    md->retain();
+    victim->surf = s;
+    victim->md = md;
+    victim->map = m;
+    victim->id = sid;
+    victim->bytes = md->getLength();
+    victim->use = ++hs.cpuSrcTick;
+    victim->lastUs = nowUs;
+    return (const uint8_t *)m->getVirtualAddress();
 }
 // The IOSurface's pages in the accelerator VM (read-only), kept for the next frames that use the same surface.
 static uint64_t pgaSrcVa(IOSurface *s, IOMemoryDescriptor *md, uint64_t need)
@@ -1252,19 +1344,6 @@ static volatile uint8_t *pgaFbCpu()
 
 // Between pgaCopyEnter and pgaCopyLeave. Stops before the next row once GPU_OFF raised the flag (false: not all copied),
 // so the GPU_OFF handler's wait is one row at most.
-struct PgaXr10Lut {
-    uint8_t t[1024];
-    constexpr PgaXr10Lut() : t{} {
-        for (int i = 0; i < 1024; i++) {
-            int c = i - 384;
-            if (c < 0) c = 0;
-            else if (c > 510) c = 510;
-            t[i] = (uint8_t)(c >> 1);
-        }
-    }
-};
-static constexpr PgaXr10Lut kPgaXr10Lut{};
-
 static bool pgaHasClflushopt()
 {
     static int sHas = -1;
@@ -1290,12 +1369,28 @@ static inline void pgaFlushRange(const void *p, uint32_t len)
 
 static inline void pgaCopyRowNt(uint8_t *dst, const uint8_t *src, uint32_t len)
 {
-    // 64-bit scalar non-temporal stores (movnti): zero SSE/AVX state, avoids WB RFO + clflushopt overhead.
+    // 64-byte unrolled scalar non-temporal stores (8 x movntiq per cache line): zero SSE/AVX state,
+    // fills write-combining line-fill buffers in bursts and avoids WB RFO + clflushopt overhead.
     uint32_t o = 0;
     if ((((uintptr_t)dst & 7u) == 0u) && (((uintptr_t)src & 7u) == 0u)) {
+        const uint32_t n64 = len & ~63u;
+        for (; o < n64; o += 64u) {
+            const uint64_t *s64 = (const uint64_t *)(src + o);
+            uint64_t *d64 = (uint64_t *)(dst + o);
+            const uint64_t v0 = s64[0], v1 = s64[1], v2 = s64[2], v3 = s64[3];
+            const uint64_t v4 = s64[4], v5 = s64[5], v6 = s64[6], v7 = s64[7];
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[0]) : "r"(v0));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[1]) : "r"(v1));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[2]) : "r"(v2));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[3]) : "r"(v3));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[4]) : "r"(v4));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[5]) : "r"(v5));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[6]) : "r"(v6));
+            __asm__ volatile("movntiq %1, %0" : "=m"(d64[7]) : "r"(v7));
+        }
         const uint32_t n8 = len & ~7u;
         for (; o < n8; o += 8u) {
-            uint64_t v = *(const uint64_t *)(src + o);
+            const uint64_t v = *(const uint64_t *)(src + o);
             __asm__ volatile("movntiq %1, %0" : "=m"(*(uint64_t *)(dst + o)) : "r"(v));
         }
     }
@@ -1309,19 +1404,21 @@ static uint64_t gPgaRowsCopied = 0, gPgaRowsSkipped = 0;
 
 static inline uint64_t pgaHashRow64(const uint8_t *row, uint32_t wbytes)
 {
-    // Pure integer hash over cached kernel src RAM (zero SSE/AVX, zero WC readback).
-    uint64_t h = 0x243f6a8885a308d3ULL ^ (uint64_t)wbytes;
+    // 4-way independent integer accumulators over cached kernel src RAM (breaks serial imul latency, zero SSE/AVX).
+    uint64_t h0 = 0x243f6a8885a308d3ULL ^ (uint64_t)wbytes;
+    uint64_t h1 = 0x13198a2e03707344ULL;
+    uint64_t h2 = 0xa4093822299f31d0ULL;
+    uint64_t h3 = 0x082efa98ec4e6c89ULL;
     const uint64_t *p = (const uint64_t *)row;
     const uint32_t n64 = wbytes >> 3;
     uint32_t i = 0;
     for (; i + 3 < n64; i += 4) {
-        h ^= p[i] * 0x9e3779b97f4a7c15ULL;
-        h ^= p[i + 1] * 0xbf58476d1ce4e5b9ULL;
-        h ^= p[i + 2] * 0x94d049bb133111ebULL;
-        h ^= p[i + 3] * 0xd6e8feb86659fd93ULL;
-        h = (h << 27) | (h >> 37);
-        h *= 0x9e3779b97f4a7c15ULL;
+        h0 = (h0 ^ p[i])     * 0x9e3779b97f4a7c15ULL;
+        h1 = (h1 ^ p[i + 1]) * 0xbf58476d1ce4e5b9ULL;
+        h2 = (h2 ^ p[i + 2]) * 0x94d049bb133111ebULL;
+        h3 = (h3 ^ p[i + 3]) * 0xd6e8feb86659fd93ULL;
     }
+    uint64_t h = (h0 ^ ((h1 << 17) | (h1 >> 47))) ^ (((h2 << 31) | (h2 >> 33)) ^ ((h3 << 47) | (h3 >> 17)));
     for (; i < n64; i++) {
         h ^= p[i];
         h *= 0x9e3779b97f4a7c15ULL;
@@ -1336,7 +1433,6 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
                        PgaRowHash *hs = &gPgaRowHashMain, bool flush = false)
 {
     const uint32_t nw = wbytes / 4;
-    const uint8_t *const lut = kPgaXr10Lut.t;
     const bool canHash = (h <= kPgaMaxHashRows) && (((uintptr_t)src & 7u) == 0u);
     const bool reuse = canHash && hs->valid &&
         hs->dst == (uintptr_t)dst && hs->dpitch == dpitch &&
@@ -1360,34 +1456,27 @@ static bool pgaCpuCopy(volatile uint8_t *dst, uint32_t dpitch, const uint8_t *sr
         uint8_t *db = (uint8_t *)(uintptr_t)(dst + (uint64_t)y * dpitch);
         const uint32_t *sp = (const uint32_t *)(src + (uint64_t)y * spitch);
         bool didNt = false;
-        if (fmt == 0x6c313072u) {
+        if (fmt == 0x6c313072u || fmt == 0x5231306bu || fmt == 0x77333072u) {
+            // 10-bit ARGB2101010 (l10r / R10k / w30r): keep top 8 bits of each 10-bit channel (fixes dark/high-contrast
+            // login & lock screen gamma on Tahoe) and emit scalar movntiq when flushing to skip 129,600 clflushopt/frame.
+            const bool useNt = flush && (((uintptr_t)db & 7u) == 0u);
             uint64_t *d64 = (uint64_t *)db;
             uint32_t x = 0;
             for (; x + 1 < nw; x += 2) {
                 const uint32_t p0 = sp[x];
                 const uint32_t p1 = sp[x + 1];
-                const uint32_t o0 = 0xff000000u | ((uint32_t)lut[(p0 >> 20) & 0x3ffu] << 16) | ((uint32_t)lut[(p0 >> 10) & 0x3ffu] << 8) | lut[p0 & 0x3ffu];
-                const uint32_t o1 = 0xff000000u | ((uint32_t)lut[(p1 >> 20) & 0x3ffu] << 16) | ((uint32_t)lut[(p1 >> 10) & 0x3ffu] << 8) | lut[p1 & 0x3ffu];
-                d64[x >> 1] = (uint64_t)o0 | ((uint64_t)o1 << 32);
+                const uint32_t o0 = 0xff000000u | ((p0 >> 6) & 0x00ff0000u) | ((p0 >> 4) & 0x0000ff00u) | ((p0 >> 2) & 0x000000ffu);
+                const uint32_t o1 = 0xff000000u | ((p1 >> 6) & 0x00ff0000u) | ((p1 >> 4) & 0x0000ff00u) | ((p1 >> 2) & 0x000000ffu);
+                const uint64_t out64 = (uint64_t)o0 | ((uint64_t)o1 << 32);
+                if (useNt) __asm__ volatile("movntiq %1, %0" : "=m"(d64[x >> 1]) : "r"(out64));
+                else d64[x >> 1] = out64;
             }
             if (x < nw) {
                 const uint32_t p0 = sp[x];
-                ((uint32_t *)db)[x] = 0xff000000u | ((uint32_t)lut[(p0 >> 20) & 0x3ffu] << 16) | ((uint32_t)lut[(p0 >> 10) & 0x3ffu] << 8) | lut[p0 & 0x3ffu];
+                ((uint32_t *)db)[x] = 0xff000000u | ((p0 >> 6) & 0x00ff0000u) | ((p0 >> 4) & 0x0000ff00u) | ((p0 >> 2) & 0x000000ffu);
+                if (useNt) pgaFlushRange(&((uint32_t *)db)[x], 4u);
             }
-        } else if (fmt == 0x5231306bu || fmt == 0x77333072u) {
-            uint64_t *d64 = (uint64_t *)db;
-            uint32_t x = 0;
-            for (; x + 1 < nw; x += 2) {
-                const uint32_t p0 = sp[x];
-                const uint32_t p1 = sp[x + 1];
-                const uint32_t o0 = 0xff000000u | (((p0 >> 22) & 0xffu) << 16) | (((p0 >> 12) & 0xffu) << 8) | ((p0 >> 2) & 0xffu);
-                const uint32_t o1 = 0xff000000u | (((p1 >> 22) & 0xffu) << 16) | (((p1 >> 12) & 0xffu) << 8) | ((p1 >> 2) & 0xffu);
-                d64[x >> 1] = (uint64_t)o0 | ((uint64_t)o1 << 32);
-            }
-            if (x < nw) {
-                const uint32_t p0 = sp[x];
-                ((uint32_t *)db)[x] = 0xff000000u | (((p0 >> 22) & 0xffu) << 16) | (((p0 >> 12) & 0xffu) << 8) | ((p0 >> 2) & 0xffu);
-            }
+            didNt = useNt;
         } else if (flush) {
             pgaCopyRowNt(db, (const uint8_t *)sp, wbytes);
             didNt = true;
@@ -1507,20 +1596,32 @@ static void pgaPresent(unsigned head, IOSurface *s)
                 if (slot < 0) {
                     // NMIntelFB reallocated scanout buffers (e.g. mode switch / hotplug): recycle slots cleanly.
                     for (int i = 0; i < 3; i++) { hs.ramPages[i] = 0; hs.ramHash[i].valid = false; }
+                    pgaSrcDropHead(head);
                     hs.ramPages[0] = rp.pages;
                     slot = 0;
                 }
                 if (slot >= 0) {
                     const uint64_t tCopy0 = pgaNowUs();
-                    PgaScopedCpuSrc srcGuard(md, need); const uint8_t *src = srcGuard.ptr;
                     const uint32_t pixFmt = s->getPixelFormat();
                     bool done = false;
-                    if (src && pgaCopyEnter()) {
-                        if (!surfReady) hs.ramHash[slot].valid = false;
-                        done = pgaCpuCopy((volatile uint8_t *)(uintptr_t)rp.kva, rp.pitch, src, sp, W * 4, H,
-                                          pixFmt, &hs.ramHash[slot], true);
-                        if (!surfReady) hs.ramHash[slot].valid = false;   // never cache a timed-out/incomplete frame's row hashes
-                        pgaCopyLeave();
+                    if (pgaCpuSrcCacheOn()) {
+                        const uint8_t *src = pgaCpuSrcAcquire(head, s, md, need);
+                        if (src && pgaCopyEnter()) {
+                            if (!surfReady) hs.ramHash[slot].valid = false;
+                            done = pgaCpuCopy((volatile uint8_t *)(uintptr_t)rp.kva, rp.pitch, src, sp, W * 4, H,
+                                              pixFmt, &hs.ramHash[slot], true);
+                            if (!surfReady) hs.ramHash[slot].valid = false;
+                            pgaCopyLeave();
+                        }
+                    } else {
+                        PgaScopedCpuSrc srcGuard(md, need); const uint8_t *src = srcGuard.ptr;
+                        if (src && pgaCopyEnter()) {
+                            if (!surfReady) hs.ramHash[slot].valid = false;
+                            done = pgaCpuCopy((volatile uint8_t *)(uintptr_t)rp.kva, rp.pitch, src, sp, W * 4, H,
+                                              pixFmt, &hs.ramHash[slot], true);
+                            if (!surfReady) hs.ramHash[slot].valid = false;
+                            pgaCopyLeave();
+                        }
                     }
                     const uint64_t copyUs = pgaNowUs() - tCopy0;
                     if (done) {
@@ -1662,6 +1763,7 @@ static void pgaWorkerRunHead(unsigned head)
         hs.busy = false;
         IOLockWakeup(gW.lock, (event_t)&hs.busy, false);
         IOLockUnlock(gW.lock);
+        if (hs.cpuSweep) hs.cpuSweep->setTimeoutMS(2100);
         if (pipe) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
         return;
     }
@@ -1702,7 +1804,17 @@ IOReturn PG106AccelDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction
     PG106Accel *a = gPga;
     if (!a || !txn || !gW.lock) return kIOReturnNotReady;
     IOSurface *s = txn->getPlaneIOSurface(0, 0);
-    if (!s) return kIOReturnSuccess;   // nothing to show: the screen keeps its picture
+    if (!s) {
+        // Tahoe sends display gamma / Night Shift calibration as plane-less display-pipe transactions.
+        // Forward to IOAccelDisplayPipe base so it calls NMIntelFB::setGammaTable -> LGC_PALETTE.
+        const IOReturn br = IOAccelDisplayPipe::performTransaction(txn);
+        static unsigned emptyTxn;
+        if (emptyTxn++ < 8) {
+            pgaTrail("perf-empty");
+            PGA_LOG("iop: plane-less transaction -> 0x%x (base)", (unsigned)br);
+        }
+        return br;
+    }
     const unsigned head = (unsigned)a->headForPipe(this);
     PgaHeadSlot &hs = gW.h[head < PG106Accel::kPgaMaxHeads ? head : 0];
     if (!hs.kick) return kIOReturnNotReady;
@@ -1738,7 +1850,11 @@ bool PG106AccelDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2
 bool PG106AccelDisplayMachine::displayModeDidChange()
 {
     gW.infoValid = false;
-    for (unsigned i = 0; i < PG106Accel::kPgaMaxHeads; i++) gW.h[i].infoValid = false;
+    for (unsigned i = 0; i < PG106Accel::kPgaMaxHeads; i++) {
+        gW.h[i].infoValid = false;
+        __atomic_fetch_add(&gW.h[i].cpuSrcWantPurge, 1u, __ATOMIC_RELEASE);
+        if (gW.h[i].cpuSweep) gW.h[i].cpuSweep->setTimeoutMS(1);
+    }
     return true;
 }
 
@@ -2193,8 +2309,13 @@ void PG106Accel::tryPair(const char *why)
         if (cand && !paired && fbAcceptable((IOFramebuffer *)cand, true)) {
             PGA_LOG("pairing %s with framebuffer[%u] (%s)", why, i, cand->getName());
             enum pga_path p = PGA_PATH_NONE;
-            if (!pairLocked(cand, &p)) { fFBDecided[i] = true; fPairFailed = true; }
-            else { anyPaired = true; pairedPath = p; }
+            if (!pairLocked(cand, &p)) {
+                if (++fPairAttempts[i] < 50) {
+                    static unsigned retryLogs;
+                    if (retryLogs++ < 4) PGA_LOG("pairing %s with framebuffer[%u] failed transiently (attempt %u), will retry",
+                                                 why, i, fPairAttempts[i]);
+                } else { fFBDecided[i] = true; fPairFailed = true; }
+            } else { anyPaired = true; pairedPath = p; }
         }
         if (cand) cand->release();
     }
@@ -2234,7 +2355,7 @@ void PG106Accel::fbPublished(IOService *fb)
         }
         if (slot >= 0) {
             old = fFBCand[slot];
-            fb->retain(); fFBCand[slot] = fb; fFBDecided[slot] = false;
+            fb->retain(); fFBCand[slot] = fb; fFBDecided[slot] = false; fPairAttempts[slot] = 0;
         }
     }
     IOLockUnlock(fLock);
@@ -2274,7 +2395,7 @@ void PG106Accel::pollFbCandidate()
                     for (unsigned i = 0; i < kPgaMaxHeads; i++) if (!fFBCand[i]) { slot = (int)i; break; }
                 }
                 if (slot >= 0 && !fFBCand[slot]) {
-                    fb->retain(); fFBCand[slot] = fb; fFBDecided[slot] = false;
+                    fb->retain(); fFBCand[slot] = fb; fFBDecided[slot] = false; fPairAttempts[slot] = 0;
                     addedAny = true;
                 }
             }
@@ -2493,13 +2614,20 @@ bool PG106Accel::start(IOService *provider)
     }
     if (fModeDisplay) {
         IOTimerEventSource::Action actions[kPgaMaxHeads] = { &pgaWorkerRun0, &pgaWorkerRun1 };
+        IOTimerEventSource::Action sweeps[kPgaMaxHeads]  = { &pgaCpuSweepRun0, &pgaCpuSweepRun1 };
         bool ok = true;
         for (unsigned i = 0; i < kPgaMaxHeads; i++) {
             gW.h[i].loop = IOWorkLoop::workLoop();
             gW.h[i].kick = IOTimerEventSource::timerEventSource(this, actions[i]);
+            gW.h[i].cpuSweep = IOTimerEventSource::timerEventSource(this, sweeps[i]);
             if (!gW.h[i].loop || !gW.h[i].kick || gW.h[i].loop->addEventSource(gW.h[i].kick) != kIOReturnSuccess) {
                 ok = false;
                 if (gW.h[i].kick) { gW.h[i].kick->release(); gW.h[i].kick = nullptr; }
+            }
+            if (gW.h[i].loop && gW.h[i].cpuSweep && gW.h[i].loop->addEventSource(gW.h[i].cpuSweep) == kIOReturnSuccess) {
+                gW.h[i].cpuSweep->enable();
+            } else if (gW.h[i].cpuSweep) {
+                gW.h[i].cpuSweep->release(); gW.h[i].cpuSweep = nullptr;
             }
         }
         gW.loop = gW.h[0].loop;
@@ -2554,6 +2682,11 @@ void PG106Accel::stop(IOService *provider)
     }
     if (fPollLoop) { fPollLoop->release(); fPollLoop = nullptr; }
     for (unsigned i = 0; i < kPgaMaxHeads; i++) {
+        if (gW.h[i].cpuSweep) {
+            gW.h[i].cpuSweep->cancelTimeout();
+            if (gW.h[i].loop) gW.h[i].loop->removeEventSource(gW.h[i].cpuSweep);
+            gW.h[i].cpuSweep->release(); gW.h[i].cpuSweep = nullptr;
+        }
         if (gW.h[i].kick) {
             gW.h[i].kick->cancelTimeout();
             if (gW.h[i].loop) gW.h[i].loop->removeEventSource(gW.h[i].kick);

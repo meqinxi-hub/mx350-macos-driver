@@ -1,4 +1,4 @@
-# MX350 macOS Driver — v7.2.1 (Core Animation / Liquid Glass Translator Speedup + v7.2 NVMTL Upgrades)
+# MX350 macOS Driver — v8.0 (Full-Stack Pascal SM 6.1 Engine Overhaul: Mesa 26.3 SM 6.1 + Kernel Kexts + NVMTL)
 
 > **免责与版权声明 / Disclaimer & Trademark Notice**
 >
@@ -8,14 +8,14 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.2.1`**，在 `v7.2` 基础上合入 Core Animation / 透明状态栏 & Liquid Glass 着色器翻译器 4 连加速 `#822/#825/#826/#827` 与 4 项修复，1080p 开启完整透明交互实测 **`59.5 FPS` / 零丢帧 / 零报错**；主线亦已合入社区 PR #10 支持 **GTX 1050 3GB Max-Q `10de:1c91`**），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定大版本 **`v8.0`**，一次性合入 **Mesa 26.3 Pascal SM 6.1 引擎重编（`XMAD` 22.6× 整数乘加算力 + 64×64 硬件 Tiled Caching + Copy Engine DMA + `0` 弱导入 `2.94 ms` `dlopen`）+ 三枚内核 Kext 毫秒级重构（`PascalGPU 0.46.41` / `PG106Accel 0.3.4` / `NMIntelFB 0.2.9`）+ `NVMTLDriver` 直连 Pinned-IOSurface 尾挂回读与 `NVMTL_WS_SET_SURF_ASYNC=1`**；1080p 全开 Liquid Glass 透明毛玻璃端到端帧耗时从 `v7.2.1` 的 `16.64 ms` 暴降至 **`10.68 ms/帧`（-36%，`ram_wait 9.74 ms + ram_copy 0.94 ms` / 零丢帧 / 零报错）**；同时兼容 **GTX 1050 3GB Max-Q `10de:1c91`** 与 **GP108 3-TPC 动态 ZCULL**），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
 | Component | Details |
 | --- | --- |
 | **dGPU** | NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, PCIe **Gen3 x4**, 2048 MiB VRAM / 1760 MiB exposed to Metal, 256 MiB BAR1) |
-| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz` + Pipe B HDMI **Native 2K `2560x1440 @ 60 Hz`** (real EDID via Comet Lake GMBUS), native `NMIntelFBBacklight` PWM |
+| **iGPU / Panel** | Intel UHD Graphics (Gen9, `8086:9b41`), Pipe A eDP `1920x1080 @ 59.95 Hz` (native `345×194 mm` / **15.6"** EDID + `IODisplayEDID` + RGB GammaScale) + Pipe B HDMI **Native 2K `2560x1440 @ 60 Hz`** (real EDID via Comet Lake GMBUS), native `NMIntelFBBacklight` PWM |
 | **OS / Bootloader** | macOS 26.7.3 (`25G342`), OpenCore |
 
 ## Supported & Compatible GPUs / 架构适用显卡清单
@@ -42,7 +42,36 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Release (`v7.2.1`) / 最新进展
+## Latest Release (`v8.0`) / 最新正式大版本
+
+- **V8.0 (`libvulkan_nouveau.dylib` Mesa 26.3 Pascal SM 6.1 + `PascalGPU 0.46.41` + `PG106Accel 0.3.4` + `NMIntelFB 0.2.9` + `NVMTLDriver` + `libnvmtl_translate.dylib`) — Full-Stack Pascal SM 6.1 Engine Overhaul**
+  - **Mesa 26.3 Pascal SM 6.1 Engine Rebuild (`patches/nvk-mesa263-v8.0-pascal-sm61-engine.patch`, 44 files, 0 warnings, 0 weak imports)**:
+    - **12 Pascal SM 6.1 NAK Compiler Optimizations (`TomHeaven`)**: Replaces ~86-cycle `IMUL` with 3× full-rate **`XMAD`** (`xmad`/`xmad-imm16`/`mulu16`/`mulhi`/`imad-fuse`) + SM50–69 `ISCADD`/`LEA`, CRS-aware jump threading, loop unrolling, load hoisting, and safe predicated loads — live MX350 integer multiply-add benchmark jumped **`28.89 ms → 1.28 ms` (22.6× faster, `bad=0`)**.
+    - **Pascal Hardware Tiled Caching & Fragment `fp16` Folding (`nerimoe 0019`)**: Enables 64×64 L2 screen-space Tiled Caching (`NVK_TILED=0` disables) for overlapping Liquid Glass translucent layers + folds `f2f32(f2f16)` round-trips in SM < 70 graphics shaders.
+    - **Hardware Copy Engine DMA & Non-L2 Sysmem Fixes (`TomHeaven nvk-copy-ce` + `PR #819`)**: Restores `NV90B5 LAUNCH_DMA` for full-image 4-BPP GOB 2D copies (**1080p 8.3 MB readback `7.67 ms → 3.57 ms`, 2.15× faster**, `NVK_CE_COPY=0` disables), fixes linear `array_stride` double-add in `nvk_cmd_copy.c`, routes Pascal read-only compute loads through texture RO cache (`LDG.E.CI`), and fixes 4× byte-split `vk_meta` PCIe copies.
+    - **Critical UAF, Low-VRAM, Upstream & Startup Fixes**: Fixes local `nvkmd/xnu` `dev->submitted_seq` pushbuffer slab UAF; merges 8 upstream Mesa 26.3.2+ commits + 3 MRs (`617f463e` `push_dirty=0`, `b6b973d0` `-5.14%` cycles, `fe8e268f` disable fp64 atomics on Pascal, `4ff64e38`, `29e53eee` shader I-cache invalidate, `0f737d4e`, `f924c7c9`, `6d4d60f1` + `MR !44414 (12/12)` ZCULL `z < 0.25`, `MR !47637` CRS depth-16 trap, `MR !42976` `F2F f20`, `nerimoe 0006/0017/0018`); `kodeaqua 20bd101` (reuse released descriptor slots when 2 GB VRAM is full); `nvk-shader-heap-va` (`256 MiB`); `nvk-ssbo-align-4` (`4 B`); `nvk-weak-imports` (`__TEXT,__vkstub` → **`0` weak dynamic imports, `2.94 ms` `dlopen`, 94.7× faster**); dynamic GP107 (5/6-TPC) & GP108 (3-TPC) ZCULL topology.
+  - **Kernel Kexts Millisecond-Latency Overhaul (`kexts/`)**:
+    - **`PG106Accel 0.3.4`**: Safe 4-slot per-head retained-`IOSurface` `PgaCpuSrcMap` LRU (2 s idle sweep, atomic purge on GPU_OFF/mode-change/recycle, `pga_cpusrc_cache=0` kill switch), 64 B unrolled `pgaCopyRowNt` (`8× movntiq`, `0` SSE/AVX), 4-way ILP `pgaHashRow64`, `l10r` lock-screen 10-bit fix + scalar `movntiq` (`ram_copy` **`3.81 ms → 0.94 ms/frame`, 4.0× faster**), plus `NoStyle27` pre-pair `INFO` / 50× pair retry / Night Shift gamma transaction forwarding.
+    - **`PascalGPU 0.46.41`**: `nvWait()` 250 µs precision tier extended `6.3 ms → 25.3 ms`; `nvBind`/`nvClear` 2 MiB `pt` cache (**512× fewer BAR1 MMIO reads**: 2,025 → 4); `nvBoAlloc` moved outside `fCmdLock`; `nvChanWaitIdleUnlocked` lock-drop in `nvUnbind`/`nvBoFree`; fixed MX350 `pmuOrig = !fGtx1050 || (fAcrCfg & 0x200u) != 0` guard in `pmu580Boot()`.
+    - **`NMIntelFB 0.2.9`**: Native `345 × 194 mm` (**15.6"**) eDP physical size in EDID & `getInformationForDisplayMode` (fixes "About This Mac" showing `30.5"`, overridable via `ifb_mm_w`/`ifb_mm_h`), plus `NoStyle27` RGB GammaScale, `brightness-probe` mirroring, and eDP DDC sense (`IODisplayEDID`).
+  - **`NVMTLDriver` & `libnvmtl_translate.dylib` Upgrades (`patches/nvmtl-v8.0-direct-tail-async-syncout-bar1.patch`, `patches/translator-v8.0-singlepass-inline-fastmath-blur.patch`, `config/nvrm610.conf`)**:
+    - Fixes `v7.2` Managed Buffer `-67%` readback regression (`januory 0a0e839` + `PR #675`), adds **Direct-to-Pinned-IOSurface Tail Readback** (`NVMTL_TAIL_DIRECT=1`, zero extra submit & zero 8.3 MB CPU `memcpy`), enables `NVMTL_WS_SET_SURF_ASYNC=1` (`Game-5040` QuartzCore 128-pass sync downgrade), adds `pdlayer 3a6dc60` BAR1 governance/BDA cache + `PR #577/#573/#662/#663/#665` + `kodeaqua`/`mihaicosmini` WebKit/Liquid Glass fixes, and upgrades translator with single-pass indexed inlining (`kodeaqua 8dec7a5/5f5bdc4`), Tahoe `variable_blur` fix (`2ef696c`), `OnceLock` env cache, and `FAST_MATH=contract` (`pyquick f0348e8`).
+  - **Global Live Latency Evolution (MX350 1080p, macOS Tahoe 26.7.3)**:
+
+    | Metric | Early v6.20 / v6.21 | v7.1 (Transp. OFF) | v7.2.1 (Transp. ON) | **v8.0 Full Stack (Full Liquid Glass Transp. ON)** | Total Gain vs v7.2.1 |
+    | --- | :---: | :---: | :---: | :---: | --- |
+    | GPU Render Wait (`ram_wait`) | `37.33 → 19.07 ms` | `12.44–18.31 ms` | `12.82–13.58 ms` | **`9.74 ms/frame`** | **`-3.1 ~ -3.8 ms` (-26%, sub-10 ms!)** |
+    | Kernel Scanout Copy (`ram_copy`) | `~6.0–6.5 ms` | `4.8–6.0 ms` | `3.78–3.81 ms` | **`0.94 ms/frame`** | **`-2.85 ms` (4.0× faster / -75%!)** |
+    | GGTT Hardware Flip (`ram_flip`) | `~10–15 µs` | `~10 µs` | `8.35–8.40 µs` | **`7.72 µs`** | `-8%` |
+    | **End-to-End Pipeline (`wait + copy`)** | `~25–43 ms` | `~18.5–24 ms` | `16.63–17.36 ms` | **`10.68 ms/frame`** | **`-6.0 ~ -6.7 ms` (-36%~-39%, ~6.0 ms below 60 Hz!)** |
+    | `libvulkan_nouveau` `dlopen` | `~280 ms` | `~280 ms` | `278.40 ms` | **`2.94 ms`** | **94.7× faster (`0` weak imports)** |
+    | SM 6.1 Integer Compute (`XMAD`) | `~29 ms` | `~29 ms` | `28.89 ms` | **`1.28 ms`** | **22.6× faster** |
+    | 1080p 8.3 MB GOB→Host Readback | `~7.7 ms` | `~7.7 ms` | `7.67 ms` | **`3.57 ms`** | **2.15× faster (`NV90B5` CE DMA)** |
+    | Stability / VRAM / Temp | Occasional artifacts | `46 °C` / `491 MB` | `52 °C` / `392 MB` | **`48–49 °C` / `365 MB` / `0` drops / `0` faults** | **100% stable (`metal_render_test PASS=1`)** |
+
+  - See [docs/v8.0-full-stack-pascal-sm61-engine.md](docs/v8.0-full-stack-pascal-sm61-engine.md) and Release [`v8.0`](https://github.com/meqinxi-hub/mx350-macos-driver/releases/tag/v8.0).
+
+### Previous V7.2.x Milestones
 
 - **V7.2.1 (`libnvmtl_translate.dylib` Core Animation / Liquid Glass 4× Speedup + 4 Fixes + Community PR #10 `10de:1c91`)**
   - **Core Animation / Transparent Menu Bar & Liquid Glass Speedups (`patches/translator-v7.2.1-ca-speedup-and-fixes.patch`, `Refs #513, #370, #699`)**:
@@ -353,7 +382,7 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 2. **Hardware Video Decode / Encode (VideoToolbox)**
    - Hardware `PS-ptop` inspection on this MX350 (`10de:1c94`) confirms **0 physical NVDEC and 0 physical NVENC** (fused off on silicon), and Intel iGPU runs scanout-only `NMIntelFB` without Apple's VDA stack. Browser/player H.264/HEVC playback cleanly falls back to CPU decoding with `NVMTL_NO_NVDEC=1` / `NVMTL_NO_NVENC=1`.
 3. **Native Framebuffer Fetch (macOS Liquid Glass / Blur)**
-   - Pascal GP107 lacks native hardware Framebuffer Fetch; keep `NVMTL_FETCH_COPY=1` disabled in `WindowServer` (or enable macOS "Reduce Transparency") to avoid high `WindowServer` CPU.
+   - Pascal GP107 lacks native hardware Framebuffer Fetch, so keep `NVMTL_FETCH_COPY=0` in `WindowServer`. With `v8.0`'s **Pascal 64×64 Hardware Tiled Caching + `NVMTL_WS_SET_SURF_ASYNC=1` + `PG106Accel 0.3.4` 4-slot LRU**, 1080p with **full Liquid Glass transparency enabled** now runs comfortably at **`10.68 ms/frame`** (~6.0 ms headroom inside the 60 Hz budget); on higher-resolution 2× HiDPI panels (e.g. `2560×1600`), enabling macOS "Reduce Transparency" remains a useful optional boost.
 
 ## Recommended Boot Args & Daily Settings / 推荐引导与电源配置
 
@@ -369,5 +398,10 @@ boot-args: darkwake=0 ps2kbdonly=1 -amfipassbeta -ppost pga_panel=1 pga_stage=3 
 ## Credits / 致谢
 
 - `nullmoth/nvidia-macos-driver`
+- `Mesa 3D` (`nvk` / `nak` / `drm/nouveau`)
+- `TomHeaven/macOS-Driver-NV-MX250` (Pascal SM 6.1 NAK `XMAD`/`LEA`/`CRS`, `nvk-copy-ce`, `nvk-weak-imports`, `nvk-shader-heap-va`, `nvk-ssbo-align-4`)
+- `nerimoe/pascal-macos` (Pascal 64×64 Hardware Tiled Caching, SM50 yield/FMUL/fp16 fixes)
+- `NoStyle27/honor-magicbook-pro-2020-tahoe-mx350` (`NMIntelFB` GammaScale/DDC/backlight & `PG106Accel` `l10r`/retry/gamma fixes)
+- `Game-5040/nvmtl-perfpack-macos`, `pdlayer/nvidia-macos-driver`, `kodeaqua/nvidia-macos-driver-nvk`, `januory`, `pyquick`, `mihaicosmini`, `insideee`, `weslleysans`, `ahmedtarek-ios`, `@tfytdyit`, `@lhrMac`, `@mjkcfqzddxhs`
 - `nvsaim/mothbridge-630`
 - `kitsuneislife/nmx-intel`
