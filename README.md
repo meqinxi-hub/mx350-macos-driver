@@ -43,6 +43,18 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 
 ## Latest Release (`v7.1` + `v7.1.3-test` Mainline Fixes) / 最新进展
 
+- **V7.2 (`NVMTLDriver` + `libnvmtl_translate.dylib` + Vcore/Blackbox Hardening) — O(1) Hash-Indexed Memory, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades**
+  - **`NVMTLDriver.bundle` (`patches/nvmtl-v7.2-hashindex-batchsync-guard-barriers.patch`, Release `minos 15.0`)**:
+    - **O(1) 4,096-Bucket Live Memory Index (`nullmoth` #848)**: Replaces linear `g_mm_lock` history scans on image commits/frees (`test_slots`: 0 failed), preventing long-uptime slowdowns.
+    - **Managed-Buffer GPU→CPU Readback Fix & Batching (`nullmoth` #842 + #850)**: Fixes missing GPU→CPU download on `MTLResourceStorageModeManaged` buffers (`1024/1024` mismatches → **0 mismatches**) and collapses multi-buffer downloads into one command buffer + single fence wait.
+    - **Inline Empty Command Buffers (`nullmoth` #843)**: Completes empty CBs inline at commit (`5.78–6.23 ms` → **`2.22–2.40 ms` / 100 CBs**, **~2.5× faster**).
+    - **IOSurface Mapped-Page Guard (`nullmoth` #851)**: Validates `mach_vm_region_recurse` protections before `nvmtlSurfaceIn`/`nvmtlSurfaceOutDirtied:` copies (`test_surface_range_guard`: 20/20 PASS), preventing `PROT_NONE` `SIGSEGV` crashes.
+    - **Compute Barriers & 4 MB First Pool Block (`pdlayer` `e7bff9f`)**: Adds `COMPUTE_SHADER_BIT` upload barrier, Electron/CEF ANGLE scheduling alignment, and 4 MB first pool block to cut 2 GB VRAM fragmentation.
+  - **`libnvmtl_translate.dylib` (`patches/translator-v7.2-structvec-half4-atomics.patch`)**:
+    - Integrates `nullmoth` #844 (identity phi folding), #845 (global `half4` load/store), #846 (nested pointer select store guard), #860 (scalar-struct-as-vector load for Discord/Electron), and `pdlayer` `c645770` (non-volatile AIR atomic intrinsics). Rust tests 6/6 PASS, 0 build-host paths.
+  - **Mainline Stability Included**: VBIOS-safe `800 mV` Vcore floor + 2 ms settle guard + `fsync`ed GPU fault blackbox logger (`mx350-governor.c`), `PS-nv-fail-trap` snapshot (`PascalGPU.cpp`), Chrome/IM exclusions + `iconservicesagent` allowlist (`config/nvmtl-allow.txt`), and standalone MIT `pg106_kif.h`.
+  - See [docs/v7.2-nvmtl-hashindex-managed-sync-and-translator.md](docs/v7.2-nvmtl-hashindex-managed-sync-and-translator.md) and Release [`v7.2`](https://github.com/meqinxi-hub/mx350-macos-driver/releases/tag/v7.2).
+
 - **V7.1.2 / V7.1.3 Mainline Reliability Fixes (`NMIntelFB 0.2.8` + `PascalGPU 0.46.3` + `PG106Accel 0.3.2`) — VT-d BAR2 `withSubRange`, ZCULL `0x41bfd4`, ACR Auto-Fallback & Scoped IOSurface Map**
   - **`NMIntelFB 0.2.8` (`kexts/NMIntelFB/intelfb.cpp`)**: Retains PCI BAR2 `IODeviceMemory` (`fAperture`) and slices it via **`IODeviceMemory::withSubRange()`** (reading 64-bit PCI config BAR2 for `NMIntelFBScanoutPhys`), fixing VT-d (`DisableIoMapper=False`) `pmap_recycle_page` panics; moves `ifb_nohdmi=1` check before publishing `PascalDisplayHDMI` and adds a 32 MiB GGTT guard for `2560×1600`.
   - **`PascalGPU 0.46.3` (`kexts/PascalGPU/PascalGPU.cpp`)**: Fixes ZCULL broadcast register typo `0x4183d4` → **`0x41bfd4`** (`GPC_BCAST(0x3fd4)`, credit `@lhrMac` / Issue #6), adds `kSec2Pmc` auto-reset on ACR failure, automatic sysmem (`0x1f8`) → VRAM (`0x78`) fallback, and `pga_acr_vram=1` boot-arg.

@@ -1,0 +1,792 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 51e13bf0f..65171c17a 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -549,11 +549,15 @@ - (void)nvmtlFinishExecution:(NSError *)error {
+ }
+ - (void)nvmtlFinishCallbacks {
+     if (nvmtl_cbt_on() && _cbtSeq)
+-        // C seq create commit firstSubmit gpuStart gpuEnd fenceSeen done nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
+-        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %u %s\n", (unsigned long long)_cbtSeq,
+-            (unsigned long long)_cbtCreate, (unsigned long long)_cbtCommit, (unsigned long long)(_legacyKernelStart * 1e9),
++        // C seq create commit sealDone pumpKick firstSubmit gpuStart gpuEnd fenceSeen done subEnter qsubDone fenceRet nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
++        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %s\n", (unsigned long long)_cbtSeq,
++            (unsigned long long)_cbtCreate, (unsigned long long)_cbtCommit, (unsigned long long)_cbtSealDone,
++            (unsigned long long)_cbtPumpKick, (unsigned long long)(_legacyKernelStart * 1e9),
+             (unsigned long long)(_gpuStart * 1e9), (unsigned long long)(_gpuEnd * 1e9),
+             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.host_after_ns : 0), (unsigned long long)nvmtl_cbt_now(),
++            (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_submit_enter_ns : 0),
++            (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_qsub_done_ns : 0),
++            (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_fence_ret_ns : 0),
+             _cbtND, _cbtK[0] ? _cbtK : "-");
+     [_completionCondition lock];
+     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
+@@ -822,6 +826,7 @@ - (void)nvmtlSubmitWithEvents {
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
++        if (nvmtl_cbt_on()) _cbtSealDone = nvmtl_cbt_now();   // NVMTL_CB_TIME (dev)
+     }
+     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
+     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
+@@ -833,9 +838,36 @@ - (void)nvmtlSubmitWithEvents {
+         nvmtl_busy_mark_commit(self);
+         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+         [nvmtl_pending_buffers addObject:self];
++        if (nvmtl_cbt_on()) _cbtPumpKick = nvmtl_cbt_now();   // NVMTL_CB_TIME (dev)
+         nvmtl_pump_buffers();
+     }
+ }
++- (BOOL)nvmtlInlineCompleteIfEmpty {
++    // A committed command buffer whose single part is empty completes without touching the GPU: running it here
++    // instead of handing it to the execution worker saves the dispatch handoff (~13 us per commit measured with
++    // NVMTL_CB_TIME on an RTX 5060) for resource-free commits. The class lock is held only for bookkeeping: the
++    // eligibility checks guarantee no submit and no ioctl happens under it, so the commit-time-submission stall
++    // (I-069) does not apply.
++    if (!nvmtl_async_commit_on() || !nvmtl_skip_empty_on()) return NO;
++    if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;
++    if (_parts.count != 1 || _nextPart || _nextSubmit) return NO;
++    NVMTLSubmissionPart *part = _parts[0];
++    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
++    if (part->waitEvent || part->signalEvent || part->signals.count) return NO;
++    if (part->encoders || part->resources.count || part->surfaces.count || part->scratch.count) return NO;
++    if (!part->commands.cb) return NO;
++    NSMutableArray *reservations = _queue->_reservations;
++    while (reservations.count && !((NVMTLQueueReservation *)reservations.firstObject)->buffer)
++        [reservations removeObjectAtIndex:0];
++    if (reservations.firstObject != _reservation) return NO;
++    if (![self nvmtlAdvancePart]) return NO;   // abandons the empty part
++    if (!_executionDone) [self nvmtlAdvancePart];   // the follow-up call finishes execution
++    if (!_executionDone) return NO;
++    [self nvmtlReleaseReservation];
++    [nvmtl_pending_buffers removeObjectIdenticalTo:self];
++    [self nvmtlFinishCallbacks];
++    return YES;
++}
+ @end
+ 
+ static void nvmtl_pump_buffers_sync(void) {
+@@ -900,6 +932,10 @@ static void nvmtl_pump_buffers(void) {
+             if (nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
+             return;
+         }
++        if (nvmtl_pending_buffers.count == 1) {
++            NVMTLCommandBuffer *cb = nvmtl_pending_buffers.firstObject;
++            if ([cb nvmtlInlineCompleteIfEmpty]) return;
++        }
+         nvmtl_pumping = YES;
+         dispatch_async(worker, ^{
+             for (;;) { @autoreleasepool {
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index f1acc5676..98c0c9fa6 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -141,7 +141,7 @@ extern id gNVMTLMainDevice;
+   unsigned _nEncSealed;
+   CFTimeInterval _gpuStart, _gpuEnd;
+   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
+-  uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
++  uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtSealDone, _cbtPumpKick, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
+   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+   NSMutableArray *_parts, *_scheduledHandlers;
+   NSUInteger _nextPart;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e783b4f22..faf6426a2 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8451,6 +8451,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+     uint64_t *const pt = f->pt;
+     if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
+     if (g_state != 1 || !c || !c->cb) return -2;
++    c->timing.cbt_submit_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev)
+     if (c->counter_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
+     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
+     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
+@@ -8505,6 +8506,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+        A later submit must never acquire an earlier lifetime sequence. */
+     c->fx_seq = nvmtl_life_submit();
+     pthread_mutex_unlock(&nvmtl_submit_mutex);
++    c->timing.cbt_qsub_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev): covers pvkQueueSubmit incl. its kernel ioctl
+     pt[4] = nvmtl_perf_now();
+     for (nvmtl_address_page *pg = c->address_pages; pg; pg = pg->next) nvmtl_pl_stamp(&pg->life, c->fx_seq);
+     if (pre->begun) for (nvmtl_address_page *pg = pre->cb.address_pages; pg; pg = pg->next) nvmtl_pl_stamp(&pg->life, c->fx_seq);
+@@ -8549,6 +8551,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+             nvlog("vk: fence still pending after %ld ms (budget %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, getprogname());
+         }
+     }
++    c->timing.cbt_fence_ret_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev): host time when the fence wait returned
+     pt[5] = nvmtl_perf_now();
+     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
+     atomic_fetch_add(&g_submit_waits, 1);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 3de838489..be1a164f4 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -83,6 +83,7 @@ typedef struct {
+ typedef struct {
+     nvmtl_gpu_clock clock;
+     uint64_t start_tick, end_tick, host_before_ns, host_after_ns;
++    uint64_t cbt_submit_enter_ns, cbt_qsub_done_ns, cbt_fence_ret_ns;   /* NVMTL_CB_TIME (dev): host CLOCK_UPTIME_RAW at submit entry / right after pvkQueueSubmit / when the completion fence wait returns */
+     unsigned valid;
+ } nvmtl_gpu_interval;
+ void nvmtl_vk_clock_refresh(void);
+diff --git a/plugin/nvmtl_mem.h b/plugin/nvmtl_mem.h
+index 4cae82eb8..defe01559 100644
+--- a/plugin/nvmtl_mem.h
++++ b/plugin/nvmtl_mem.h
+@@ -11,20 +11,53 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
+-typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type; char kind[40]; } nvmtl_mm_entry;
+-typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; } nvmtl_mm_state;
++typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type; char kind[40]; uint32_t next; } nvmtl_mm_entry;
++enum { NVMTL_MM_BUCKETS = 4096 };
++typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; uint32_t head[NVMTL_MM_BUCKETS], last; } nvmtl_mm_state;
+ typedef struct { const void *img, *mem; uint64_t off; } nvmtl_mb_entry;
+ enum { NVMTL_MB_N = 4096 };
+ typedef struct { nvmtl_mb_entry e[NVMTL_MB_N]; uint32_t n; } nvmtl_mb_state;   /* the last image binds: image -> memory + offset */
+ 
+ /* "ALIVE" or "DIED at seq N" */
+ static inline const char *nvmtl_mm_liveness(uint64_t died, char *buf, size_t cap) { if (died) snprintf(buf, cap, "DIED at seq %llu", (unsigned long long)died); else snprintf(buf, cap, "ALIVE"); return buf; }
++
++/* Image commits and frees need only the newest live binding. Keep the full history for fault reports.
++   Under g_mm_lock, link rows by one-based index so growing the array cannot invalidate a chain. */
++static inline uint32_t nvmtl_mm_bucket(const void *mem)
++{
++    uint64_t x = (uintptr_t)mem;
++    x ^= x >> 33;
++    x *= UINT64_C(0xff51afd7ed558ccd);
++    return (uint32_t)(x ^ (x >> 33)) & (NVMTL_MM_BUCKETS - 1);
++}
++static inline uint32_t *nvmtl_mm_link(nvmtl_mm_state *s, const void *mem)
++{
++    uint32_t *link = &s->head[nvmtl_mm_bucket(mem)];
++    while (*link) {
++        nvmtl_mm_entry *e = &s->e[*link - 1];
++        if (e->mem == mem) break;
++        link = &e->next;
++    }
++    return link;
++}
++static inline nvmtl_mm_entry *nvmtl_mm_live(nvmtl_mm_state *s, const void *mem)
++{
++    /* Consecutive texture aliases often share a backing allocation. Cache its row, never a pointer into e. */
++    if (s->last && s->e[s->last - 1].mem == mem) return &s->e[s->last - 1];
++    s->last = *nvmtl_mm_link(s, mem);
++    return s->last ? &s->e[s->last - 1] : NULL;
++}
+ static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t base, uint64_t size, uint32_t type, const char *kind, uint64_t seq)
+ {
+     if (!mem) return 0;
+     if (s->n == s->cap) { const uint32_t cap = s->cap ? s->cap * 2 : 1024; nvmtl_mm_entry *e = (nvmtl_mm_entry *)realloc(s->e, (size_t)cap * sizeof *e); if (!e) return 0; s->e = e; s->cap = cap; }
+     nvmtl_mm_entry *e = &s->e[s->n++];
+     e->mem = mem; e->base = base; e->size = size; e->type = type; e->seq = seq; e->died = 0; snprintf(e->kind, sizeof e->kind, "%s", kind ? kind : "?");
++    /* If a handle is recorded twice, freeing its newest row must never expose the older one. */
++    uint32_t *link = nvmtl_mm_link(s, mem);
++    e->next = *link ? s->e[*link - 1].next : 0;
++    *link = s->n;
++    s->last = s->n;
+     s->live++; if (!base) s->unbased++;
+     return s->n;
+ }
+@@ -37,8 +70,13 @@ static inline nvmtl_mm_entry *nvmtl_mm_by_mem(const nvmtl_mm_state *s, const voi
+ }
+ static inline void nvmtl_mm_died(nvmtl_mm_state *s, const void *mem, uint64_t seq)
+ {
+-    nvmtl_mm_entry *e = nvmtl_mm_by_mem(s, mem);
+-    if (e && !e->died) { e->died = seq ? seq : 1; s->live--; }
++    uint32_t *link = nvmtl_mm_link(s, mem);
++    if (!*link) return;
++    nvmtl_mm_entry *e = &s->e[*link - 1];
++    if (s->last == *link) s->last = 0;
++    *link = e->next;
++    e->died = seq ? seq : 1;
++    s->live--;
+ }
+ /* the newest memory, live or dead, whose base range held addr - or NULL: no memory this process mapped */
+ static inline const nvmtl_mm_entry *nvmtl_mm_at(const nvmtl_mm_state *s, uint64_t addr)
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e783b4f22..e7aa65b8f 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2614,7 +2614,7 @@ static void nvmtl_commit_image(nvk_image *image)
+         const uint64_t bsize = image->placed ? image->hz_len : image->alloc;   // placed: the bound range inside the heap; else the image's own allocation
+         uint64_t avail = 0;
+         pthread_mutex_lock(&g_mm_lock); nvmtl_mb_find(&g_mb, image->img, &bmem, &boff);   // the bind the image got, whichever path made it
+-        { const nvmtl_mm_entry *me = nvmtl_mm_by_mem(&g_mm, bmem); if (me && !me->died && me->size > boff) avail = me->size - boff; }
++        { const nvmtl_mm_entry *me = nvmtl_mm_live(&g_mm, bmem); if (me && me->size > boff) avail = me->size - boff; }
+         pthread_mutex_unlock(&g_mm_lock);
+         const uint32_t id = nvmtl_im_add(&g_im, image->img, bmem, boff, bsize, image->view, image->w, image->h, image->fmt, image->storage, image->placed ? 1u : 0u, image->pool ? 1u : 0u, g_cmd_submitted);
+         nvmtl_im_set_params(&g_im, id, image->layers ? image->layers : 1, image->mips ? image->mips : 1, image->vkflags, image->usage, image->samples, avail);
+diff --git a/tools/test_slots.c b/tools/test_slots.c
+index 9b1db7c45..9bb7f5b0e 100644
+--- a/tools/test_slots.c
++++ b/tools/test_slots.c
+@@ -9,8 +9,44 @@ static char out[32][512]; static unsigned nout;
+ static void emit(void *ctx, const char *line) { (void)ctx; if (nout < 32) snprintf(out[nout++], sizeof out[0], "%s", line); }
+ static int has(const char *needle) { for (unsigned i = 0; i < nout; i++) if (strstr(out[i], needle)) return 1; return 0; }
+ 
++static void test_live_memory(void)
++{
++    nvmtl_mm_state mm = {0};
++    const void *a = (void *)1, *b = NULL;
++    for (uintptr_t i = 2; i < 100000; i++) {
++        if (nvmtl_mm_bucket((void *)i) == nvmtl_mm_bucket(a)) { b = (void *)i; break; }
++    }
++    ARM("the test has two colliding handles", b != NULL);
++    if (!b) return;
++    nvmtl_mm_add(&mm, a, 4096, 64, 0, "first", 1);
++    nvmtl_mm_add(&mm, b, 8192, 64, 0, "second", 2);
++    for (uintptr_t i = 100000; i < 102048; i++) {
++        nvmtl_mm_add(&mm, (void *)i, 0, 64, 0, "temporary", 3);
++        nvmtl_mm_died(&mm, (void *)i, 4);
++    }
++    ARM("colliding live records survive table growth", mm.n == 2050 && mm.live == 2 &&
++        nvmtl_mm_live(&mm, a) == &mm.e[0] && nvmtl_mm_live(&mm, b) == &mm.e[1]);
++    ARM("successive aliases find the same live row", nvmtl_mm_live(&mm, a) == &mm.e[0] &&
++        nvmtl_mm_live(&mm, a) == &mm.e[0]);
++    nvmtl_mm_died(&mm, a, 5);
++    nvmtl_mm_died(&mm, a, 6);
++    ARM("a second free leaves the first death and the other binding intact", mm.live == 1 &&
++        !nvmtl_mm_live(&mm, a) && nvmtl_mm_by_mem(&mm, a)->died == 5 && nvmtl_mm_live(&mm, b) == &mm.e[1]);
++    nvmtl_mm_add(&mm, a, 12288, 128, 0, "reuse", 7);
++    ARM("a reused handle has a new binding and retains its old address history",
++        nvmtl_mm_live(&mm, a) == &mm.e[2050] && nvmtl_mm_at(&mm, 4096)->died == 5);
++    ARM("the older binding is cached before replacement", nvmtl_mm_live(&mm, b) == &mm.e[1]);
++    nvmtl_mm_add(&mm, b, 16384, 128, 0, "duplicate", 8);
++    ARM("recording the same handle replaces its cached row", nvmtl_mm_live(&mm, b) == &mm.e[2051]);
++    nvmtl_mm_died(&mm, b, 0);
++    ARM("a duplicate cannot resurrect an older binding", !nvmtl_mm_live(&mm, b) &&
++        nvmtl_mm_by_mem(&mm, b)->died == 1 && nvmtl_mm_live(&mm, a) == &mm.e[2050]);
++    free(mm.e);
++}
++
+ int main(void)
+ {
++    test_live_memory();
+     nvmtl_sl_state sl; nvmtl_im_state im; nvmtl_vw_state vw; memset(&sl, 0, sizeof sl); memset(&im, 0, sizeof im); memset(&vw, 0, sizeof vw);
+     nvmtl_mm_state mm; memset(&mm, 0, sizeof mm); nvmtl_mb_state mb; memset(&mb, 0, sizeof mb);
+     const void *memA = (void *)0xaa; nvmtl_mm_add(&mm, memA, 0x2ef000000ull, 64 << 20, 0, "nvmtl_vk_heap_create_body", 90);
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 51e13bf0f..0fad90928 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -778,7 +778,7 @@ - (BOOL)nvmtlAdvancePart {
+             NSMutableArray *settled = [NSMutableArray new];
+             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+-            for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
++            nvmtl_buffer_sync_out_batch(nvmtl_submission_copies(part->resources, YES));
+         }
+         if (!published) {
+             // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 63cf46cc6..757859936 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -80,6 +80,7 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
+ static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
+ @class NVMTLCommandBuffer;
+ static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
++void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers);
+ static void nvbt(const char *tag, int *count, int max) {
+     if (*count >= max) return; (*count)++;
+     NSArray *syms = [NSThread callStackSymbols];   // taken before the log lock so a slow symbolication never holds it
+@@ -8924,12 +8925,19 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
+     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
+ }
+ 
++// Managed GPU-write visibility: a completed part downloads buffers its shaders wrote, before completion is
++// published, so Metal's promise holds - after waitUntilCompleted returns, CPU reads of the buffer (including
++// pointers cached from an earlier contents call) see the GPU's writes. The dead _syncOut gate here had no
++// setter anywhere in the tree, so the download never ran and reads returned stale bytes (measured on RTX 5060).
+ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
+ {
+     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_out(b); return; }
+     if (b && b->_shadow.map) {
+-        if (b->_syncOut) { b->_syncOut = 0; __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
+-            if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }
++        __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
++        const size_t n = b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size;
++        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, n))
++            nvlog("commit: managed sync-out of %zu bytes FAILED", n);
++        else b->_syncOut = 0;
+         return;
+     }
+     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+@@ -8937,3 +8945,33 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
+     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
+     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+ }
++
++// A completion pass often has several managed buffers whose GPU writes must land in their CPU-visible shadows.
++// Downloading them one at a time pays a command-buffer allocation + submission + fence wait per buffer; recording
++// them all into one command buffer collapses those round trips. The swc (locked) and host-pointer (pure CPU) paths
++// are left untouched and drained individually here, so only the plain GPU-copy branch is batched.
++void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
++{
++    if (!buffers.count) return;
++    if (buffers.count == 1) { nvmtl_buffer_sync_out(buffers.firstObject); return; }
++    nvmtl_vk_bcopy *bc = (nvmtl_vk_bcopy *)alloca(buffers.count * sizeof(nvmtl_vk_bcopy));
++    int nb = 0;
++    for (NVMTLBuffer *b in buffers) {
++        if (b && !b->_swc && b->_shadow.map) {   // the plain GPU-copy branch, only
++            __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
++            bc[nb++] = (nvmtl_vk_bcopy){ &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size };
++        } else {
++            nvmtl_buffer_sync_out(b);            // swc (locked) and host-pointer (CPU) buffers, drained as before
++        }
++    }
++    if (!nb) return;
++    if (nvmtl_vk_copy_buffers(bc, nb)) {
++        // The batch failed: fall back to one-at-a-time so each buffer's own error is reported and _syncOut stays honest.
++        for (int i = 0; i < nb; i++) {
++            if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), bc[i].src, 0, bc[i].dst, 0, bc[i].size))
++                nvlog("commit: managed sync-out of %zu bytes FAILED", bc[i].size);
++        }
++        return;
++    }
++    for (NVMTLBuffer *b in buffers) if (b && !b->_swc && b->_shadow.map) b->_syncOut = 0;
++}
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index e783b4f22..614f63998 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9314,6 +9314,25 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
+     return r;
+ }
+ 
++int nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count)
++{
++    if (!items || count <= 0) return 0;
++    if (count == 1)   // a lone copy keeps the single-buffer path (and its perf note) intact
++        return nvmtl_vk_copy_buffer(nvmtl_device_queue(), items[0].src, items[0].srcOff, items[0].dst, items[0].dstOff, items[0].size);
++    size_t bytes = 0; for (int i = 0; i < count; i++) bytes += items[i].size;
++    const uint64_t t0 = nvmtl_perf_now();
++    nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(nvmtl_device_queue(), &c)) return -1;
++    int ok = 0;
++    for (int i = 0; i < count; i++) {
++        if (nvmtl_vk_cmd_copy_buffer(&c, items[i].src, items[i].srcOff, items[i].dst, items[i].dstOff, items[i].size)) { ok = -1; break; }
++    }
++    const int k0 = g_perf_kind; g_perf_kind |= 2;
++    const int r = ok ? nvmtl_vk_cmd_abandon(&c), -1 : nvmtl_vk_submit_wait(&c);
++    g_perf_kind = k0;
++    nvmtl_perf_note(NVP_COPY, t0, bytes);
++    return r;
++}
++
+ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
+ {
+     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 3de838489..33d87664e 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -350,6 +350,12 @@ void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
+ /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */
+ void nvmtl_vk_host_pages_key(uint32_t surface_id, uint64_t cookie);
+ int  nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
++/* One command buffer recording several buffer copies and one submit-wait: collapses N per-buffer round trips
++   (N command-buffer allocations + N submissions + N fence waits) into a single one. Used by the managed-buffer
++   completion path, where a command buffer often wrote many small buffers whose GPU writes must all land in the
++   CPU-visible shadow before completion is published. */
++typedef struct { nvk_buffer *src; size_t srcOff; nvk_buffer *dst; size_t dstOff; size_t size; } nvmtl_vk_bcopy;
++int  nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count);
+ int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips, nvk_image *out);
+ int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
+ int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
+diff --git a/tools/test_submission_copies.py b/tools/test_submission_copies.py
+index 75da60507..bce8b2356 100644
+--- a/tools/test_submission_copies.py
++++ b/tools/test_submission_copies.py
+@@ -50,6 +50,12 @@
+                                Buffer *to, size_t dst, size_t size) {
+     memcpy((char *)to->map + dst, (char *)from->map + off, size); managedCopies++; return 0;
+ }
++typedef struct { Buffer *src; size_t srcOff; Buffer *dst; size_t dstOff; size_t size; } nvmtl_vk_bcopy;
++static int nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count) {
++    for (int i = 0; i < count; i++)
++        nvmtl_vk_copy_buffer(NULL, items[i].src, items[i].srcOff, items[i].dst, items[i].dstOff, items[i].size);
++    return 0;
++}
+ #define nvlog(...) ((void)0)
+ // what the WindowServer capture path (NVMTLEventSync.m) asks of the kernel. The marks are off until an arm turns them
+ // on; KERNEL_HALF=1 is an accelerator that publishes NVAccelSurfaceWait, 0 one without it. Every kernel mark is logged
+@@ -92,6 +98,16 @@
+     managed->_b=(Buffer){gpu,16}; managed->_shadow=(Buffer){shadow,16}; managed->_syncOut=1;
+     for (NVMTLBuffer *b in nvmtl_submission_copies([NSSet setWithObject:managed],YES)) nvmtl_buffer_sync_out(b);
+     assert(managedCopies==1 && !managed->_syncOut && !memcmp(gpu,shadow,16));
++    // Batch download: several managed buffers at once land their GPU writes in one command buffer (one copy per buffer).
++    { unsigned char g1[8]={0},g2[8]={0},s1[8]={0},s2[8]={0};
++      memset(g1,11,8); memset(g2,22,8);
++      NVMTLBuffer *m1=[NVMTLBuffer new]; m1->_b=(Buffer){g1,8}; m1->_shadow=(Buffer){s1,8}; m1->_syncOut=1;
++      NVMTLBuffer *m2=[NVMTLBuffer new]; m2->_b=(Buffer){g2,8}; m2->_shadow=(Buffer){s2,8}; m2->_syncOut=1;
++      NVMTLBuffer *host=[NVMTLBuffer new]; host->_hostPtr=cpu; host->_hostLen=16; host->_b=(Buffer){gpu,16};
++      unsigned c1=managedCopies;
++      nvmtl_buffer_sync_out_batch(@[m1, host, m2]);   // the host-pointer buffer drains its own (CPU) path, not the batch
++      assert(managedCopies==c1+2 && "two managed buffers = two copies in one batch");
++      assert(!m1->_syncOut && !m2->_syncOut && !memcmp(g1,s1,8) && !memcmp(g2,s2,8)); }
+     NVMTLBuffer *imported=[NVMTLBuffer new]; imported->_b=(Buffer){gpu,16};
+     assert(!nvmtl_submission_copies([NSSet setWithObjects:imported,ordinary,nil],NO));
+     assert(!nvmtl_submission_copies([NSSet set],YES));
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 63cf46cc6..85c462d5b 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <mach/mach.h>
++#include <mach/mach_vm.h>
+ #include <mach/vm_map.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include "nvmtl_format_twin.h"
+@@ -1617,6 +1618,52 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
+         return monitor;
+     }
+ }
++// G13 surface range guard BEGIN
++// A private-image upload/readback copies rows at the IOSurface's stride into its mapping. IOSurfaceLock and
++// IOSurfaceGetBaseAddressOfPlane can still report a range whose pages are not mapped with the needed protection
++// (observed in Safari: a 180x180 private readback landed in a PROT_NONE guard region, SIGSEGV in nvmtl_vk_image_read).
++// Verify the pages are actually mapped before importing or copying into the destination, and fail the publication
++// gracefully with diagnostics instead of faulting.
++static int nvmtl_range_access(const void *base, size_t bytes, int need_write)
++{
++    if (!base || !bytes) return 0;
++    vm_address_t a = (vm_address_t)base, end = a + bytes;
++    if (end < a) return 0;
++    while (a < end) {
++        mach_vm_address_t r = (mach_vm_address_t)a;
++        mach_vm_size_t sz = 0;
++        natural_t depth = 0;
++        vm_region_submap_info_data_64_t bi;
++        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
++        const kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &r, &sz, &depth,
++                                                        (vm_region_recurse_info_t)&bi, &cnt);
++        if (kr != KERN_SUCCESS || !sz || r > a || r + sz <= a) return 0;
++        const vm_prot_t want = VM_PROT_READ | (need_write ? VM_PROT_WRITE : 0);
++        if ((bi.protection & want) != want) return 0;
++        if (r + sz >= end) return 1;
++        a = (vm_address_t)(r + sz);
++    }
++    return 1;
++}
++static int nvmtl_iosurface_range_access(IOSurfaceRef surf, const void *base, size_t row,
++                                        uint32_t w, uint32_t h, uint32_t bpp, int need_write)
++{
++    if (!surf || !base || !row || !w || !h) return 0;
++    const size_t elem = bpp ? bpp : 4;
++    if ((size_t)w > SIZE_MAX / elem) return 0;
++    const size_t last = (size_t)w * elem;
++    if (last > row || (size_t)(h - 1) > (SIZE_MAX - last) / row) return 0;
++    const size_t bytes = (size_t)(h - 1) * row + last;
++    const uintptr_t b0 = (uintptr_t)IOSurfaceGetBaseAddress(surf);
++    const uintptr_t bp = (uintptr_t)base, alloc = IOSurfaceGetAllocSize(surf);
++    if (!b0 || !alloc || bp < b0) return 0;
++    const uintptr_t off = bp - b0;
++    if (off > alloc || bytes > alloc - off) return 0;
++    // The imported-page paths hand the whole plane tail (alloc - off) to RM, not only the image rows; require
++    // the complete range to be mapped with the needed protection so an import or CPU fallback cannot touch a hole.
++    return nvmtl_range_access(base, alloc - off, need_write);
++}
++// G13 surface range guard END
+ // NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
+ static bool nvmtl_surfin_import(void) {
+     static int on = -1;
+@@ -1715,13 +1762,21 @@ - (void)nvmtlSurfaceIn {
+     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+     int rc = -1;
+-    if (base && row && nvmtl_surfin_import()) {
+-        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+-        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+-        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+-        nvmtl_vk_host_pages_key(0, 0);
++    if (base && row) {
++        if (!nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 0)) {
++            static unsigned ng; if (ng++ < 8 || ng % 2000 == 0)
++                nvlog("G13 surface-in: surface %u plane %lu base %p row %zu image %ux%u bpp %u alloc %zu is not a mapped readable range - upload skipped",
++                      (unsigned)IOSurfaceGetID(r->_surf), (unsigned long)r->_plane, base, row, r->_i.w, r->_i.h, r->_i.bpp, IOSurfaceGetAllocSize(r->_surf));
++        } else {
++            if (nvmtl_surfin_import()) {
++                const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
++                nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
++                rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
++                nvmtl_vk_host_pages_key(0, 0);
++            }
++            if (rc) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
++        }
+     }
+-    if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
+     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
+     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
+@@ -1784,13 +1839,21 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+     int rc = -1;
+-    if (base && row && nvmtl_surfout_import()) {
+-        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+-        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+-        rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+-        nvmtl_vk_host_pages_key(0, 0);
++    if (base && row) {
++        if (!nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 1)) {
++            static unsigned ng; if (ng++ < 8 || ng % 2000 == 0)
++                nvlog("G13 surface-out: surface %u plane %lu base %p row %zu image %ux%u bpp %u alloc %zu is not a mapped writable range - readback skipped",
++                      (unsigned)IOSurfaceGetID(r->_surf), (unsigned long)r->_plane, base, row, r->_i.w, r->_i.h, r->_i.bpp, IOSurfaceGetAllocSize(r->_surf));
++        } else {
++            if (nvmtl_surfout_import()) {
++                const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
++                nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
++                rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
++                nvmtl_vk_host_pages_key(0, 0);
++            }
++            if (rc) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
++        }
+     }
+-    if (rc) rc = (base && row) ? nvmtl_vk_image_read(r->_q, &r->_i, base, row) : -1;
+     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
+     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
+     if (nvmtl_plane_seed_on() && !lockopt && unlocked == kIOReturnSuccess && IOSurfaceGetPlaneCount(r->_surf) > 1) {
+diff --git a/tools/test_surface_publication.py b/tools/test_surface_publication.py
+index 7c957f9b2..e82774e80 100644
+--- a/tools/test_surface_publication.py
++++ b/tools/test_surface_publication.py
+@@ -17,6 +17,7 @@
+ fixture = r'''
+ #import <Foundation/Foundation.h>
+ #include <assert.h>
++#include <mach/mach_vm.h>
+ #include <os/lock.h>
+ #include <stdatomic.h>
+ #include <dispatch/dispatch.h>
+@@ -104,7 +105,7 @@
+ int main(int argc, char **argv) { @autoreleasepool {
+     Surface s={.seed=1};
+     NVMTLTexture *t=[NVMTLTexture new]; t->_surf=&s; t->_i=(Image){.w=1,.h=1,.bpp=4,.gpu={0,128,255,255}};
+-    NVMTLTexture *alias=[NVMTLTexture new];
++    NVMTLTexture *alias=[NVMTLTexture new]; alias->_i=t->_i;
+     if (argc > 1) { alias->_surf=&s; alias->_vramOn=YES; t->_vramOn=YES; }
+     else alias->_parent=t;
+     entered=dispatch_semaphore_create(0); release_read=dispatch_semaphore_create(0);
+diff --git a/tools/test_surface_range_guard.py b/tools/test_surface_range_guard.py
+new file mode 100644
+index 000000000..618a49803
+--- /dev/null
++++ b/tools/test_surface_range_guard.py
+@@ -0,0 +1,140 @@
++#!/usr/bin/env python3
++"""G13 surface range guard: private surface upload/readback checks mapped pages before copying.
++
++Issue #815 reports Safari crashing in nvmtl_vk_image_read from nvmtlSurfaceOutDirtied: with a 180x180 BGRA
++private image (720-byte rows, 180 rows) where the destination pointer landed inside a PROT_NONE guard
++region. IOSurfaceLock and the logical alloc-size check passed, but the page was not mapped. The guard
++validates the destination range is actually readable/writable in this task before importing or copying,
++and skips the publication/upload with a rate-limited diagnostic instead of faulting.
++
++Compiles the production helper block against stand-in IOSurface functions and tests real mmap/protection
++layouts; also checks both surface paths call the guard before any GPU/CPU copy.
++"""
++import pathlib
++import subprocess
++import sys
++import tempfile
++
++root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[1])
++src = (root / 'plugin/NVMTLObjects.m').read_text()
++fails = 0
++
++
++def check(name, ok, detail=''):
++    global fails
++    print(('ok   ' if ok else 'FAIL ') + name + (f' ({detail})' if detail else ''))
++    fails += not ok
++
++
++BEGIN = '// G13 surface range guard BEGIN'
++END = '// G13 surface range guard END'
++if BEGIN not in src or END not in src:
++    print('FAIL G13 surface range guard helper block is missing')
++    sys.exit(1)
++helpers = src[src.index(BEGIN) + len(BEGIN):src.index(END)]
++
++# Both upload and readback paths must guard before the imported-page copy or CPU fallback.
++in_start = src.index('- (void)nvmtlSurfaceIn {')
++in_end = src.index('// A re-mark after', in_start)
++surface_in = src[in_start:in_end]
++out_start = src.index('- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {')
++out_end = src.index('\n- (NSUInteger)width', out_start)
++surface_out = src[out_start:out_end]
++
++check('surface-in validates a readable mapping before importing or copying',
++      'nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 0)' in surface_in and
++      surface_in.index('nvmtl_iosurface_range_access(') < surface_in.index('nvmtl_surfin_import()') <
++      surface_in.index('nvmtl_vk_image_write(') and
++      'not a mapped readable range - upload skipped' in surface_in)
++check('surface-out validates a writable mapping before importing or copying',
++      'nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 1)' in surface_out and
++      surface_out.index('nvmtl_iosurface_range_access(') < surface_out.index('nvmtl_surfout_import()') <
++      surface_out.index('nvmtl_vk_image_read(') and
++      'not a mapped writable range - readback skipped' in surface_out)
++check('negative control: the unguarded call sites from issue #815 are not left outside the guard blocks',
++      surface_out.index('if (rc) rc = nvmtl_vk_image_read(') >
++      surface_out.index('if (!nvmtl_iosurface_range_access(') and
++      'if (rc) rc = (base && row) ? nvmtl_vk_image_read(' not in surface_out and
++      'if (rc) rc = (base && row) ? nvmtl_vk_image_write(' not in surface_in)
++check('guard requires alloc bounds, stride/last-row fit, integer overflow safety and mapped protections',
++      'IOSurfaceGetBaseAddress(surf)' in helpers and 'IOSurfaceGetAllocSize(surf)' in helpers and
++      'bytes > alloc - off' in helpers and 'SIZE_MAX / elem' in helpers and
++      '(SIZE_MAX - last) / row' in helpers and
++      'VM_PROT_READ | (need_write ? VM_PROT_WRITE : 0)' in helpers and
++      'mach_vm_region_recurse(mach_task_self()' in helpers and '(bi.protection & want) != want' in helpers and
++      'mach_port_deallocate' not in helpers)
++
++HARNESS = r'''
++#include <stdio.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++typedef struct { void *base; size_t alloc; } surf_t;
++typedef surf_t *IOSurfaceRef;
++static void *IOSurfaceGetBaseAddress(IOSurfaceRef s) { return s->base; }
++static size_t IOSurfaceGetAllocSize(IOSurfaceRef s) { return s->alloc; }
++''' + helpers + r'''
++static int run(surf_t *s, const void *base, size_t row, uint32_t w, uint32_t h, uint32_t bpp, int wr) {
++    return nvmtl_iosurface_range_access(s, base, row, w, h, bpp, wr);
++}
++int main(void) {
++    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
++    const size_t big = page * 200;
++    unsigned char *m = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (m == MAP_FAILED) return 2;
++    unsigned char *ro = mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (ro == MAP_FAILED) return 2;
++    if (mprotect(m + page * 40, page, PROT_NONE)) return 2;
++    /* A real 180x180 BGRA surface: 720-byte rows, 129600 bytes (natural IOSurface alloc size). */
++    surf_t s180 = { m, 129600 };
++    /* A surface whose reported alloc ends at the guard page: rows that fit succeed, one more row is refused by
++       the allocation/geometry check without touching the guard. */
++    surf_t sfit = { m, page * 40 };
++    /* A surface whose reported alloc spans a guard page beyond the image: the full range mapping check refuses it. */
++    surf_t sguard = { m, page * 50 };
++    printf("rw_region %d\n", nvmtl_range_access(m, page * 40, 1));
++    printf("guard_region %d\n", nvmtl_range_access(m + page * 40, 64, 1));
++    printf("cross_guard %d\n", nvmtl_range_access(m + page * 40 - 64, 128, 1));
++    printf("ro_read %d\n", nvmtl_range_access(ro, page, 0));
++    printf("ro_write %d\n", nvmtl_range_access(ro, page, 1));
++    printf("exact_180 %d\n", run(&s180, m, 720, 180, 180, 4, 1));
++    printf("exact_180_read %d\n", run(&s180, m, 720, 180, 180, 4, 0));
++    printf("over_last_row %d\n", run(&s180, m, 720, 180, 181, 4, 1));        /* h=181 -> 130320 > alloc */
++    printf("tail_guard %d\n", run(&sguard, m, 720, 180, 1, 4, 1));            /* image fits, full alloc spans guard */
++    printf("tail_fits %d\n", run(&sfit, m, 720, 180, 227, 4, 1));             /* h=227 -> 163440 fits 40 pages */
++    printf("past_alloc %d\n", run(&sfit, m, 720, 180, 228, 4, 1));            /* h=228 -> 164160 > 40 pages */
++    printf("stride_short %d\n", run(&s180, m, 700, 180, 1, 4, 1));           /* 720 bytes > 700 stride */
++    printf("base_before %d\n", run(&s180, m - 1, 720, 1, 1, 4, 1));
++    printf("base_past_alloc %d\n", run(&s180, m + 129600, 720, 1, 1, 4, 1));
++    printf("zero_dims %d\n", run(&s180, m, 720, 0, 1, 4, 1));
++    printf("overflow %d\n", run(&s180, m, (size_t)-1, 180, 180, 4, 1));
++    munmap(ro, page); munmap(m, big);
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory() as d:
++    c, exe = pathlib.Path(d) / 'guard.c', pathlib.Path(d) / 'guard'
++    c.write_text(HARNESS)
++    r = subprocess.run(['cc', '-w', '-O0', '-o', str(exe), str(c)], capture_output=True, text=True)
++    if r.returncode:
++        print(r.stderr[-2000:])
++        sys.exit('could not compile nvmtl surface range guard - check is UNKNOWN')
++    got = dict(line.split() for line in subprocess.check_output([str(exe)], text=True).splitlines())
++
++want = {
++    'rw_region': '1', 'guard_region': '0', 'cross_guard': '0', 'ro_read': '1', 'ro_write': '0',
++    'exact_180': '1', 'exact_180_read': '1', 'over_last_row': '0', 'tail_guard': '0', 'tail_fits': '1',
++    'past_alloc': '0', 'stride_short': '0', 'base_before': '0', 'base_past_alloc': '0', 'zero_dims': '0', 'overflow': '0',
++}
++for k, v in want.items():
++    check(f'model: {k} == {v}', got.get(k) == v, f'got {got.get(k)}')
++
++if fails:
++    print(f'FAILED: {fails} checks')
++    sys.exit(1)
++print('PASS: G13 surface range guard validates mapped surfaces and guards upload/readback')
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index d020e30..2e2a095 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -389,7 +389,13 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
+     // =1 for every surface write, =0 for none.
+     static int after = -1;
+-    if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
++    if (after < 0) {
++        const char *set = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
++        after = nvmtl_schedule_after_mode(set, getprogname());
++        // Electron/CEF apps (Antigravity, Discord, etc.) use Chromium's ANGLE-on-Metal compositor too,
++        // so publish every surface write before reporting scheduled just like Chrome/Edge.
++        if (!set && after == 3 && nvmtl_app_uses_angle()) after = 1;
++    }
+     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
+     for (NVMTLTexture *s in part->surfaces) {
+         if (s == drawable || !after) continue;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 1029698..6185e9b 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9521,7 +9521,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
+     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     const int rc = nvmtl_vk_submit_wait_at(c, "surface upload");
+     if (sl->buf.size > NVMTL_UPSTAGE_KEEP) { nvmtl_vk_buffer_destroy(&sl->buf); memset(&sl->buf, 0, sizeof sl->buf); }
+@@ -9756,8 +9756,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const
+     uint8_t *dst = (uint8_t *)stageb->map;
+     for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    const int ord = nvmtl_surfin_ordered_on();
++    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++           ord ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0,
++           VK_ACCESS_TRANSFER_WRITE_BIT,
++           ord ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++           VK_PIPELINE_STAGE_TRANSFER_BIT);
+     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
+     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+@@ -9819,8 +9823,12 @@ int nvmtl_vk_image_write_mips(nvk_queue *q, nvk_image *img, const uint8_t *packe
+     }
+     memcpy(stageb->map, packed, total);
+     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    const int ord = nvmtl_surfin_ordered_on();
++    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++           ord ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0,
++           VK_ACCESS_TRANSFER_WRITE_BIT,
++           ord ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++           VK_PIPELINE_STAGE_TRANSFER_BIT);
+     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, bics);
+     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+@@ -11607,7 +11615,8 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
+                     if (!got) hrc = vpool_heap_create_try(NVMTL_VPOOL_BLOCK, &nb->heap, 1);
+                 }
+             } else {
+-                hrc = nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap);
++                const size_t blk_sz = (!g_pool && len <= NVMTL_POOL_MAX) ? NVMTL_POOL_MAX : NVMTL_POOL_BLOCK;
++                hrc = nvmtl_vk_heap_create(blk_sz, 1, &nb->heap);
+             }
+         }
+         if (!got) {
