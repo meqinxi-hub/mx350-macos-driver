@@ -1,4 +1,4 @@
-# MX350 macOS Driver — v7.2 (NVMTL O(1) Hash Index, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades)
+# MX350 macOS Driver — v7.2.1 (Core Animation / Liquid Glass Translator Speedup + v7.2 NVMTL Upgrades)
 
 > **免责与版权声明 / Disclaimer & Trademark Notice**
 >
@@ -8,7 +8,7 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.2`**，集成 `NVMTLDriver` O(1) 哈希显存索引 / Managed Buffer 批量回读修复 / 空 CB 内联 / IOSurface 映射保护页校验 / Compute 屏障与 4 MB 首池、`libnvmtl_translate` 翻译器 5 项升级，以及 `v7.1.3` 主线内核与 Vcore 800mV 黑匣子安全加固；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.2.1`**，在 `v7.2` 基础上合入 Core Animation / 透明状态栏 & Liquid Glass 着色器翻译器 4 连加速 `#822/#825/#826/#827` 与 4 项修复，1080p 开启完整透明交互实测 **`59.5 FPS` / 零丢帧 / 零报错**；主线亦已合入社区 PR #10 支持 **GTX 1050 3GB Max-Q `10de:1c91`**），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -42,7 +42,15 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Release (`v7.2`) / 最新进展
+## Latest Release (`v7.2.1`) / 最新进展
+
+- **V7.2.1 (`libnvmtl_translate.dylib` Core Animation / Liquid Glass 4× Speedup + 4 Fixes + Community PR #10 `10de:1c91`)**
+  - **Core Animation / Transparent Menu Bar & Liquid Glass Speedups (`patches/translator-v7.2.1-ca-speedup-and-fixes.patch`, `Refs #513, #370, #699`)**:
+    - Integrates `nullmoth` **#826** (eliminates `O(T³)` backtracking & per-operand allocs in `native/parse.rs` / `lex.rs`), **#822 + #827** (removes full-module scans & clones in Core Animation `fc_specialize` / `fc_air_specialize`), and **#825** (indexes SSA mentions in `native/inline.rs`).
+    - Integrates 4 correctness fixes: **#821** (unroll constant pointer byte-fill loops), **#823** (buffer memory-type mismatch classification), **#828** (multi-index local pointer selects), **#829** (pointer nullness across raw phis).
+    - Verified live on MX350 (`10de:1c94`, macOS Tahoe 26.7.3) with **full transparency / Liquid Glass enabled**: **`59.5 FPS`** (`119` frames / `2.00 s`), `ram_wait = 16.44 ms/frame`, `ram_copy = 4.54 ms/frame`, **`0` dropped flips / `0` timeouts / `0` GPU faults**.
+  - **Community Hardware Support**: Merged PR #10 (`@tfytdyit`) adding **GTX 1050 3GB Max-Q (`10de:1c91`)** + `tools/pmu580/pascalgpuctl.c`.
+  - See [docs/v7.2.1-translator-ca-liquid-glass-speedup.md](docs/v7.2.1-translator-ca-liquid-glass-speedup.md) and Release [`v7.2.1`](https://github.com/meqinxi-hub/mx350-macos-driver/releases/tag/v7.2.1).
 
 - **V7.2 (`NVMTLDriver` + `libnvmtl_translate.dylib` + Vcore/Blackbox Hardening) — O(1) Hash-Indexed Memory, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades**
   - **`NVMTLDriver.bundle` (`patches/nvmtl-v7.2-hashindex-batchsync-guard-barriers.patch`, Release `minos 15.0`)**:
