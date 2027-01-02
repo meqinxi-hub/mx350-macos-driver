@@ -27,7 +27,8 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 | 适配等级 | 核心代号 | 涵盖显卡型号（桌面 / 移动 / 专业卡） | 现状与适配说明 |
 | --- | --- | --- | --- |
 | **✅ 已实机全功能验证（开箱可用）** | **GP107M** | **GeForce MX350** (`10de:1c94`, 2 GB GDDR5) | 本项目主力机已完整验证：PCIe Gen3 x4、580 PMU L2 电压 + NAFLL 动态调频（`405–1468 MHz`）、`2502 MHz` GDDR5、双屏零丢帧、S3 休眠唤醒与沙盒 App Metal。 |
-| **🟢 同核心高度兼容（微调即用）** | **GP107 / GP107M** | **GTX 1050**（桌面/移动 `10de:1c8d` / Max-Q）、**GTX 1050 Ti**（桌面/移动/Max-Q）、**GTX 1050 3GB**、**Quadro P400 / P600 / P620 / P1000 / P1000 Mobile** | 与 MX350 完全同颗 GP107 芯片（源码已内置 `10de:1c8d` 识别）；通常只需在 `Info.plist` 添加 PCI ID 并匹配对应卡的 VBIOS / 580 PMU 固件与显存频率即可。 |
+| **✅ 社区实机验证（Metal Compute / Headless）** | **GP107M** | **GeForce GTX 1050 3GB Max-Q** (`10de:1c91`, 3 GB GDDR5, 6 TPC) | 已由社区实机验证通过 macOS 26.7.4 (`25G429`) Metal Compute（`mtlprobe` 2/2 通过，主线已合入 PR #10，详见 [docs/gtx1050-1c91-macos26-success.md](docs/gtx1050-1c91-macos26-success.md)，感谢 `@tfytdyit`）。 |
+| **🟢 同核心高度兼容（微调即用）** | **GP107 / GP107M** | **GTX 1050**（桌面/移动 `10de:1c8d` / Max-Q）、**GTX 1050 Ti**（桌面/移动/Max-Q）、**Quadro P400 / P600 / P620 / P1000 / P1000 Mobile** | 与 MX350 完全同颗 GP107 芯片（源码已内置 `10de:1c8d` 识别）；通常只需在 `Info.plist` 添加 PCI ID 并匹配对应卡的 VBIOS / 580 PMU 固件与显存频率即可。 |
 | **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP108** | **GT 1030**（GDDR5/DDR4）、**MX150**（`1D10`/`1D12`）、**MX230**、**MX250**（`1D13`/`1D52`）、**MX330**、**Quadro P500 / P520** | 同样为 Pascal SM 6.1 无直连或小显存卡；需补充 PCI ID、对应 `gp108` 580 PMU 固件、GPC/TPC 拓扑与显存训练参数。 |
 | **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP106** | **GTX 1060**（3G / 5G / 6G，桌面/移动/Max-Q）、**Quadro P2000 / P2200 / P3000 / P3200** | 架构同源；需适配 PCI ID、`gp106` 固件、显存容量（3–6 GB BO 池范围）与 GDDR5 训练参数；若为桌面卡或独显直连本，需另行搭配显示输出驱动。 |
 | **🟡 同代 Pascal 架构可移植（需适配参数）** | **GP104 / GP102** | **GTX 1070 / 1070 Ti / 1080 / 1080 Ti**（含移动/Max-Q）、**TITAN X (Pascal) / TITAN Xp**、**Quadro P4000 / P4200 / P5000 / P5200 / P6000** | 需适配 PCI ID、`gp104`/`gp102` 固件、更大 VRAM 池与 GDDR5X（1080/1080 Ti/TITAN）显存训练逻辑；桌面直连显示需独立显示管线。 |
