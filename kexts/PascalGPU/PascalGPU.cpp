@@ -297,9 +297,20 @@ static constexpr uint32_t kNvPool = 0x0C000000, kNvPoolEnd = 0x0E000000;        
 static constexpr uint64_t kNvVaLo = 0x100000000ull, kNvVaHi = 0x1000000000ull;     // user VA [4 GiB, 64 GiB)
 static constexpr uint64_t kNvBoMax = 256ull << 20, kNvTotalMax = 2ull << 30;
 static constexpr uint32_t kNvBoSlots = 4096, kNvMapSlots = 16384, kNvSegMax = 64, kNvInflight = 30;
-// Device-local GDDR5 VRAM BO arena: [256 MiB, 2016 MiB) = 1760 MiB (safe above kNvPoolEnd=224 MiB, below WPR=2046 MiB)
+// Device-local GDDR5 VRAM BO arena:
+//   2 GiB parts (MX350): [256 MiB, 2016 MiB) = 1760 MiB (safe above kNvPoolEnd=224 MiB, below WPR=2046 MiB)
+//   3 GiB parts (GTX 1050 3GB, 0.46.40): additionally spans the second window [2048 MiB, 3040 MiB) = +992 MiB
+//   (chunk index >= kNvVramSplit maps to 0x80000000 + ...). The 32 MiB firmware window [2016 MiB, 2048 MiB)
+//   (PMU inst 0x7F800000, WPR/acr 0x7FE00000) and the top 32 MiB [3040 MiB, 3072 MiB) stay untouched.
 static constexpr uint64_t kNvVramBase = 0x10000000ull, kNvVramEnd = 0x7E000000ull, kNvVramChunk = 0x10000ull;
-static constexpr uint32_t kNvVramChunks = (uint32_t)((kNvVramEnd - kNvVramBase) / kNvVramChunk);
+static constexpr uint64_t kNvVram3GBase = 0x80000000ull, kNvVram3GEnd = 0xBE000000ull;
+static constexpr uint32_t kNvVramSplit = (uint32_t)((kNvVramEnd - kNvVramBase) / kNvVramChunk);       // 28160 chunks = 1760 MiB
+static constexpr uint32_t kNvVramChunks3G = (uint32_t)((kNvVram3GEnd - kNvVram3GBase) / kNvVramChunk); // 15872 chunks = 992 MiB
+static constexpr uint32_t kNvVramChunks = kNvVramSplit + kNvVramChunks3G;                              // 44032 chunks = 2752 MiB (bitmap max)
+static inline uint64_t nvVramChunkPhys(uint32_t c) {
+    return c < kNvVramSplit ? kNvVramBase + (uint64_t)c * kNvVramChunk
+                            : kNvVram3GBase + (uint64_t)(c - kNvVramSplit) * kNvVramChunk;
+}
 // 0.42.0: native clients with their own address space; PD1 entries of [kNvVaLo, kNvVaHi); pool tables
 static constexpr uint32_t kNvClients = 32, kNvPd1Lo = 8, kNvPd1Hi = 128, kNvPoolTables = (kNvPoolEnd - kNvPool) / 0x1000;
 static constexpr uint32_t kNvMaxUserClients = 64;
@@ -437,6 +448,7 @@ private:
     OSData *fWpr = nullptr;
     uint32_t fAcrCfg = 0;                                   // bit 0 nvgpu, 1 blob, 2 FB 0.17, 3 PMC, 4 FB, 5 LTC, 6 WPR in cima, 7 RAM, 8 intr
     uint32_t fAcrBase = 0x02000000;                         // 0.18.0: ombra in uso; WPR = ombra + acrHalf
+    uint32_t fAcrShadowBase = 0, fAcrWprBase = 0;           // 0.46.36: basi ombra/WPR registrate da acrTest
     mutable uint32_t fPraminWin = 0xffffffffu;              // V6.6: auto-sliding 1 MiB PRAMIN window cache
     IOBufferMemoryDescriptor *fAcrRam = nullptr;            // 0.18.0: immagine dell'ACR in RAM (bit 7)
     void praminEnsure(uint32_t a) {
@@ -451,6 +463,23 @@ private:
     uint32_t sR(uint32_t a) { if (fAcrCfg & 0x40) { praminEnsure(a); return praminRd(a); } return vR(a); }
     // V6.6: PMU 580 RTOS state (opt-in via selector 18; zero effect on default boot)
     bool fPmu580Ready = false;
+    // First-pass GTX 1050 3GB (10de:1c91, GP107 6-SM 3+3 TPC) adaptation.
+    // Enabled by default for 1c91; `pga_1c91=0` is a boot-arg kill switch.
+    bool fGtx1050 = false;
+    bool fVram3g = false;   // 0.46.40: 3 GiB arena enabled (GTX 1050 3GB); pga_vram3g=0 turns it off
+    uint8_t fTpcNr[2] = { 2, 3 };
+    uint32_t fGrCtxSize = 0, fGrZcullSize = 0, fGrPmSize = 0;
+    static constexpr uint32_t kGrCtxMax = 0x70000u;
+    uint32_t grMmioVal(uint32_t addr, uint32_t def) const {
+        if (!fGtx1050) return def;
+        switch (addr) {
+        case 0x5030f4: return 0x4800u;       // gp102 attrib: bo GPC0 = alpha_nr_max * 6 TPC
+        case 0x50b0e4: return 0x1800u;       // GPC1 alpha_nr * 3 TPC
+        case 0x50b0f4: return 0x73bcu;       // GPC1 bo = 0x4800 + 0x2bbc
+        case 0x419b04: return 0x800027deu;   // size 0x9f78*0x20 >> 7 for 6 TPC
+        default: return def;
+        }
+    }
     uint32_t fPmu580CmdqOff[2] = { 0x200u, 0x8200u };
     uint32_t fPmu580MsgqOff = 0x10200u;
     uint32_t fPmu580DmemHeapOff = 0, fPmu580DmemHeapSz = 2048;
@@ -461,6 +490,8 @@ private:
     void pmu580VramReadBytes(uint32_t phys, void *dst, uint32_t len);
     bool pmu580BuildVmm();
     bool pmu580BindInst();
+    bool pmu580LoadBl(uint32_t out[4]);
+    bool pmu580LoadAppPio(const void *descRaw, uint32_t argsOff);
     IOReturn pmu580Boot(uint64_t out[4], bool skipSec2 = false);
     const char *pmu580AcrInitWpr();
     const char *pmu580AcrBootstrapGr();
@@ -526,6 +557,7 @@ private:
     bool fecsTest(bool acrOk);                              // 0.19.0 (ANALISI_18)
     const char *grInitTrace();
     const char *sec2Bootstrap(uint32_t id, const char *name, const char *domain = "fecs");  // 0.31.0: dominio chiavi
+    const char *sec2BootstrapV1(uint32_t id, const char *name, const char *domain = "fecs");  // 0.46.36: ACR V1 (unita' 7)
     uint32_t fecsAsk(uint32_t data, uint32_t mthd, uint32_t timeoutUs);
     IOBufferMemoryDescriptor *fFlushPage = nullptr;         // 0.17.0: pagina di flush in RAM (0x100c10)
     void acrFbInit(bool full);
@@ -610,6 +642,7 @@ private:
     bool fCpOpening = false;
     uint64_t fNvTotal = 0;
     uint32_t fNvVramUsed[kNvVramChunks / 32] = {};
+    uint32_t fNvVramChunks = kNvVramSplit;   // 0.46.40: runtime arena chunks (1760 MiB on 2 GiB parts, 2752 MiB on 3 GiB parts)
     uint32_t fNvVramRover = 0, fNvVramBoCount = 0, fNvMapHi = 0;
     uint64_t fNvKifCookie = 0;
     uint32_t fNvStatTick = 0, fNvLastStatMb = 0;
@@ -965,7 +998,7 @@ void PascalGPU::writeTest(volatile uint8_t *bar1, bool cmpOk) {
     uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
     const char *fail = nullptr;
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
-    else if ((vram != (2ULL << 30) && vram != (4ULL << 30)) || (memrng & 0x40000000u)) fail = "VRAM non supportata (attesi 2 o 4 GiB)";
+    else if ((vram != (2ULL << 30) && vram != (3ULL << 30) && vram != (4ULL << 30)) || (memrng & 0x40000000u)) fail = "VRAM non supportata (attesi 2, 3 o 4 GiB)";
     else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
     else if (rd32(NV_PBUS_BIND_STATUS) != 0) fail = "bind BAR in corso";
     else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
@@ -1098,7 +1131,7 @@ void PascalGPU::cmdTest(volatile uint8_t *bar1, bool cmpOk) {
     uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
     const char *fail = nullptr;
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
-    else if ((vram != (2ULL << 30) && vram != (4ULL << 30))) fail = "VRAM non supportata (attesi 2 o 4 GiB)";
+    else if ((vram != (2ULL << 30) && vram != (3ULL << 30) && vram != (4ULL << 30))) fail = "VRAM non supportata (attesi 2, 3 o 4 GiB)";
     else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
     else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
     else if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) fail = "canale 0 già in uso";
@@ -1268,7 +1301,7 @@ void PascalGPU::ceTest(volatile uint8_t *bar1, bool cmpOk) {
     uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
     const char *fail = nullptr;
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
-    else if ((vram != (2ULL << 30) && vram != (4ULL << 30))) fail = "VRAM non supportata (attesi 2 o 4 GiB)";
+    else if ((vram != (2ULL << 30) && vram != (3ULL << 30) && vram != (4ULL << 30))) fail = "VRAM non supportata (attesi 2, 3 o 4 GiB)";
     else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
     else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
     else if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) fail = "canale 0 già in uso";
@@ -1503,7 +1536,7 @@ const char *PascalGPU::chPrecheck(bool cmpOk) {
     uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
     uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) return "POST non fatto";
-    if ((vram != (2ULL << 30) && vram != (4ULL << 30))) return "VRAM non supportata (attesi 2 o 4 GiB)";
+    if ((vram != (2ULL << 30) && vram != (3ULL << 30) && vram != (4ULL << 30))) return "VRAM non supportata (attesi 2, 3 o 4 GiB)";
     if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) return "BAR1 non in modo fisico";
     if (!cmpOk) return "confronto BAR1/PRAMIN non 6/6";
     if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) return "canale 0 già in uso";
@@ -2290,7 +2323,7 @@ IOReturn PascalGPU::resetGpu() {
     putK(P, "pci-id-off", idOff); putK(P, "pci-id-on", idOn);
 
     const char *r = nullptr;
-    if (idOn != 0x1c9410de && idOn != 0x1c8d10de) { fGone = true; r = "GPU non tornata"; }
+    if (idOn != 0x1c9410de && idOn != 0x1c8d10de && idOn != 0x1c9110de) { fGone = true; r = "GPU non tornata"; }
     else {
         // §2.6 BAR0 di nuovo, controllo dell'identità e del POST azzerato
         fBar0 = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
@@ -2615,6 +2648,7 @@ void PascalGPU::acrTest(volatile uint8_t *bar1, bool cmpOk) {
     fAcrBase = 0x7fe00000u;
     const uint32_t acrHalf = (fWpr && fWpr->getLength() > kAcrHalf) ? kAcrHalfMax : kAcrHalf;
     const uint32_t aSh = fAcrBase, aWpr = fAcrBase + acrHalf;
+    fAcrShadowBase = aSh; fAcrWprBase = aWpr;               // 0.46.36: per il dump WPR in fecsTest
     const char *fail = nullptr;
     bool pmuIsRtos = false;
     uint32_t pmuBldOff = 0;
@@ -2943,11 +2977,19 @@ const char *PascalGPU::grInitTrace() {
     // gk104_gr_init_vsc_stream_master()
     wr32(0x503018, 1);
 
-    // gf117_gr_init_zcull(), matching real MX350 GP107 topology (GPC0=2 TPCs, GPC1=3 TPCs).
-    wr32(0x418980, 0x00012100);
-    wr32(0x503914, 0x00000102); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
-    wr32(0x50b914, 0x00000103); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
-    wr32(0x41bfd4, 0x0019999a); // GPC_BCAST(0x3fd4) (was typo 0x4183d4 -> badf5040)
+    // gf117_gr_init_zcull(): tpc_total=5 (2+3 MX350) or 6 (3+3 GTX 1050 3GB;
+    // tile [0,1,0,1,0,1], primes->5, magic=ceil(0x800000/6)=0x155556).
+    if (fGtx1050) {
+        wr32(0x418980, 0x00221100);
+        wr32(0x503914, 0x00000503); wr32(0x503910, 0x00040006); wr32(0x503918, 0x00155556);
+        wr32(0x50b914, 0x00000503); wr32(0x50b910, 0x00040006); wr32(0x50b918, 0x00155556);
+        wr32(0x41bfd4, 0x00155556);
+    } else {
+        wr32(0x418980, 0x00012100);
+        wr32(0x503914, 0x00000102); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
+        wr32(0x50b914, 0x00000103); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
+        wr32(0x41bfd4, 0x0019999a); // GPC_BCAST(0x3fd4) (was typo 0x4183d4 -> badf5040)
+    }
 
     // gm200_gr_init_num_active_ltcs() and gp100_gr_init_rop_active_fbps().
     wr32(0x4188ac, rd32(0x100800)); wr32(0x41833c, rd32(0x100804));
@@ -2973,7 +3015,7 @@ const char *PascalGPU::grInitTrace() {
         const uint32_t pb = 0x503000 + g * 0x8000;
         wr32(gb + 0x420, 0xc0000000); wr32(gb + 0x900, 0xc0000000);
         wr32(gb + 0x1028, 0xc0000000); wr32(gb + 0x824, 0xc0000000);
-        const uint32_t nt = g ? 3 : 2;
+        const uint32_t nt = fTpcNr[g];
         for (uint32_t t = 0; t < nt; t++) {
             const uint32_t tu = 0x504000 + g * 0x8000 + t * 0x800;
             wr32(tu + 0x508, 0xffffffff); wr32(tu + 0x50c, 0xffffffff);
@@ -3020,16 +3062,93 @@ const char *PascalGPU::sec2Bootstrap(uint32_t id, const char *name, const char *
     }
     snprintf(key, sizeof key, "%s-us", name); putK(P, key, (uint32_t)((nowNs() - t0) / 1000));
     if (!got) return "SEC2 non risponde al comando";
-    uint32_t w[4];
+    // 0.46.35: lettura estesa (16 word) e decodifica tollerante.  Il SEC2
+    // 580.196 al bootstrap legacy risponde con un messaggio corto da 8 byte
+    // (hdr 0x00000808, payload 0x00006100) invece del formato v1 da 16 byte
+    // (0x1008 + msg_type + error_code + falcon_id).  Accettiamo anche quello
+    // e registriamo tutto; lo stadio "avvio" dira' se i falcon sono partiti.
+    uint32_t w[16];
     wr32(NV_SEC2 + 0xac0, (1u << 25) | (mt - kSec2Emem));
-    for (uint32_t i = 0; i < 4; i++) w[i] = rd32(NV_SEC2 + 0xac4);
-    char raw[48]; snprintf(raw, sizeof raw, "%08x %08x %08x %08x", w[0], w[1], w[2], w[3]);
+    for (uint32_t i = 0; i < 16; i++) w[i] = rd32(NV_SEC2 + 0xac4);
+    char raw[16 * 9 + 1]; uint32_t pos = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        pos += (uint32_t)snprintf(raw + pos, sizeof raw - pos, "%s%08x", i ? " " : "", w[i]);
     snprintf(key, sizeof key, "%s-msg", name); strK(P, key, raw);
-    wr32(NV_SEC2 + 0xa34, mt + 0x10);
+    // il consumo segue hdr.size (8 byte nel formato corto, 16 nel v1)
+    uint32_t rsz = w[0] & 0xff00u; rsz >>= 8; rsz &= 0xffu;
+    if (rsz < 8 || rsz > 0x40) rsz = 0x10;
+    wr32(NV_SEC2 + 0xa34, mt + rsz);
     wr32(NV_SEC2 + 0x004, 0x40);
-    if ((w[0] & 0xffff) != 0x1008 || (w[1] & 0xff) != 0) return "messaggio di SEC2 inatteso";
-    if (w[2] != 0) return "SEC2: errore nel bootstrap";
-    if (w[3] != id) return "SEC2: falcon diverso nella risposta";
+    {   // stato delle due code dopo la risposta (tail comandata dal firmware)
+        char qs[96];
+        snprintf(qs, sizeof qs, "a00 %08x a04 %08x a30 %08x a34 %08x rsz %u",
+                 rd32(NV_SEC2 + 0xa00), rd32(NV_SEC2 + 0xa04), rd32(NV_SEC2 + 0xa30), rd32(NV_SEC2 + 0xa34), rsz);
+        snprintf(key, sizeof key, "%s-q", name); strK(P, key, qs);
+    }
+    const bool v1 = (w[0] & 0xffff) == 0x1008 && (w[1] & 0xff) == 0;
+    const bool short8 = (w[0] & 0xffff) == 0x0808 && (w[1] & 0xff) == 0;
+    if (bootFlag("-pga_sec2strict") ? !v1 : !(v1 || short8)) return "messaggio di SEC2 inatteso";
+    if (v1) {
+        if (w[2] != 0) return "SEC2: errore nel bootstrap";
+        if (w[3] != id) return "SEC2: falcon diverso nella risposta";
+        return nullptr;
+    }
+    // formato corto: w1 = 0x00006100 -> byte basso 0 (msg_type 0 = risposta
+    // BOOTSTRAP_FALCON), 0x61 negli 8 bit alti (possibile stato/errore).
+    snprintf(key, sizeof key, "%s-short", name);
+    snprintf(raw, sizeof raw, "id=%u code=0x%x w2=0x%x w3=0x%x", id, (w[1] >> 8) & 0xffffff, w[2], w[3]);
+    strK(P, key, raw);
+    return nullptr;
+}
+
+// 0.46.36: variante V1 del bootstrap ACR (unita' 7, comando 24 byte, risposta
+// 20 byte: hdr 0x1407, msg_type, error_code, falcon_id, unkn08).  Il SEC2
+// 580.196 sul canale legacy (unita' 8) risponde con il messaggio corto
+// 0x0808/0x6100; proviamo il protocollo moderno per capire se il firmware lo
+// implementa, e in tal caso i falcon partono davvero.
+const char *PascalGPU::sec2BootstrapV1(uint32_t id, const char *name, const char *domain) {
+    const char *P = domain;
+    char key[48];
+    uint32_t head = rd32(NV_SEC2 + 0xa00), tail = rd32(NV_SEC2 + 0xa04);
+    if (head != tail || head < kSec2Emem || head + 0x18 > kSec2Emem + 0x80 || (head & 3)) return "coda comandi V1 in stato inatteso";
+    uint32_t mt = rd32(NV_SEC2 + 0xa34);
+    if (rd32(NV_SEC2 + 0xa30) != mt || mt < kSec2Emem + 0x80 || mt + 0x14 > kSec2Emem + 0x100) return "coda messaggi V1 in stato inatteso";
+    wr32(NV_SEC2 + 0xac0, (1u << 24) | (head - kSec2Emem));
+    wr32(NV_SEC2 + 0xac4, 0x00031807);                      // unita' ACR V1 (7), 24 byte, STATUS | INTR, seq 0
+    wr32(NV_SEC2 + 0xac4, 0);                               // cmd_type BOOTSTRAP_FALCON + 3 pad
+    wr32(NV_SEC2 + 0xac4, 0);                               // flags RESET_YES
+    wr32(NV_SEC2 + 0xac4, id);                              // falcon_id
+    wr32(NV_SEC2 + 0xac4, 0);                               // unkn08
+    wr32(NV_SEC2 + 0xac4, 0);                               // unkn0c
+    wr32(NV_SEC2 + 0xa00, head + 0x18);
+    uint64_t t0 = nowNs();
+    bool got = false;
+    for (uint32_t t = 0; t < 20000 && !got; t++) {
+        got = rd32(NV_SEC2 + 0xa30) != mt;
+        if (!got) IODelay(100);
+    }
+    snprintf(key, sizeof key, "%s-v1us", name); putK(P, key, (uint32_t)((nowNs() - t0) / 1000));
+    if (!got) return "SEC2 non risponde al comando V1";
+    uint32_t w[16];
+    wr32(NV_SEC2 + 0xac0, (1u << 25) | (mt - kSec2Emem));
+    for (uint32_t i = 0; i < 16; i++) w[i] = rd32(NV_SEC2 + 0xac4);
+    char raw[16 * 9 + 1]; uint32_t pos = 0;
+    for (uint32_t i = 0; i < 16; i++)
+        pos += (uint32_t)snprintf(raw + pos, sizeof raw - pos, "%s%08x", i ? " " : "", w[i]);
+    snprintf(key, sizeof key, "%s-v1msg", name); strK(P, key, raw);
+    uint32_t rsz = (w[0] >> 8) & 0xffu;
+    if (rsz < 8 || rsz > 0x40) rsz = 0x14;
+    wr32(NV_SEC2 + 0xa34, mt + rsz);
+    wr32(NV_SEC2 + 0x004, 0x40);
+    {
+        char qs[96];
+        snprintf(qs, sizeof qs, "a00 %08x a04 %08x a30 %08x a34 %08x rsz %u",
+                 rd32(NV_SEC2 + 0xa00), rd32(NV_SEC2 + 0xa04), rd32(NV_SEC2 + 0xa30), rd32(NV_SEC2 + 0xa34), rsz);
+        snprintf(key, sizeof key, "%s-v1q", name); strK(P, key, qs);
+    }
+    if ((w[0] & 0xffff) != 0x1407 || (w[1] & 0xff) != 0) return "risposta V1 inattesa";
+    if (w[2] != 0) return "V1: errore nel bootstrap";
+    if (w[3] != id) return "V1: falcon diverso nella risposta";
     return nullptr;
 }
 
@@ -3070,7 +3189,10 @@ bool PascalGPU::fecsTest(bool acrOk) {
             const uint32_t t0 = rd32(0x502608) & 0xff, t1 = rd32(0x50a608) & 0xff;
             putK(P, "gpc-nr", gpcNr); putK(P, "rop-nr", (topo >> 16) & 0x1f);
             putK(P, "tpc-nr0", t0); putK(P, "tpc-nr1", t1);
-            if (gpcNr != 2 || t0 != 2 || t1 != 3) fail = "topologia GR inattesa per MX350";
+            if (fGtx1050) {
+                if (gpcNr != 2 || t0 + t1 != 6 || t0 == 0 || t1 == 0) fail = "topologia GR inattesa per GTX 1050 3GB (attesi 2 GPC, 6 TPC)";
+                else { fTpcNr[0] = (uint8_t)t0; fTpcNr[1] = (uint8_t)t1; }
+            } else if (gpcNr != 2 || t0 != 2 || t1 != 3) fail = "topologia GR inattesa per MX350";
         }
     }
     if (!fail) { stage = "init GR"; fail = grInitTrace(); putK(P, "400700", rd32(0x400700)); }
@@ -3078,20 +3200,49 @@ bool PascalGPU::fecsTest(bool acrOk) {
         stage = "bootstrap GR via PMU580";
         fail = pmu580AcrBootstrapGr();
     } else {
+        // 0.46.37: l'unita' V1 (7) non risponde su 580.196: solo legacy (8), come 0.46.35
         if (!fail) { stage = "bootstrap FECS"; fail = sec2Bootstrap(2, "fecs-boot"); }
         if (!fail) { stage = "bootstrap GPCCS"; fail = sec2Bootstrap(3, "gpccs-boot"); }
+        strK(P, "acr-proto", "legacy unita 8");
     }
+    if (fAcrShadowBase && !fPmu580Ready) {                  // 0.46.36: stato WPR dopo il bootstrap (solo modo SEC2 legacy)
+        char ws[96]; int wp = 0;
+        for (uint32_t i = 0; i < 4; i++)
+            wp += snprintf(ws + wp, sizeof ws - wp, "%s%x:%x", i ? " " : "",
+                           sR(fAcrShadowBase + i * 24), sR(fAcrShadowBase + i * 24 + 20));
+        strK(P, "wpr-stato", ws);
+        // 0.46.37: SEC2 ha copiato l'immagine FECS da ombra a WPR?
+        uint32_t lsb2 = sR(fAcrShadowBase + 24 + 4);
+        uint32_t img2 = sR(fAcrShadowBase + lsb2 + 192);
+        char cs[128];
+        snprintf(cs, sizeof cs, "hdr wpr %08x ombra %08x | img@%x wpr %08x ombra %08x",
+                 sR(fAcrWprBase), sR(fAcrShadowBase), img2, sR(fAcrWprBase + img2), sR(fAcrShadowBase + img2));
+        strK(P, "wpr-copia", cs);
+        // 0.46.37: il payload corto 0x6100 e' un offset EMEM? dump di 16 word a 0x6100
+        char es[16 * 9 + 1]; uint32_t ep = 0;
+        wr32(NV_SEC2 + 0xac0, (1u << 25) | 0x6100);
+        for (uint32_t i = 0; i < 16; i++)
+            ep += (uint32_t)snprintf(es + ep, sizeof es - ep, "%s%08x", i ? " " : "", rd32(NV_SEC2 + 0xac4));
+        strK(P, "emem-6100", es);
+    }
+    if (!fail && !fPmu580Ready) { (void)sec2Bootstrap(9, "bad-boot"); }      // 0.46.37: sonda solo modo SEC2 legacy
     if (!fail) {
         stage = "avvio";
         wr32(0x409800, 0); wr32(0x41a10c, 0); wr32(0x40910c, 0);
         uint32_t g = rd32(0x41a100), f = rd32(0x409100);
         putK(P, "gpccs-cpuctl", g); putK(P, "fecs-cpuctl", f);
-        wr32((g & 0x40) ? 0x41a130 : 0x41a100, 2);
-        wr32((f & 0x40) ? 0x409130 : 0x409100, 2);
+        // 0.46.35: stato dei falcon e delle code SEC2 dopo i due bootstrap
+        putK(P, "fecs-mbox0", rd32(0x409040)); putK(P, "fecs-mbox1", rd32(0x409044));
+        putK(P, "gpccs-mbox0", rd32(0x41a040)); putK(P, "gpccs-mbox1", rd32(0x41a044));
+        putK(P, "sec2-a04", rd32(NV_SEC2 + 0xa04)); putK(P, "sec2-a34", rd32(NV_SEC2 + 0xa34));
+        putK(P, "sec2-a30", rd32(NV_SEC2 + 0xa30));
+        if (g & 0x10) wr32((g & 0x40) ? 0x41a130 : 0x41a100, 2);  // 0.46.36: avvia solo se fermo (bit4)
+        if (f & 0x10) wr32((f & 0x40) ? 0x409130 : 0x409100, 2);
         bool up = false;
         for (uint32_t t = 0; t < 20000 && !up; t++) { up = rd32(0x409800) & 1; if (!up) IODelay(100); }
         putK(P, "409800", rd32(0x409800));
         putK(P, "fecs-cpuctl-dopo", rd32(0x409100)); putK(P, "gpccs-cpuctl-dopo", rd32(0x41a100));
+        putK(P, "fecs-mbox0-dopo", rd32(0x409040)); putK(P, "gpccs-mbox0-dopo", rd32(0x41a040));
         if (!up) fail = "FECS non pronto";
     }
     if (!fail) {
@@ -3104,7 +3255,16 @@ bool PascalGPU::fecsTest(bool acrOk) {
         if (!sCtx || !sZcull || !sPm) fail = "FECS non risponde";
     }
     // CTX/ZCULL match GP107; PM size is 0x1800 on MX350's one-ROP/64-bit FBPA config.
-    bool same = sCtx == 0x62400 && sZcull == 0x50400 && (sPm == 0x1d00 || sPm == 0x1800);
+    // 6-SM GP107 can report larger CTX/ZCULL/PM values: record and accept the
+    // hardware-reported sizes for 1c91, bounded by the enlarged context arena.
+    bool same;
+    if (fGtx1050) {
+        same = !fail && sCtx > 0 && sZcull > 0 && sPm > 0 && sCtx <= kGrCtxMax && sZcull <= 0x100000u && sPm <= 0x10000u;
+        if (same) { fGrCtxSize = sCtx; fGrZcullSize = sZcull; fGrPmSize = sPm; }
+    } else {
+        same = sCtx == 0x62400 && sZcull == 0x50400 && (sPm == 0x1d00 || sPm == 0x1800);
+        if (same) { fGrCtxSize = sCtx; fGrZcullSize = sZcull; fGrPmSize = sPm; }
+    }
     strK(P, "same-as-nouveau", same ? "Yes" : "No");
     strK(P, "stage", stage);
     const char *r = fail ? fail : same ? "FECS e GPCCS avviati" : "FECS risponde, valori diversi dalla traccia";
@@ -3120,11 +3280,11 @@ static constexpr uint32_t kGdInst = kGdBase, kGdPd3 = kGdBase + 0x1000, kGdPd2 =
 static constexpr uint32_t kGdPd0 = kGdBase + 0x4000, kGdPt = kGdBase + 0x5000;   // tre tabelle da 4 KiB
 static constexpr uint32_t kGdBundle = kGdBase + 0x10000, kGdPool = kGdBase + 0x20000;
 static constexpr uint32_t kGdAttrib = kGdBase + 0x40000, kGdCtx = kGdBase + 0x170000;
-static constexpr uint32_t kGdEnd = kGdBase + 0x253000;
+static constexpr uint32_t kGdEnd = kGdBase + 0x260000;
 static constexpr uint32_t kGdCtxVa = 0x377000, kGdReserved = 0x80000;
 static const struct { uint32_t va, pa, size, flags; } kGdMap[] = {   // VA e dimensioni della traccia di nouveau
     { 0x016000, kGdBundle, 0x3000, 0x21 }, { 0x230000, kGdPool, 0x20000, 0x21 },
-    { 0x250000, kGdAttrib, 0x127000, 0x21 }, { kGdCtxVa, kGdCtx, 0xe3000, 0x01 },
+    { 0x250000, kGdAttrib, 0x127000, 0x21 }, { kGdCtxVa, kGdCtx, 0xf0000, 0x01 },
 };
 
 void PascalGPU::gdPtSet(uint32_t va, uint64_t pa, uint32_t flags) {
@@ -3238,7 +3398,7 @@ bool PascalGPU::goldenTest() {
         // per-channel callback patches.
         if (!grWaitIdle()) fail = "GR occupato dopo sw_ctx";
         wr32(0x404154, 0);
-        for (const auto &e : kGrMmio) { wr32(e[0], e[1]); done++; }
+        for (const auto &e : kGrMmio) { wr32(e[0], grMmioVal(e[0], e[1])); done++; }
         // GP107 callback tails omitted from the compact generated list:
         // gm107_grctx_generate_pagepool() and gm107_grctx_generate_attrib_cb().
         wr32(0x418e30, 0x80000000); done++;
@@ -3254,7 +3414,8 @@ bool PascalGPU::goldenTest() {
         mask32(0x405800, 0x08000000, 0x08000000);
         mask32(0x419c00, 0x00000008, 0x00000008);
         const uint32_t gpcBase[2] = { 0x500000, 0x508000 };
-        const uint32_t tpcCount[2] = { 2, 3 };
+        const uint32_t tpcCount[2] = { fTpcNr[0], fTpcNr[1] };
+        const uint32_t tpcTotal = tpcCount[0] + tpcCount[1];
         const uint32_t ppcTpcMask[2] = { rd32(gpcBase[0] + 0xc30), rd32(gpcBase[1] + 0xc30) };
         uint32_t sm = 0;
         for (uint32_t t = 0; t < 3; t++) for (uint32_t g = 0; g < 2; g++) if (t < tpcCount[g]) { sm++;
@@ -3264,24 +3425,35 @@ bool PascalGPU::goldenTest() {
             wr32(u + 0x698, sm - 1); wr32(gpcBase[g] + 0xc10 + t * 4, sm - 1); wr32(u + 0x088, sm - 1);
         }
         putK(P, "sm-count", sm);
-        wr32(0x405870, 0x23); wr32(0x406028, 0x23);
-        // Exact gf100_gr_oneinit_tiles + gf117_grctx_generate_rop_mapping.
-        uint8_t tile[32] = {}, gpcMap[2] = { 1, 0 }; // sort TPC counts descending: GPC1=3, GPC0=2
-        const uint32_t denom = 6, initFrac[2] = { 6, 4 };
-        int32_t runErr[2] = { (int32_t)initFrac[0] - 3, (int32_t)initFrac[1] };
+        putK(P, "gpc-count", 2); putK(P, "tpc-count", tpcTotal);
+        wr32(0x405870, fGtx1050 ? 0x33u : 0x23u); wr32(0x406028, fGtx1050 ? 0x33u : 0x23u);
+        // Exact gf100_gr_oneinit_tiles + gf117_grctx_generate_rop_mapping,
+        // generalized to the live 2-GPC {fTpcNr[0], fTpcNr[1]} topology.
+        uint8_t tile[32] = {}, gpcMap[2] = { 0, 1 };
+        if (tpcCount[gpcMap[1]] > tpcCount[gpcMap[0]]) { uint8_t sw = gpcMap[0]; gpcMap[0] = gpcMap[1]; gpcMap[1] = sw; }
+        const uint32_t tpcMax = tpcCount[gpcMap[0]];
+        const uint32_t mulFactor = ((2u * tpcMax) & 1u) ? 2u : 1u;
+        const uint32_t denom = 2u * tpcMax * mulFactor;
+        uint32_t initFrac[2]; int32_t runErr[2];
+        for (uint32_t j = 0; j < 2; j++) {
+            initFrac[j] = tpcCount[gpcMap[j]] * 2u * mulFactor;
+            runErr[j] = (int32_t)initFrac[j] + (int32_t)(j * tpcMax * mulFactor) - (int32_t)(denom / 2u);
+        }
         uint32_t ti = 0;
-        while (ti < 5) for (uint32_t g = 0; g < 2 && ti < 5; g++) {
+        while (ti < tpcTotal) for (uint32_t g = 0; g < 2 && ti < tpcTotal; g++) {
             if (runErr[g] * 2 >= (int32_t)denom) { tile[ti++] = gpcMap[g]; runErr[g] += (int32_t)initFrac[g] - (int32_t)denom; }
             else runErr[g] += (int32_t)initFrac[g];
         }
         uint32_t rop[6] = {};
         for (uint32_t i = 0; i < 32; i++) rop[i / 6] |= (tile[i] & 7u) << ((i % 6) * 5);
-        uint32_t ntpcv = 5, shift = 0; while (!(ntpcv & (1u << 4))) { ntpcv <<= 1; shift++; }
+        uint32_t ntpcv = tpcTotal, shift = 0; while (!(ntpcv & (1u << 4))) { ntpcv <<= 1; shift++; }
         uint32_t ropMagic0 = (ntpcv << 16) | (shift << 21) | (((1u << 5) % ntpcv) << 24);
         uint32_t ropMagic1 = 0; for (uint32_t i = 1; i < 7; i++) ropMagic1 |= ((1u << (i + 5)) % ntpcv) << ((i - 1) * 5);
-        wr32(0x418bb8, 0x00000501); for (uint32_t i = 0; i < 6; i++) wr32(0x418b08 + i * 4, rop[i]);
-        wr32(0x41bfd0, 0x00000501 | ropMagic0); wr32(0x41bfe4, ropMagic1); for (uint32_t i = 0; i < 6; i++) wr32(0x41bf00 + i * 4, rop[i]);
-        wr32(0x4078bc, 0x00000501); for (uint32_t i = 0; i < 6; i++) wr32(0x40780c + i * 4, rop[i]);
+        const uint32_t screenTile = (tpcTotal == 5) ? 1u : 5u;   // primes: 5->1, 6->5
+        const uint32_t ropBase = (tpcTotal << 8) | screenTile;
+        wr32(0x418bb8, ropBase); for (uint32_t i = 0; i < 6; i++) wr32(0x418b08 + i * 4, rop[i]);
+        wr32(0x41bfd0, ropBase | ropMagic0); wr32(0x41bfe4, ropMagic1); for (uint32_t i = 0; i < 6; i++) wr32(0x41bf00 + i * 4, rop[i]);
+        wr32(0x4078bc, ropBase); for (uint32_t i = 0; i < 6; i++) wr32(0x40780c + i * 4, rop[i]);
         uint32_t ppcMin = 0xffffffffu;
         for (uint32_t g = 0; g < 2; g++) {
             const uint32_t n = (uint32_t)__builtin_popcount(ppcTpcMask[g]);
@@ -3295,8 +3467,17 @@ bool PascalGPU::goldenTest() {
             skip[g] = m ^ orig;
         }
         for (uint32_t i = 0; i < 8; i++) wr32(0x4064d0 + i * 4, skip[i]);
-        wr32(0x406500, 0); wr32(0x405b00, 0x502); wr32(0x4041c4, 0x1f);
-        wr32(0x405b60, 0x10020100); wr32(0x405b64, 0x11); wr32(0x405ba0, 0x00020100); wr32(0x405ba4, 0x403);
+        wr32(0x406500, 0); wr32(0x405b00, (tpcTotal << 8) | 2u);
+        if (fGtx1050) {                       // 3+3 TPC: GPC0 mask 0x7 | GPC1 mask 0x7<<3 = 0x38
+            wr32(0x4041c4, 0x3f);
+            // gp100_grctx_generate_smid_config with tpc-outer/gpc-inner SM ids:
+            // sm0=(g0,t0) sm1=(g1,t0) sm2=(g0,t1) sm3=(g1,t1) sm4=(g0,t2) sm5=(g1,t2)
+            wr32(0x405b60, 0x11011000); wr32(0x405b64, 0x00001202);
+            wr32(0x405ba0, 0x00040200); wr32(0x405ba4, 0x00050301);
+        } else {
+            wr32(0x4041c4, 0x1f);
+            wr32(0x405b60, 0x10020100); wr32(0x405b64, 0x11); wr32(0x405ba0, 0x00020100); wr32(0x405ba4, 0x403);
+        }
         // GP107's Nouveau descriptor does not install alpha_beta_tables.
         // Do not add the GF100/GK104 fallback here: it is not part of the
         // upstream GP107 execution chain and can leave an invalid context
@@ -3396,8 +3577,18 @@ bool PascalGPU::goldenTest() {
         for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
         strK(P, "sha256", hex); putK(P, "non-zero", nonZero); putK(P, "diff-words", diff);
         strK(P, "diff-list", list[0]); strK(P, "diff-list2", list[1]);
-        head = w0[0] == 0 && w0[1] == 0x31d00 && w0[2] == 2 && w0[9] == 0x50400 && (w0[12] == 0x1d00 || w0[12] == 0x1800) && (w0[13] == 1 || w0[13] == 2);
+        head = fGtx1050 ?
+            (w0[0] == 0 && w0[2] == 2 && fGrZcullSize && w0[9] == fGrZcullSize &&
+             fGrPmSize && w0[12] == fGrPmSize && (w0[13] == 1 || w0[13] == 2)) :
+            (w0[0] == 0 && w0[1] == 0x31d00 && w0[2] == 2 && w0[9] == 0x50400 &&
+             (w0[12] == 0x1d00 || w0[12] == 0x1800) && (w0[13] == 1 || w0[13] == 2));
         strK(P, "header-ok", head ? "Yes" : "No");
+        if (fGtx1050) {
+            char hb[192];
+            snprintf(hb, sizeof hb, "w0=%08x w1=%08x w2=%08x w9=%08x w12=%08x w13=%08x ctx=%x zcull=%x pm=%x",
+                     w0[0], w0[1], w0[2], w0[9], w0[12], w0[13], fGrCtxSize, fGrZcullSize, fGrPmSize);
+            strK(P, "header-1c91", hb);
+        }
         vW(kGdInst + 0x210, 0); vW(kGdInst + 0x214, 0);
         OSSynchronizeIO();
     }
@@ -3588,7 +3779,7 @@ bool PascalGPU::cpMemOk() {
 void PascalGPU::cpReport(const char *fail, const char *stage, bool launched) {
     const char *P = fMt ? "mt" : "cp";
     char t[220]; uint32_t p = 0;
-    static const uint32_t tpcs[2] = { 2, 3 };
+    const uint32_t tpcs[2] = { fTpcNr[0], fTpcNr[1] };
     t[0] = 0;
     for (uint32_t g = 0; g < 2; g++) {
         p += (uint32_t)snprintf(t + p, sizeof t - p, "%sG%u %08x", p ? " " : "", g, rd32(0x500000 + g * 0x8000 + 0x2c90));
@@ -3804,7 +3995,7 @@ bool PascalGPU::chanStop() {
 bool PascalGPU::jobErrors(char *t, uint32_t n) {
     uint32_t e108 = rd32(0x400108), e100 = rd32(0x400100), f = rd32(NV_PFIFO_MMU_FAULT_ID), c18 = rd32(0x409c18);
     uint32_t pf = rd32(NV_PFIFO_INTR), p = 0, any = e108 | e100 | f | c18 | pf;
-    static const uint32_t tpcs[2] = { 2, 3 };
+    const uint32_t tpcs[2] = { fTpcNr[0], fTpcNr[1] };
     p += (uint32_t)snprintf(t + p, n - p, "400108 %08x 400100 %08x 409c18 %08x 2100 %08x 259c %08x", e108, e100, c18, pf, f);
     if (f) {
         uint32_t u = (uint32_t)__builtin_ctz(f), fb = NV_PFIFO_FAULT_INFO + u * 0x10;
@@ -4192,6 +4383,8 @@ void PascalGPU::grchTest(bool cp) {
     const char *P = "grch", *fail = nullptr, *stage = "precheck";
     const uint32_t nMmio = (uint32_t)(sizeof kGrMmio / sizeof kGrMmio[0]);
     bool started = false, host = false, gr = false, rlOk = false;
+    const uint32_t ctxBytes = (fGrCtxSize && fGrCtxSize <= kGrCtxMax) ? fGrCtxSize : 0x62400u;
+    const uint32_t ctxMap = (ctxBytes + 0xfffu) & ~0xfffu;
     char t[200];
     strK(P, "result", "in corso");
     if (cp) {
@@ -4222,17 +4415,17 @@ void PascalGPU::grchTest(bool cp) {
     if (!fail) {
         stage = "contesto";
         // gf100_gr_chan_bind: copia del golden (kGdCtx + 0x80000) nel contesto del canale (kGdCtx, VA 0x377000)
-        for (uint32_t o = 0; o < 0x62400; o += 4) vW(kGdCtx + o, vR(kGdCtx + kGdReserved + o));
+        for (uint32_t o = 0; o < ctxBytes; o += 4) vW(kGdCtx + o, vR(kGdCtx + kGdReserved + o));
         bool same = true;
         OSSynchronizeIO();
         static const struct { uint32_t off, val; } cf[] = {
             { 0xf4, 0 }, { 0xf8, 0 }, { 0x14, kGcMmioVa }, { 0x18, 0 }, { 0x1c, 1 }, { 0x20, 0 }, { 0x28, 0 }, { 0x2c, 0 } };
         for (const auto &c : cf) vW(kGdCtx + c.off, c.val);
         vW(kGdCtx + 0x10, nMmio);
-        for (uint32_t i = 0; i < nMmio; i++) { vW(kGcMmio + i * 8, kGrMmio[i][0]); vW(kGcMmio + i * 8 + 4, kGrMmio[i][1]); }
+        for (uint32_t i = 0; i < nMmio; i++) { vW(kGcMmio + i * 8, kGrMmio[i][0]); vW(kGcMmio + i * 8 + 4, grMmioVal(kGrMmio[i][0], kGrMmio[i][1])); }
         // tabelle: contesto e lista MMIO privilegiati, strutture del canale normali
-        for (uint32_t o = 0; o < 0x63000; o += 0x1000) gdPtSet(kGdCtxVa + o, kGdCtx + o, 0x21);
-        for (uint32_t o = 0x63000; o < 0xe3000; o += 0x1000) gdPtSet(kGdCtxVa + o, 0, 0);
+        for (uint32_t o = 0; o < ctxMap; o += 0x1000) gdPtSet(kGdCtxVa + o, kGdCtx + o, 0x21);
+        for (uint32_t o = ctxMap; o < 0xf0000; o += 0x1000) gdPtSet(kGdCtxVa + o, 0, 0);
         gdPtSet(kGcMmioVa, kGcMmio, 0x21);
         // Proven 0.22 Lenovo path: GPU-readable GPFIFO/pushbuffer pages are
         // read-only + privileged (0x41).  Plain RW (0x01) stalls at GR kick.
@@ -4300,11 +4493,11 @@ void PascalGPU::grchTest(bool cp) {
         vW(kGcGpfifo + 0, kGcPbVa);         vW(kGcGpfifo + 4, 5u << 10);
         vW(kGcGpfifo + 8, kGcPbVa + 0x100); vW(kGcGpfifo + 12, wb << 10);
         OSSynchronizeIO();
-        for (uint32_t i = 0; i < nMmio && same; i++) same = vR(kGcMmio + i * 8) == kGrMmio[i][0] && vR(kGcMmio + i * 8 + 4) == kGrMmio[i][1];
+        for (uint32_t i = 0; i < nMmio && same; i++) same = vR(kGcMmio + i * 8) == kGrMmio[i][0] && vR(kGcMmio + i * 8 + 4) == grMmioVal(kGrMmio[i][0], kGrMmio[i][1]);
         same = same && vR(kGdCtx + 0x10) == nMmio && vR(kGdCtx + 0x14) == kGcMmioVa && vR(kGdInst + 0x210) == 0x377004 &&
                vR(kGdInst + 0x200) == (kGdPd3 | (1u << 10) | (1u << 11)) && vR(kGcPb + 0x100 + 4) == kGcClass &&
                gdPtGet(kGdCtxVa) == ((kGdCtx >> 4) | 0x21);
-        for (uint32_t o = 0x40; o < 0x62400 && same; o += 4)                          // oltre i campi riscritti
+        for (uint32_t o = 0x40; o < ctxBytes && same; o += 4)                         // oltre i campi riscritti
             if (o != 0xf4 && o != 0xf8 && vR(kGdCtx + o) != vR(kGdCtx + kGdReserved + o)) same = false;
         if (cp && !fail) same = same && cpMemOk();
         strK(P, "memory-verify", same ? "Yes" : "No");
@@ -4579,7 +4772,7 @@ void PascalGPU::nvChanInitLayout() {
         ch.sem    = base + 0x009000u;
         ch.pool   = base + 0x010000u;                       // 128 KiB (0x20000)
         ch.attrib = base + 0x030000u;                       // 1180 KiB (0x127000)
-        ch.ctx    = base + 0x160000u;                       // 396 KiB (0x63000)
+        ch.ctx    = base + 0x160000u;                       // 448 KiB (0x70000) for 6-SM live FECS ctx
         ch.gpfifo = base + 0x1D0000u;                       // 128 KiB (0x20000)
         ch.userd  = kGcUserd + ch.chid * 0x200u;
     }
@@ -4632,9 +4825,10 @@ bool PascalGPU::nvChanEnsureHw(uint32_t chIdx) {
     vW(ch.pd2, gp100Pde(ch.pd1));
     vW(ch.pd1, gp100Pde(ch.pd0));
     for (uint32_t i = 0; i < 3; i++) vW(ch.pd0 + i * 16u + 8u, gp100Pde(ch.pt + i * 0x1000u));
-    // 3. Clone FECS golden GR context (0x62400 B) and patch MMIO list header (same as grchTest)
-    for (uint32_t o = 0; o < 0x62400u; o += 4) vW(ch.ctx + o, vR(kGdCtx + kGdReserved + o));
-    for (uint32_t o = 0x62400u; o < 0x63000u; o += 4) vW(ch.ctx + o, 0);
+    // 3. Clone FECS golden GR context (live FECS size, <= 0x70000) and patch MMIO list header (same as grchTest)
+    const uint32_t chanCtxBytes = (fGrCtxSize && fGrCtxSize <= kGrCtxMax) ? fGrCtxSize : 0x62400u;
+    for (uint32_t o = 0; o < chanCtxBytes; o += 4) vW(ch.ctx + o, vR(kGdCtx + kGdReserved + o));
+    for (uint32_t o = chanCtxBytes; o < kGrCtxMax; o += 4) vW(ch.ctx + o, 0);
     static const struct { uint32_t off, val; } cf[] = {
         { 0xf4, 0 }, { 0xf8, 0 }, { 0x14, kGcMmioVa }, { 0x18, 0 }, { 0x1c, 1 }, { 0x20, 0 }, { 0x28, 0 }, { 0x2c, 0 } };
     for (const auto &c : cf) vW(ch.ctx + c.off, c.val);
@@ -4644,7 +4838,7 @@ bool PascalGPU::nvChanEnsureHw(uint32_t chIdx) {
     nvChanPtSet(ch.pt, kGcMmioVa, kGcMmio, 0x21u);
     for (uint32_t o = 0; o < 0x20000u; o += 0x1000u) nvChanPtSet(ch.pt, 0x230000u + o, ch.pool + o, 0x21u);
     for (uint32_t o = 0; o < 0x127000u; o += 0x1000u) nvChanPtSet(ch.pt, 0x250000u + o, ch.attrib + o, 0x21u);
-    for (uint32_t o = 0; o < 0x63000u; o += 0x1000u) nvChanPtSet(ch.pt, kGdCtxVa + o, ch.ctx + o, 0x21u);
+    for (uint32_t o = 0; o < kGrCtxMax; o += 0x1000u) nvChanPtSet(ch.pt, kGdCtxVa + o, ch.ctx + o, 0x21u);
     for (uint32_t o = 0; o < kGcGpfifoBytes; o += 0x1000u) nvChanPtSet(ch.pt, kGcGpfifoVa + o, ch.gpfifo + o, 0x41u);
     nvChanPtSet(ch.pt, kGcPbVa, ch.pb, 0x41u);
     nvChanPtSet(ch.pt, kGcSemVa, ch.sem, 0x01u);
@@ -4892,7 +5086,7 @@ void PascalGPU::nvFreeBo(uint32_t i) { nvRelease(i, true); }
 // Release a BO slot. Unless `safe`, pages the GPU may still translate (fNvMayUse) are parked, still wired,
 // until a verified power-off; with the quarantine full they are leaked rather than released.
 int PascalGPU::nvVramAlloc(uint32_t nchunks) {
-    if (!nchunks || nchunks > kNvVramChunks) return -1;
+    if (!nchunks || nchunks > fNvVramChunks) return -1;
     auto scan = [&](uint32_t lo, uint32_t hi) -> int {
         uint32_t run = 0, start = lo;
         for (uint32_t c = lo; c < hi; c++) {
@@ -4900,19 +5094,19 @@ int PascalGPU::nvVramAlloc(uint32_t nchunks) {
                 run = 0; start = c + 1;
             } else if (++run == nchunks) {
                 for (uint32_t k = start; k < start + nchunks; k++) fNvVramUsed[k >> 5] |= (1u << (k & 31));
-                fNvVramRover = (start + nchunks < kNvVramChunks) ? (start + nchunks) : 0;
+                fNvVramRover = (start + nchunks < fNvVramChunks) ? (start + nchunks) : 0;
                 return (int)start;
             }
         }
         return -1;
     };
-    int s = scan(fNvVramRover, kNvVramChunks);
-    if (s < 0 && fNvVramRover > 0) s = scan(0, fNvVramRover + nchunks < kNvVramChunks ? fNvVramRover + nchunks : kNvVramChunks);
+    int s = scan(fNvVramRover, fNvVramChunks);
+    if (s < 0 && fNvVramRover > 0) s = scan(0, fNvVramRover + nchunks < fNvVramChunks ? fNvVramRover + nchunks : fNvVramChunks);
     return s;
 }
 
 void PascalGPU::nvVramFree(uint32_t start, uint32_t nchunks) {
-    if (start >= kNvVramChunks || nchunks > kNvVramChunks - start) return;
+    if (start >= fNvVramChunks || nchunks > fNvVramChunks - start) return;
     for (uint32_t k = start; k < start + nchunks; k++) fNvVramUsed[k >> 5] &= ~(1u << (k & 31));
 }
 
@@ -5027,7 +5221,7 @@ IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint6
             b = {};
             b.used = true; b.isVram = true;
             b.vramStart = (uint32_t)start; b.vramChunks = nchunks;
-            b.vramPhys = kNvVramBase + (uint64_t)start * kNvVramChunk;
+            b.vramPhys = nvVramChunkPhys((uint32_t)start);
             b.size = size; b.maps = 0; b.bound = false; b.cid = cid;
             b.gen = (++fNvBoGen) & 0xfffff;
             if (!b.gen) b.gen = (++fNvBoGen) & 0xfffff;
@@ -5721,7 +5915,7 @@ IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments 
     case 5: {   // acr-cfg: 1 ingresso (flag), 1 uscita (flag in uso)
         if (a->scalarInputCount != 1 || a->scalarOutputCount != 1 || a->structureInputSize || a->structureOutputSize)
             return kIOReturnBadArgument;
-        if (a->scalarInput[0] & ~0x1ffull) return kIOReturnBadArgument;
+        if (a->scalarInput[0] & ~0x3ffull) return kIOReturnBadArgument;   // 0.46.39: consente bit 0x200 (pmuOrig)
         fOwner->setAcrCfg((uint32_t)a->scalarInput[0]);
         a->scalarOutput[0] = a->scalarInput[0];
         return kIOReturnSuccess;
@@ -6056,7 +6250,7 @@ bool PascalGPU::start(IOService *provider) {
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.46.3-v7.1.3");
+    setProperty("PS-version", "0.46.40-v7.1.11-gtx1050");
     { uint32_t hi = 1; if (PE_parse_boot_argn("pga_hostimport", &hi, sizeof hi)) gPgaHostImportOn = hi ? 1 : 0;
       if (gPgaHostImportOn) setProperty("PS-host-import", "Yes"); }
     { uint32_t hc = 16; if (PE_parse_boot_argn("pga_hwch", &hc, sizeof hc)) {
@@ -6084,24 +6278,43 @@ bool PascalGPU::start(IOService *provider) {
     put32("PS-pci-bar1", bar1);
     setProperty("PS-hardware-registration", "PCI-backed; acceleration unavailable");
     const bool mx350 = pciId == 0x1c9410deu;
-    setProperty("PS-pci-identity", mx350 ? "10de:1c94" : (pciId == 0x1c8d10deu ? "10de:1c8d" : "unexpected"));
-    setProperty("PS-topology-source", "live Lenovo baseline: GPC0=3,TPC=2; GPC1=2,TPC=3");
+    uint32_t enable1c91 = 1;
+    (void)PE_parse_boot_argn("pga_1c91", &enable1c91, sizeof enable1c91);
+    fGtx1050 = (pciId == 0x1c9110deu) && enable1c91 != 0;
+    if (fGtx1050) { fTpcNr[0] = 3; fTpcNr[1] = 3; }
+    // 0.46.40: use the third GiB of VRAM on GTX 1050 3GB (arena 1760 -> 2752 MiB); pga_vram3g=0 restores the 2 GiB layout.
+    uint32_t enableVram3g = 1;
+    (void)PE_parse_boot_argn("pga_vram3g", &enableVram3g, sizeof enableVram3g);
+    fVram3g = fGtx1050 && enableVram3g != 0;
+    if (fVram3g) fNvVramChunks = kNvVramChunks;
+    setProperty("PS-1c91-mode", fGtx1050 ? "Yes" : (pciId == 0x1c9110deu ? "No (pga_1c91=0)" : "n/a"));
+    setProperty("PS-pci-identity", fGtx1050 ? "10de:1c91" : (mx350 ? "10de:1c94" : (pciId == 0x1c8d10deu ? "10de:1c8d" : "unexpected")));
+    setProperty("PS-topology-source", fGtx1050 ? "GTX 1050 3GB GP107: 2 GPC, GPC0=3 TPC, GPC1=3 TPC (6 SM)" :
+                                               "live Lenovo baseline: GPC0=3,TPC=2; GPC1=2,TPC=3");
     // Publish truthful human-readable identification on the PCI provider so
     // System Information can show the actual GP107 GTX 1050 device.  These
     // labels do not register IOAccelerator/Metal or claim display ownership.
-    if (mx350 || pciId == 0x1c8d10deu) {
-        fPci->setProperty("model", mx350 ? "NVIDIA GeForce MX350" : "NVIDIA GeForce GTX 1050");
+    if (mx350 || pciId == 0x1c8d10deu || fGtx1050) {
+        const char *model = fGtx1050 ? "NVIDIA GeForce GTX 1050 3GB" : (mx350 ? "NVIDIA GeForce MX350" : "NVIDIA GeForce GTX 1050");
+        const char *chip = fGtx1050 ? "NVIDIA GeForce GTX 1050 3GB (GP107, 3 GiB)" : (mx350 ? "NVIDIA GeForce MX350 (GP107, 2 GiB)" : "NVIDIA GeForce GTX 1050 (GP107)");
+        const uint32_t vramMb = fGtx1050 ? 3072u : (mx350 ? 2048u : 4096u);
+        fPci->setProperty("model", model);
         fPci->setProperty("vendor", "NVIDIA");
         fPci->setProperty("device_type", "GPU");
-        fPci->setProperty("chipset-model", mx350 ? "NVIDIA GeForce MX350 (GP107, 2 GiB)" : "NVIDIA GeForce GTX 1050 (GP107)");
-        if (OSNumber *vram = OSNumber::withNumber(mx350 ? 2048 : 4096, 32)) {
+        fPci->setProperty("chipset-model", chip);
+        if (OSNumber *vram = OSNumber::withNumber(vramMb, 32)) {
             fPci->setProperty("VRAM,totalMB", vram);
             vram->release();
         }
-        fPci->setProperty("PS-pci-model-source", mx350 ? "PCI 10de:1c94; subsystem 1d72:0010; 2 GiB" : "PCI 10de:1c8d; Lenovo subsystem 17aa:38ec");
-        setProperty("PS-model", mx350 ? "NVIDIA GeForce MX350" : "NVIDIA GeForce GTX 1050");
+        fPci->setProperty("PS-pci-model-source", fGtx1050 ? "PCI 10de:1c91; Lenovo subsystem 17aa:3ff3; 3 GiB" :
+                                                        (mx350 ? "PCI 10de:1c94; subsystem 1d72:0010; 2 GiB" : "PCI 10de:1c8d; Lenovo subsystem 17aa:38ec"));
+        setProperty("PS-model", model);
         setProperty("PS-chipset", "GP107");
-        put32("PS-vram-total-mb", mx350 ? 2048 : 4096);
+        put32("PS-vram-total-mb", vramMb);
+        put32("PS-vram-arena-mb", (uint32_t)(((uint64_t)fNvVramChunks * kNvVramChunk) >> 20));
+        setProperty("PS-vram3g-mode", fVram3g ? "Yes (2752 MiB arena, 3072 MiB reported)" : "No (1760 MiB arena)");
+        put32("PS-gpc-count", 2);
+        put32("PS-tpc-count", fGtx1050 ? 6 : 5);
     }
     fCmdLock = IOLockAlloc();
     PSLOG("avvio su macOS kernel %d.%d", version_major, version_minor);
@@ -6133,7 +6346,7 @@ bool PascalGPU::start(IOService *provider) {
     if (rd32(NV_DEVINIT_STATUS) & 0x2) {
         reportFifo(); probeBar1(); grRecon(); scrubTest();
         // V6.11f: Early-boot VBIOS native P3 2505 MHz DRAMPLL MCLK (fbv=1), auto-fallback to P5 810 MHz if train fails; -ppostnomclk disables
-        if (!bootFlag("-ppostnomclk") && fRom) {
+        if (!bootFlag("-ppostnomclk") && fRom && (!fGtx1050 || bootFlag("-ppostmclk"))) {
             uint64_t mclkOut[4] = { 0, 0, 0, 0 };
             if (pmu580MclkControl(2505u, mclkOut) != kIOReturnSuccess) {
                 (void)pmu580MclkControl(810u, mclkOut);
@@ -6200,7 +6413,7 @@ IOReturn PascalGPU::setPowerState(unsigned long ordinal, IOService *whatDevice) 
             if (runDevinit() && !bootFlag("-ppostnopreos")) runPreOs();
         }
         (void)pgaTryPcie3(fPci, this, fMmio, fBar0Len);
-        if (!bootFlag("-ppostnomclk") && fRom && (rd32(NV_DEVINIT_STATUS) & 0x2u)) {
+        if (!bootFlag("-ppostnomclk") && fRom && (rd32(NV_DEVINIT_STATUS) & 0x2u) && (!fGtx1050 || bootFlag("-ppostmclk"))) {
             uint64_t mclkOut[4] = {};
             if (pmu580MclkControl(2505u, mclkOut) != kIOReturnSuccess)
                 (void)pmu580MclkControl(810u, mclkOut);
@@ -6275,11 +6488,12 @@ IOReturn PascalGPU::callPlatformFunction(const OSSymbol *fn, bool waitForFunctio
         auto *r = (PgkInfo *)p1;
         if (r->size < sizeof(PgkInfo) || !pgkAbiOk(r->abi)) return kIOReturnBadArgument;
         const bool ready = fMmio && (rd32(NV_DEVINIT_STATUS) & 0x2);
-        const uint64_t total = kNvVramEnd - kNvVramBase;
+        const uint64_t total = (uint64_t)fNvVramChunks * kNvVramChunk;   // arena bytes (1760 MiB on 2 GiB parts, 2752 MiB on 3 GiB parts)
+        const uint64_t phys = fVram3g ? (3ull << 30) : total;             // "all of VRAM": report the 3 GiB physical total on GTX 1050 3GB
         r->abi = kPgkAbi;
         r->caps = ready ? kPgkCapVram : 0u;
         r->ready = ready ? 1u : 0u;
-        r->vram_bytes = total;
+        r->vram_bytes = phys;
         r->vram_avail_bytes = (fNvVramTotal < total) ? (total - fNvVramTotal) : 0ull;
         r->bar1_phys = 0; r->bar1_bytes = 0; r->bar1_avail_bytes = 0;
         if (fPci) {
@@ -6305,7 +6519,7 @@ IOReturn PascalGPU::callPlatformFunction(const OSSymbol *fn, bool waitForFunctio
         const uint64_t actual = (uint64_t)nchunks * kNvVramChunk;
         fNvVramTotal += actual;
         r->handle = (((uint64_t)nchunks) << 32) | (uint32_t)(start + 1);
-        r->vram_offset = kNvVramBase + (uint64_t)start * kNvVramChunk;
+        r->vram_offset = nvVramChunkPhys((uint32_t)start);
         r->actual_bytes = actual;
         r->bar1_phys = 0; r->kva = 0; r->gpu_va = 0;
         r->cookie = ++fNvKifCookie;
@@ -6541,6 +6755,319 @@ void PascalGPU::pmu580VramReadBytes(uint32_t phys, void *dst, uint32_t len) {
     }
 }
 
+// 0.46.5 (gtx1050): boot diretto del PMU dopo reset HW del falcon (skipSec2=true).
+// 1) reset HW stile nvkm_falcon_reset (gp102_flcn_reset_eng: pulse 0x3c0; attesa scrubbing 0x10c&6)
+// 2) legge IMEM a vari indirizzi (per capire se il PIO read funziona / cosa c'e')
+// 3) carica il bootloader LS in IMEM a blImem (0x5e00) via PIO (0x180 control|BIT24, 0x188 tag, 0x184 data)
+// 4) scrive il descrittore bld v2 (84B) in DMEM[0]: ctx_dma=0, argc=1, argv=argsOff
+// Kill-switch: -pga_pmuimem0 (salta il write IMEM), -pga_pmudesc0 (salta il desc DMEM)
+bool PascalGPU::pmu580LoadBl(uint32_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!fWpr) return false;
+    const uint8_t *w = (const uint8_t *)fWpr->getBytesNoCopy();
+    const uint32_t wn = fWpr->getLength();
+    uint32_t lsb = 0;
+    for (uint32_t o = 0; o + 24u <= wn && le32(w, o) != 0xffffffffu; o += 24u) {
+        if (le32(w, o) == 0u) { lsb = le32(w, o + 4u); break; }
+    }
+    if (lsb == 0u || lsb + 240u > wn) { setProperty("PS-pmu580-bl-info", "no-pmu-lsb"); return false; }
+    const uint32_t imgOff  = le32(w, lsb + 192u + 0u);
+    const uint32_t blSize0 = le32(w, lsb + 192u + 12u);
+    const uint32_t blImem  = le32(w, lsb + 192u + 16u);
+    const uint32_t bldOff  = le32(w, lsb + 192u + 20u);
+    const uint32_t blSize  = (blSize0 + 0xffu) & ~0xffu;
+    if (blSize == 0u || blSize > 0x2000u || imgOff + blSize > wn || bldOff + 84u > wn) {
+        setProperty("PS-pmu580-bl-info", "bad-pmu-lsb");
+        return false;
+    }
+    const uint32_t hwcfg = rd32(kPmuBase + 0x108u);
+    const uint32_t codeLimit = (hwcfg & 0x1ffu) << 8;
+    const uint32_t dmemLimit = ((hwcfg >> 9) & 0x1ffu) << 8;
+    const uint32_t argsOff = dmemLimit - (uint32_t)sizeof(pmu580_args_gp102);
+    out[0] = blImem; out[1] = blSize; out[2] = bldOff; out[3] = argsOff;
+
+    char buf[256];
+    snprintf(buf, sizeof buf, "hwcfg=%08x ver=%08x codeLim=%x dataLim=%x cpuctl=%08x sctl=%08x tidx=%08x d048=%08x d0dc=%08x d624=%08x",
+             hwcfg, rd32(kPmuBase + 0x12cu), codeLimit, dmemLimit, rd32(kPmuBase + 0x100u),
+             rd32(kPmuBase + 0x240u), rd32(kPmuBase + 0x148u), rd32(kPmuBase + 0x048u),
+             rd32(kPmuBase + 0x0dcu), rd32(kPmuBase + 0x624u));
+    setProperty("PS-pmu580-hw", buf);
+
+    // letture PIO IMEM: [0], [5e00], [5e00+4], [1000], [3800], [5f00]
+    wr32(kPmuBase + 0x180u, (1u << 25) | 0x0000u);
+    const uint32_t s0 = rd32(kPmuBase + 0x184u), s0b = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x180u, (1u << 25) | blImem);
+    const uint32_t s1 = rd32(kPmuBase + 0x184u), s2 = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x180u, (1u << 25) | 0x1000u);
+    const uint32_t s3 = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x180u, (1u << 25) | (blImem + 0x100u));
+    const uint32_t s4 = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x180u, (1u << 25) | 0x3800u);
+    const uint32_t s5 = rd32(kPmuBase + 0x184u);
+    snprintf(buf, sizeof buf, "im0=%08x/%08x im5e00=%08x %08x im1000=%08x im5f00=%08x im3800=%08x | exp0=%08x app=%08x exp5f00=%08x",
+             s0, s0b, s1, s2, s3, s4, s5, le32(w, imgOff), le32(w, imgOff + 0x100u), le32(w, imgOff + 0x100u));
+    setProperty("PS-pmu580-imem-pre", buf);
+
+    // 2) carica il bootloader in IMEM via PIO (0x100 byte = un blocco/tag)
+    bool blOk = false;
+    if (bootFlag("-pga_pmuimem0")) {
+        setProperty("PS-pmu580-imem-post", "disabled");
+    } else {
+        wr32(kPmuBase + 0x180u, blImem | (1u << 24));
+        uint32_t tag = (blImem >> 8) & 0xffu, i = 0;
+        for (; i < blSize / 4u; i++) {
+            if ((i & 0x3fu) == 0u) wr32(kPmuBase + 0x188u, tag++);
+            wr32(kPmuBase + 0x184u, le32(w, imgOff + i * 4u));
+        }
+        for (; (i & 0x3fu) != 0u; i++) wr32(kPmuBase + 0x184u, 0u);
+        wr32(kPmuBase + 0x180u, (1u << 25) | blImem);
+        const uint32_t q0 = rd32(kPmuBase + 0x184u), q1 = rd32(kPmuBase + 0x184u),
+                       q2 = rd32(kPmuBase + 0x184u), q3 = rd32(kPmuBase + 0x184u);
+        blOk = q0 == le32(w, imgOff) && q1 == le32(w, imgOff + 4u) &&
+               q2 == le32(w, imgOff + 8u) && q3 == le32(w, imgOff + 12u);
+        snprintf(buf, sizeof buf, "post=%08x %08x %08x %08x ok=%d", q0, q1, q2, q3, blOk ? 1 : 0);
+        setProperty("PS-pmu580-imem-post", buf);
+    }
+
+    // 3) descrittore bld v2 (21 parole = 84 byte) in DMEM[0]; word8=ctx_dma(0), word19=argc(1), word20=argv(argsOff)
+    bool dOk = false;
+    if (bootFlag("-pga_pmudesc0")) {
+        setProperty("PS-pmu580-desc-post", "disabled");
+    } else {
+        uint32_t dw[21];
+        for (uint32_t i = 0; i < 21u; i++) dw[i] = le32(w, bldOff + i * 4u);
+        // 0.46.6: ctx_dma = "porta" xfer del falcon PMU (gm200_pmu_flcn_bind_inst: 0xe00=4 -> porta 4 = VRAM fisica).
+        // Il bootloader fa xtargets = port | port<<8 | port<<12 (code/data/store); con port=0 (VIRT) la DMA non parte.
+        uint32_t dport = 4u;
+        { int pv = 0; if (PE_parse_boot_argn("-pga_pmudport", &pv, sizeof pv)) dport = (uint32_t)pv & 7u; }
+        dw[8] = dport; dw[19] = 1u; dw[20] = argsOff;
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0u);
+        for (uint32_t i = 0; i < 21u; i++) wr32(kPmuBase + 0x1c4u, dw[i]);
+        wr32(kPmuBase + 0x1c0u, (1u << 25) | 0u);
+        const uint32_t d0 = rd32(kPmuBase + 0x1c4u), d1 = rd32(kPmuBase + 0x1c4u);
+        wr32(kPmuBase + 0x1c0u, (1u << 25) | 32u);
+        const uint32_t d8 = rd32(kPmuBase + 0x1c4u);
+        wr32(kPmuBase + 0x1c0u, (1u << 25) | 76u);
+        const uint32_t d19 = rd32(kPmuBase + 0x1c4u), d20 = rd32(kPmuBase + 0x1c4u);
+        dOk = d0 == dw[0] && d8 == dport && d19 == 1u && d20 == argsOff;
+        snprintf(buf, sizeof buf, "d0=%08x %08x d8=%08x(port=%u) d19=%08x d20=%08x expargv=%08x ok=%d", d0, d1, d8, dport, d19, d20, argsOff, dOk ? 1 : 0);
+        setProperty("PS-pmu580-desc-post", buf);
+    }
+    return blOk && dOk;
+}
+
+// 0.46.7: carica APP (codice+data) direttamente via PIO IMEM/DMEM e avvia a app_imem_entry.
+// Bypassa il bootloader e la sua DMA (porta 4 leggeva dati sbagliati: IMEM[0]=475f6e15 invece di 0060c0d0).
+bool PascalGPU::pmu580LoadAppPio(const void *descRaw, uint32_t argsOff) {
+    const pmu580_ls_desc_v2 *desc = (const pmu580_ls_desc_v2 *)descRaw;
+    if (!fWpr || !desc) return false;
+    const uint8_t *w = (const uint8_t *)fWpr->getBytesNoCopy();
+    const uint32_t wn = fWpr->getLength();
+    uint32_t lsb = 0;
+    for (uint32_t o = 0; o + 24u <= wn && le32(w, o) != 0xffffffffu; o += 24u) {
+        if (le32(w, o) == 0u) { lsb = le32(w, o + 4u); break; }
+    }
+    if (lsb == 0u || lsb + 240u > wn) return false;
+    const uint32_t imgOff  = le32(w, lsb + 192u + 0u);
+    const uint32_t appOff  = imgOff + desc->app_start_offset;
+    const uint32_t codeOff = appOff + desc->app_resident_code_offset;
+    const uint32_t codeSize = desc->app_resident_code_size;
+    const uint32_t dataOff = appOff + desc->app_resident_data_offset;
+    const uint32_t dataSize = desc->app_resident_data_size;
+    if (codeSize == 0u || codeSize > 0x10000u || dataSize > 0x10000u) return false;
+    if (codeOff + codeSize > wn || dataOff + dataSize > wn) return false;
+
+    const uint32_t pages = (codeSize + 0xffu) >> 8;
+    // 0.46.32: cave iniettata nel padding della pagina di codice 0x38 (0x3890..0x38b7, era a zero).
+    // Entra da 0x1c12 (lbra 0x3890, era lbra 0x1bb9) solo sul percorso trap. Se reason==0x10
+    // incrementa di 1 il pc salvato nel frame ([saved_sp+0xc]) prima dell'epilogo:
+    //   0x61e9 -> 0x61ea (confine d'istruzione successivo) invece di rieseguire la stessa istruzione.
+    static const uint8_t kTrap10Cave[40] = {
+        0xfe,0xc9,0x01, 0xb6,0x95,0x14, 0x33,0x90,0x10,0x08, 0x3e,0xb9,0x1b,0x00,
+        0xd8,0xbc,0x1a,0x00,0x00, 0x98,0x88,0x00, 0x98,0x87,0x00, 0x98,0x79,0x03,
+        0x90,0x99,0x01, 0xb5,0x79,0x03, 0x3e,0xb9,0x1b,0x00, 0x00,0x00
+    };
+    const bool trap10fix = !bootFlag("-pga_notrap10fix");
+    // 1) codice -> IMEM fisico 0.., pagina virtuale p (= indirizzo virtuale p*0x100)
+    for (uint32_t p = 0; p < pages; p++) {
+        wr32(kPmuBase + 0x180u, (1u << 24) | (p << 8));
+        wr32(kPmuBase + 0x188u, p);
+        for (uint32_t j = 0; j < 64u; j++) {
+            const uint32_t o = p * 0x100u + j * 4u;
+            uint32_t cw = (o + 4u <= codeSize) ? le32(w, codeOff + o) : 0u;
+            // 0.46.12: patch in RAM (non nel file WPR: SEC2 verifica la firma e rifiuta il WPR modificato, mbox0=0x11)
+            //  0x1cb4 mov r8, r11 (era mov r0, r11)  -> argv sopravvive all'lcall 0x139d (mpush/mpop r8)
+            //  0x1cfa mov r10, r8 (era mov r10, r0)  -> 0x390c riceve argv non-zero
+            if (o == 0x1cb4u) cw = (cw & 0xffff0000u) | 0x0000b8b2u;
+            if (o == 0x1cf8u) cw = (cw & 0x00ffffffu) | 0x8a000000u;
+            // 0.46.20: dispatch 0xa61 davanti a reason 0x10 (tstatus=0x0102d0d0, bit24): trattarlo come trap0
+            //  0xa70 cmp b8 $r9 0xff (era 0x3)      -> "bra a" 0xa72 non salta per r9<=0xff
+            //  0xa78 bra b8 $r9 0x2 e 0xa9d (era ne) -> r9!=2 cade su 0xa7d -> 0xa8d (lcall 0x29d)
+            if (o == 0xa70u) cw = 0x0cf4ff96u;
+            if (o == 0xa78u) cw = 0x02903318u;
+            // 0.46.33: sul reason 0x10 avanza il pc salvato di +1 (via cave 0x3890) invece del loop infinito
+            // (0.46.32 non applicava nulla: 0x1c12 non e' allineato a parola; l'lbra 0x1bb9 sta a cavallo
+            //  dei word 0x1c10 e 0x1c14 -> patch su entrambi)
+            if (trap10fix) {
+                // 0x1c10: 0a 00 3e b9 -> 0a 00 3e 90 ; 0x1c14: 1b 00 b2 a9 -> 38 00 b2 a9
+                //   -> 0x1c12: lbra 0x3890 (era lbra 0x1bb9)
+                if (o == 0x1c10u) cw = (cw & 0x0000ffffu) | 0x903e0000u;
+                if (o == 0x1c14u) cw = (cw & 0xffff0000u) | 0x00000038u;
+                // 0.46.34: 0xa7d lbra 0xa8d -> lbra 0xa9f: i reason sconosciuti (0x10) saltano lcall 0x29d
+                //   (0xa7c e' a cavallo: byte 0x24 = ultimo byte della bra a 0xa79, poi 3e 8d 0a 00)
+                if (o == 0xa7cu) cw = (cw & 0x000000ffu) | 0x0a9f3e00u;
+                if (o >= 0x3890u && o < 0x38b8u) cw = le32(kTrap10Cave, o - 0x3890u);
+            }
+            wr32(kPmuBase + 0x184u, cw);
+        }
+    }
+    // 2) data -> DMEM 0..
+    if (dataSize) {
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0u);
+        for (uint32_t i = 0; i < dataSize / 4u; i++) wr32(kPmuBase + 0x1c4u, le32(w, dataOff + i * 4u));
+    }
+    // 2b) 0.46.16: pre-carica via CODE window le pagine overlay delle classi 1 (virt 0x39..0x5a),
+    // 2 (0x5b..0x5c) e 0x1d (0x116..0x11c) con lo stesso mapping phys<->virt del loader interno
+    // (bump crescente da 0x39, virt discendente). Poi marca il bitmap D[0x1c44] e porta il bump
+    // a 0x6400: il loader xcld dell'app trova VTLB hit usable e salta (dati gia' presenti),
+    // e 0x390c trova codice vero invece delle pagine vuote lasciate da xcld.
+    if (!bootFlag("-pga_nopreload")) {
+        uint32_t vlist[53];
+        uint32_t nv = 0;
+        for (uint32_t v = 0x5au; v >= 0x39u; v--) vlist[nv++] = v;      // classe 1: 34 pagine
+        for (uint32_t v = 0x5cu; v >= 0x5bu; v--) vlist[nv++] = v;      // classe 2: 0x5c,0x5b
+        for (uint32_t v = 0x11cu; v >= 0x116u; v--) vlist[nv++] = v;    // classe 0x1d: 7 pagine
+        for (uint32_t v = 0x12du; v >= 0x124u; v--) vlist[nv++] = v;    // classe 0x22: 10 pagine (0.46.18)
+        for (uint32_t i = 0; i < nv; i++) {
+            const uint32_t virt = vlist[i];
+            const uint32_t phys = 0x39u + i;
+            wr32(kPmuBase + 0x180u, (1u << 24) | (phys << 8));
+            wr32(kPmuBase + 0x188u, virt);
+            const uint32_t off = 0x1100u + virt * 0x100u;
+            for (uint32_t j = 0; j < 64u; j++) wr32(kPmuBase + 0x184u, le32(w, off + j * 4u));
+        }
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0x1224u); wr32(kPmuBase + 0x1c4u, (0x39u + nv) << 8);
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0x1c44u); wr32(kPmuBase + 0x1c4u, 0x20000006u);
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0x1c48u); wr32(kPmuBase + 0x1c4u, 0x00000004u);   // 0.46.18: bitmap word1 bit2 = classe 0x22
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0x39u << 8));
+        const uint32_t pv0 = rd32(kPmuBase + 0x184u);
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0x63u << 8));
+        const uint32_t pv1 = rd32(kPmuBase + 0x184u);
+        char pb2[256];
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0x64u << 8));
+        const uint32_t pv2 = rd32(kPmuBase + 0x184u);
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0x6du << 8));
+        const uint32_t pv3 = rd32(kPmuBase + 0x184u);
+        snprintf(pb2, sizeof pb2, "nv=%u pre39=%08x exp=%08x pre63=%08x exp=%08x pre64=%08x exp=%08x pre6d=%08x exp=%08x", nv,
+                 pv0, le32(w, 0x1100u + 0x5a00u), pv1, le32(w, 0x1100u + 0x11600u),
+                 pv2, le32(w, 0x1100u + 0x12d00u), pv3, le32(w, 0x1100u + 0x12400u));
+        setProperty("PS-pmu580-preload", pb2);
+    }
+    // 0.46.28: FIX sorgente del preload runtime. Le pagine 0x2bf..0x310 vanno prese
+    // dall'array overlay del PMU (file 0x1100 + addr, cioe' 0x1100 + page*0x100), che
+    // copre in modo LINEARE 0x3900..0x31191 (99 segmenti contigui di desc.bin).
+    // La "data mirror" usata in 0.46.26/0.46.27 (0x32300 + page*0x100) NON e' del PMU:
+    // l'immagine PMU finisce a 0x4a500 (img 0x1000 + ucode 0x31300 + data 0x18200) e
+    // 0x32300 + 0x2bf00 = 0x5e200 cade dentro l'immagine SEC2 (0x56000..0x8c100)!
+    // Il "codice runtime" letto a 0x2d0xx chiamava 0x49e6/0x8cd0/... che nel layout PMU
+    // sono a meta' istruzione (0x49e6 = dentro il claim-id della funzione 0x49ac, chiamata
+    // da 0x3b35) -> claim duplicato 0x4c -> exit. Erano byte SEC2, non classi runtime.
+    // Stesso layout phys 0x82..0xd3 + bitmap word3 0x3fff (classi 0x60..0x6d caricate)
+    // ma con i byte VERI dell'overlay PMU (0x2ca..0x310 = codice reale, es. 0x2db91 SHA1).
+    if (!bootFlag("-pga_nopreloadrt")) {
+        uint32_t rvlist[82];
+        uint32_t rnv = 0;
+        for (uint32_t v = 0x310u; v >= 0x2bfu; v--) rvlist[rnv++] = v;   // 0x2bf..0x310 = 82 pagine
+        const uint32_t rtPhys = 0x82u;
+        for (uint32_t i = 0; i < rnv; i++) {
+            const uint32_t virt = rvlist[i];
+            const uint32_t phys = rtPhys + i;
+            wr32(kPmuBase + 0x180u, (1u << 24) | (phys << 8));
+            wr32(kPmuBase + 0x188u, virt);
+            const uint32_t off = 0x1100u + virt * 0x100u;
+            for (uint32_t j = 0; j < 64u; j++) wr32(kPmuBase + 0x184u, le32(w, off + j * 4u));
+        }
+        // bitmap word3 (D[0x1c50]) classi 0x60..0x6d (96..109): bit 0..13
+        wr32(kPmuBase + 0x1c0u, (1u << 24) | 0x1c50u); wr32(kPmuBase + 0x1c4u, 0x00003fffu);
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0x82u << 8));
+        const uint32_t rt310 = rd32(kPmuBase + 0x184u);   // phys 0x82 = virt 0x310
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0xc2u << 8));
+        const uint32_t rt2d0 = rd32(kPmuBase + 0x184u);   // phys 0xc2 = virt 0x2d0 (trap page 0.46.26)
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0xd3u << 8));
+        const uint32_t rt2bf = rd32(kPmuBase + 0x184u);   // phys 0xd3 = virt 0x2bf
+        char rtb[200];
+        snprintf(rtb, sizeof rtb, "rnv=%u 310=%08x exp=%08x 2d0=%08x exp=%08x 2bf=%08x exp=%08x",
+                 rnv, rt310, le32(w, 0x1100u + 0x31000u), rt2d0, le32(w, 0x1100u + 0x2d000u),
+                 rt2bf, le32(w, 0x1100u + 0x2bf00u));
+        setProperty("PS-pmu580-preload-rt", rtb);
+    }
+    // 0.46.30: l'app arriva a 0x6300 (classe 5 = pagine 0x62..0x64) con VM_NO_HIT:
+    // la lista classi del contesto D[0x1c34]+0x20 = {3,4} carica solo le classi 3/4.
+    // Pre-carica in VTLB le pagine 0x63/0x64 della classe 5 (phys 0xd4/0xd5) cosi'
+    // il salto a 0x6300 trova la pagina mappata e vediamo dove prosegue.
+    if (!bootFlag("-pga_nopreloadc5")) {
+        const uint32_t c5v[2] = { 0x64u, 0x63u };
+        for (uint32_t i = 0; i < 2u; i++) {
+            const uint32_t virt = c5v[i];
+            const uint32_t phys = 0xd4u + i;
+            wr32(kPmuBase + 0x180u, (1u << 24) | (phys << 8));
+            wr32(kPmuBase + 0x188u, virt);
+            const uint32_t off = 0x1100u + virt * 0x100u;
+            for (uint32_t j = 0; j < 64u; j++) wr32(kPmuBase + 0x184u, le32(w, off + j * 4u));
+        }
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0xd4u << 8));   // phys 0xd4 = virt 0x64
+        const uint32_t c5a = rd32(kPmuBase + 0x184u);
+        wr32(kPmuBase + 0x180u, (1u << 25) | (0xd5u << 8));   // phys 0xd5 = virt 0x63
+        const uint32_t c5b = rd32(kPmuBase + 0x184u);
+        char c5b2[220];
+        snprintf(c5b2, sizeof c5b2, "p64=%08x exp=%08x p63=%08x exp=%08x", c5a, le32(w, 0x1100u + 0x6400u), c5b, le32(w, 0x1100u + 0x6300u));
+        setProperty("PS-pmu580-preload-c5", c5b2);
+    }
+    // 3) rilettura di verifica
+    wr32(kPmuBase + 0x180u, (1u << 25) | 0u);
+    const uint32_t v0 = rd32(kPmuBase + 0x184u), v1 = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x180u, (1u << 25) | ((pages - 1u) << 8));
+    const uint32_t vl = rd32(kPmuBase + 0x184u);
+    wr32(kPmuBase + 0x1c0u, (1u << 25) | 0u);
+    const uint32_t d0 = rd32(kPmuBase + 0x1c4u), d1 = rd32(kPmuBase + 0x1c4u);
+    const bool ok = v0 == le32(w, codeOff) && v1 == le32(w, codeOff + 4u) &&
+                    d0 == le32(w, dataOff) && d1 == le32(w, dataOff + 4u);
+    // 0.46.11: stub a IMEM 0x4000 (pag virt 0x40): $xcbase=0x7fe011 (blob ombra 0x7fe00000 >>8),
+    // $xtargets=0x4404 (porta 4), sp=0x60c0, r10=argc=1, r11=argv=argsOff (come fa il bootloader WPR:
+    // r10=D[0x4c]=argc, r11=D[0x50]=argv -> il main dell'app (0x1cac: r0=r11) passa argv a 0x390c,
+    // se argv==0 salta il loader dei overlay {1,2,0x1d} e finisce su VM_NO_HIT a 0xe79f).
+    uint32_t stub[64] = {
+        0x00e0118fu, 0xfe7ff3f0u, 0x048900f6u, 0x9bb20044u, 0xd000bbfeu, 0x000060c0u, 0x0a0004feu, 0xffd08b01u,
+        0x00007e00u, 0x0002f800u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    // word7 = 01 8b d0 ff: (mov r10 1) ultimo byte + (mov r11 imm16=argsOff) 8b lo hi -> imm a bit16..31
+    stub[7] = 0x8b01u | ((argsOff & 0xffffu) << 16);
+    // 0.46.19: phys 0x64 collideva con la pagina 0x12d pre-caricata (virt 0x12d -> phys 0x64,
+    // vtlb-hi2 0.46.18: v311=01000064, poi 0x12d ricaricata a 0x6e). Spostato a phys 0x81
+    // (dopo le classi caricate il bump arriva a 0x80, quindi 0x81..0xff sono libere).
+    const uint32_t stubAddr = 0x8100u;
+    const uint32_t stubVirt = 0x311u;
+    wr32(kPmuBase + 0x180u, (1u << 24) | stubAddr);
+    wr32(kPmuBase + 0x188u, stubVirt);
+    for (uint32_t i = 0; i < 64u; i++) wr32(kPmuBase + 0x184u, stub[i]);
+    wr32(kPmuBase + 0x180u, (1u << 25) | stubAddr);
+    const uint32_t u0 = rd32(kPmuBase + 0x184u), u1 = rd32(kPmuBase + 0x184u);
+    const bool stubOk = u0 == stub[0] && u1 == stub[1];
+    char b[320];
+    snprintf(b, sizeof b, "img=%x app=%x code=%x+%x(%u pg) data=%x+%x | im0=%08x %08x exp=%08x %08x | dm0=%08x %08x exp=%08x %08x | last=%08x | argv=%04x stub=%08x %08x ok=%d | ok=%d",
+             imgOff, appOff, codeOff, codeSize, pages, dataOff, dataSize,
+             v0, v1, le32(w, codeOff), le32(w, codeOff + 4u),
+             d0, d1, le32(w, dataOff), le32(w, dataOff + 4u), vl, argsOff, u0, u1, stubOk ? 1 : 0, ok ? 1 : 0);
+    setProperty("PS-pmu580-apppio", b);
+    return ok && stubOk;
+}
+
 bool PascalGPU::pmu580BuildVmm() {
     const uint32_t savedWin = rd32(NV_PBUS_BAR0_WINDOW);
     fPraminWin = 0xffffffffu;
@@ -6676,6 +7203,29 @@ IOReturn PascalGPU::pmu580Boot(uint64_t out[4], bool skipSec2) {
             return kIOReturnIOError;
         }
     }
+    // 0.46.38: fAcrCfg bit 0x200 = modalita' "PMU-rtos originale upstream" (nessun reset/ricarica manuale:
+    // l'HS ha gia' caricato il PMU dalla WPR con lazy=0; l'host scrive solo args e fa partire il bootloader).
+    const bool pmuOrig = (fAcrCfg & 0x200u) != 0;
+    put32("PS-pmu580-orig", pmuOrig ? 1u : 0u);
+    if (skipSec2 && !pmuOrig) {
+        // 0.46.5: reset HW del falcon PMU (nvkm_falcon_reset: disable -> enable, gp102_flcn_reset_eng).
+        // Il bootstrap dell'ACR (PMU lazy=0 nella WPR modificata) ha gia' avviato l'app senza args:
+        // il falcon e' halted e IMEM/DMEM vanno ricaricati da zero.
+        mask32(kPmuBase + 0x048u, 0x3u, 0x0u);
+        wr32(kPmuBase + 0x014u, 0xffffffffu);
+        mask32(kPmuBase + 0x3c0u, 0x1u, 0x1u); IODelay(10); mask32(kPmuBase + 0x3c0u, 0x1u, 0x0u);
+        for (uint32_t t = 0; t < 300u && (rd32(kPmuBase + 0x10cu) & 0x6u); t++) IODelay(10);
+        mask32(kPmuBase + 0x3c0u, 0x1u, 0x1u); IODelay(10); mask32(kPmuBase + 0x3c0u, 0x1u, 0x0u);
+        for (uint32_t t = 0; t < 300u && (rd32(kPmuBase + 0x10cu) & 0x6u); t++) IODelay(10);
+        wr32(kPmuBase + 0x084u, rd32(0x00000000u));
+        mask32(kPmuBase + 0x624u, 0x80u, 0x80u);
+        wr32(kPmuBase + 0x10cu, 0u);
+        char rb[200];
+        snprintf(rb, sizeof rb, "cpuctl=%08x dmactl=%08x d048=%08x d3c0=%08x d624=%08x d10c=%08x d084=%08x",
+                 rd32(kPmuBase + 0x100u), rd32(kPmuBase + 0x10cu), rd32(kPmuBase + 0x048u),
+                 rd32(kPmuBase + 0x3c0u), rd32(kPmuBase + 0x624u), rd32(kPmuBase + 0x10cu), rd32(kPmuBase + 0x084u));
+        setProperty("PS-pmu580-reset", rb);
+    }
     // Configure PMU IRQs first (matching gp102_pmu_init)
     wr32(kPmuBase + 0x014u, 0xffffffffu);
     wr32(kPmuBase + PMU580_FLCN_REG_IRQACK, 0xffffffffu);
@@ -6686,59 +7236,498 @@ IOReturn PascalGPU::pmu580Boot(uint64_t out[4], bool skipSec2) {
 
     (void)pmu580BindInst();
 
-    // Determine PMU DMEM size from HWCFG (bits 17:9 * 256 bytes) and write nv_pmu_args_gp102 at limit - 48
+    // 0.46.11: DMEM size/argsOff PRIMA del load PIO (lo stub passa argv=argsOff al main dell'app)
     const uint32_t hwcfg = rd32(kPmuBase + 0x108u);
     const uint32_t dmemLimit = ((hwcfg >> 9) & 0x1ffu) << 8;
     if (dmemLimit < sizeof(pmu580_args_gp102) + 256u) {
         setProperty("PS-pmu580-state", "bad-dmem-limit");
         return kIOReturnIOError;
     }
+    const uint32_t argsOff = dmemLimit - (uint32_t)sizeof(pmu580_args_gp102);
+
+    const bool pioApp = skipSec2 && !pmuOrig && !bootFlag("-pga_pmuappdma");
+    if (skipSec2 && !pmuOrig) {
+        if (pioApp) {
+            const bool appOk = pmu580LoadAppPio(desc, argsOff);
+            setProperty("PS-pmu580-apppio-state", appOk ? "loaded" : "failed");
+        } else {
+            uint32_t bl[4] = {};
+            const bool blOk = pmu580LoadBl(bl);
+            setProperty("PS-pmu580-bl", blOk ? "loaded" : "failed");
+            char bb[128];
+            snprintf(bb, sizeof bb, "imem=%05x size=%x bld=%x argsoff=%x ok=%d", bl[0], bl[1], bl[2], bl[3], blOk ? 1 : 0);
+            setProperty("PS-pmu580-bl-params", bb);
+        }
+    }
+
+    // Write nv_pmu_args_gp102 at limit - 48 (hwcfg/dmemLimit/argsOff calcolati sopra)
     pmu580_args_gp102 args;
     pmu580_args_init(&args, kPmu580SsVa, PMU580_SS_SIZE, PMU580_DEFAULT_CPU_FREQ_HZ);
     const uint32_t dispFuse = rd32(0x00021c04u); // NV_FUSE_STATUS_OPT_DISPLAY (bit 0 = display_disabled)
     args.flags = (dispFuse & 1u) ? 0u : PMU580_ARGS_FLAGS_FBQ;
     put32("PS-pmu580-disp-fuse", dispFuse);
-    const uint32_t argsOff = dmemLimit - (uint32_t)sizeof(args);
     wr32(kPmuBase + 0x1c0u, (1u << 24) | (argsOff & 0xffffu));
     const uint32_t *aw = (const uint32_t *)&args;
     for (uint32_t i = 0; i < sizeof(args) / 4u; i++) wr32(kPmuBase + 0x1c4u, aw[i]);
+    {
+        wr32(kPmuBase + 0x1c0u, (1u << 25) | (argsOff & 0xffffu));
+        const uint32_t a0 = rd32(kPmuBase + 0x1c4u), a1 = rd32(kPmuBase + 0x1c4u);
+        char ab[128];
+        snprintf(ab, sizeof ab, "args=%08x %08x exp=%08x %08x", a0, a1, aw[0], aw[1]);
+        setProperty("PS-pmu580-args-post", ab);
+    }
 
     // Boot PMU LS RTOS (LS falcon requires CPUCTL_ALIAS 0x130 when CPUCTL bit 6 is set)
-    wr32(kPmuBase + 0x104u, desc->bootloader_entry_point);
+    const bool useStub = pioApp && !bootFlag("-pga_pmunostub");
+    wr32(kPmuBase + 0x104u, useStub ? 0x31100u : (pioApp ? desc->app_imem_entry : desc->bootloader_entry_point));
     const uint32_t pmuCpu = rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL);
     put32("PS-pmu580-pre-cpuctl", pmuCpu);
+    // 0.46.22: test - spegne periodic timer e interrupt enable prima dello start
+    // 0.46.31: RIACCESO di default (interrupt come da reset/app); con -pga_nointr si spengono come in 0.46.22-30
+    put32("PS-pmu580-intr-pre-en", rd32(kPmuBase + 0x18u));
+    if (bootFlag("-pga_nointr")) {
+        wr32(kPmuBase + 0x14u, 0xffffffffu);   // INTR_EN_CLR
+        wr32(kPmuBase + 0x28u, 0u);            // PERIODIC_ENABLE
+        put32("PS-pmu580-intr-pre-en2", rd32(kPmuBase + 0x18u));
+    }
     wr32(kPmuBase + ((pmuCpu & 0x40u) ? 0x130u : PMU580_FLCN_REG_CPUCTL), 0x2u);
+    put32("PS-pmu580-cpuctl-poststart", rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL));
     wr32(kPmuBase + 0x080u, PMU580_APP_VERSION_GP10X_580);
     IODelay(200);
 
-    bool gotInit = false, halted = false;
-    uint32_t msgHead = 0, irqStat = 0;
-    for (uint32_t t = 0; t < 20000u; t++) {
+    bool gotInit = false, haltedSeen = false;
+    uint32_t msgHead = 0, irqStat = 0, haltAt = 0;
+    // 0.46.23: campiona $tstatus (0xd0) durante l'attesa per vedere la dinamica dei trap
+    uint32_t tsLast = rd32(kPmuBase + 0x0d0u), tsChg = 0, tsSeen[12] = {0};
+    // 0.46.24: campiona anche BHT[0] (ultimo branch target) per vedere se la uc avanza dopo il trap
+    uint32_t bpLast = 0xffffffffu, bpChg = 0, bpSeen[12] = {0};
+    // 0.46.25: test - tieni spenti gli interrupt (INTR_EN_CLR + PERIODIC_ENABLE=0) per tutto il polling
+    const bool killIntrLoop = bootFlag("-pga_nointrloop");   // 0.46.31: default non si spengono piu' (era !bootFlag)
+    for (uint32_t t = 0; t < 30000u; t++) {
+        if (killIntrLoop) {
+            wr32(kPmuBase + 0x14u, 0xffffffffu);   // INTR_EN_CLR
+            wr32(kPmuBase + 0x28u, 0u);            // PERIODIC_ENABLE
+        }
         msgHead = rd32(kPmuBase + PMU580_FLCN_REG_MSGQ_HEAD);
         irqStat = rd32(kPmuBase + PMU580_FLCN_REG_IRQSTAT);
-        if (rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL) & PMU580_FLCN_REG_CPUCTL_HALT) { halted = true; break; }
+        {
+            const uint32_t tsNow = rd32(kPmuBase + 0x0d0u);
+            if (tsNow != tsLast) {
+                tsLast = tsNow;
+                if (tsChg < 12u) tsSeen[tsChg] = tsNow;
+                if (tsChg < 0xffffffffu) tsChg++;
+            }
+        }
+        {
+            wr32(kPmuBase + 0x148u, 0u);
+            const uint32_t bpNow = rd32(kPmuBase + 0x14cu);
+            if (bpNow != bpLast) {
+                bpLast = bpNow;
+                if (bpChg < 12u) bpSeen[bpChg] = bpNow;
+                if (bpChg < 0xffffffffu) bpChg++;
+            }
+        }
         if (msgHead != 0u || (irqStat & PMU580_FLCN_REG_IRQSTAT_0x40)) { gotInit = true; break; }
+        if (!haltedSeen && (rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL) & PMU580_FLCN_REG_CPUCTL_HALT)) {
+            haltedSeen = true; haltAt = t;
+        }
+        if (haltedSeen && t > haltAt + 3000u) break;   // ~300 ms dopo l'halt: stop
         IODelay(100);
+    }
+    const bool halted = haltedSeen && !gotInit;
+    put32("PS-pmu580-cpuctl-end", rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL));
+    {
+        char tsb[192];
+        int tsp = snprintf(tsb, sizeof tsb, "n=%u:", tsChg);
+        const uint32_t lim = tsChg < 12u ? tsChg : 12u;
+        for (uint32_t i = 0; i < lim; i++) tsp += snprintf(tsb + tsp, sizeof tsb - (size_t)tsp, " %08x", tsSeen[i]);
+        setProperty("PS-pmu580-tslog", tsb);
+    }
+    {
+        char pb[192];
+        int pp = snprintf(pb, sizeof pb, "n=%u:", bpChg);
+        const uint32_t plim = bpChg < 12u ? bpChg : 12u;
+        for (uint32_t i = 0; i < plim; i++) pp += snprintf(pb + pp, sizeof pb - (size_t)pp, " %05x", bpSeen[i]);
+        setProperty("PS-pmu580-pclog", pb);
     }
     if (!gotInit || halted) {
         put32("PS-pmu580-halt-mbox0", rd32(kPmuBase + 0x040u));
         put32("PS-pmu580-halt-mbox1", rd32(kPmuBase + 0x044u));
         put32("PS-pmu580-halt-cpuctl", rd32(kPmuBase + PMU580_FLCN_REG_CPUCTL));
         put32("PS-pmu580-halt-sctl", rd32(kPmuBase + 0x240u));
+        {
+            // 0.46.9: EXCI split, TLB probes, IMEM/DMEM readback per confrontare con l'atteso
+            const uint32_t exci = rd32(kPmuBase + 0x0d0u);
+            char eb[128];
+            snprintf(eb, sizeof eb, "expc=%05x cause=%02x raw=%08x", exci & 0xfffffu, (exci >> 20) & 0x1fu, exci);
+            setProperty("PS-pmu580-exci-split", eb);
+            char tb[192];
+            uint32_t vt[3];
+            for (uint32_t i = 0; i < 3u; i++) {
+                wr32(kPmuBase + 0x140u, (3u << 24) | (0x3900u + i * 0x100u));
+                vt[i] = rd32(kPmuBase + 0x144u);
+            }
+            snprintf(tb, sizeof tb, "p39=%08x p3a=%08x p44=%08x", vt[0], vt[1], vt[2]);
+            setProperty("PS-pmu580-vtlb", tb);
+            char ib[192];
+            wr32(kPmuBase + 0x180u, (1u << 25) | (0x44u << 8));
+            uint32_t iw[4];
+            for (uint32_t i = 0; i < 4u; i++) iw[i] = rd32(kPmuBase + 0x184u);
+            snprintf(ib, sizeof ib, "%08x %08x %08x %08x exp=%08x", iw[0], iw[1], iw[2], iw[3], 0x1e02708fu);
+            setProperty("PS-pmu580-imem-p44", ib);
+            const uint32_t daddrs[6] = { 0x1178u, 0x1c80u, 0x1ca8u, 0x1c44u, 0x1224u, 0x1bfcu };
+            uint32_t dv[6];
+            for (uint32_t i = 0; i < 6u; i++) {
+                wr32(kPmuBase + 0x1c0u, (1u << 25) | (daddrs[i] & 0xffffu));
+                dv[i] = rd32(kPmuBase + 0x1c4u);
+            }
+            char db3[224];
+            snprintf(db3, sizeof db3, "d1178=%08x d1c80=%08x d1ca8=%08x d1c44=%08x d1224=%08x d1bfc=%08x exp1178=%08x",
+                     dv[0], dv[1], dv[2], dv[3], dv[4], dv[5], 0x2944u);
+            setProperty("PS-pmu580-dmem-diag", db3);
+            {
+                // 0.46.13: verifica che la patch RAM (0x1cb4 -> mov r8,r11 ; 0x1cfa -> mov r10,r8) sia in IMEM
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x1cacu);
+                const uint32_t pw0 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x1cb4u);
+                const uint32_t pw1 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x1cf8u);
+                const uint32_t pw2 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x0a70u);
+                const uint32_t pw3 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x0a78u);
+                const uint32_t pw4 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0xa7cu);
+                const uint32_t pw8 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x1c10u);
+                const uint32_t pw5 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x1c14u);
+                const uint32_t pw7 = rd32(kPmuBase + 0x184u);
+                wr32(kPmuBase + 0x180u, (1u << 25) | 0x3890u);
+                const uint32_t pw6 = rd32(kPmuBase + 0x184u);
+                char pb[320];
+                snprintf(pb, sizeof pb, "w1cac=%08x w1cb4=%08x(att 99cfb8b2) w1cf8=%08x(att 8ab202f8) w0a70=%08x(att 0cf4ff96) w0a78=%08x(att 02903318) w0a7c=%08x(att 0a9f3e24) w1c10=%08x(att 903e000a) w1c14=%08x(att a9b20038) w3890=%08x(att b601c9fe)",
+                         pw0, pw1, pw2, pw3, pw4, pw8, pw5, pw7, pw6);
+                setProperty("PS-pmu580-imem-patch", pb);
+            }
+            {
+                // 0.46.13: stato loader/classi + stack (sp=0x60c0)
+                const uint32_t ea2[8] = { 0x1c38u, 0x1c34u, 0x1c04u, 0x1b88u, 0x1bc0u, 0x1220u, 0x1c3cu, 0x1c40u };
+                uint32_t ev2[8];
+                for (uint32_t i = 0; i < 8u; i++) {
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | (ea2[i] & 0xffffu));
+                    ev2[i] = rd32(kPmuBase + 0x1c4u);
+                }
+                char db4[256];
+                snprintf(db4, sizeof db4, "d1c38=%08x d1c34=%08x d1c04=%08x d1b88=%08x d1bc0=%08x d1220=%08x d1c3c=%08x d1c40=%08x",
+                         ev2[0], ev2[1], ev2[2], ev2[3], ev2[4], ev2[5], ev2[6], ev2[7]);
+                setProperty("PS-pmu580-dmem-diag2", db4);
+                {
+                    // 0.46.19: contesto (D[0x1abc] = puntatore al salvataggio sp del trap) e struttura D[0x1cb0]
+                    const uint32_t ca[16] = {
+                        0x1abcu, 0x1ad0u, 0x1ad4u, 0x1ad8u, 0x1adcu, 0x1ae0u, 0x1ae4u, 0x1ae8u,
+                        0x1cb0u, 0x1cb4u, 0x1cb8u, 0x1cbcu, 0x1cc0u, 0x1cc4u, 0x1cc8u, 0x1cccu };
+                    uint32_t cv[16];
+                    for (uint32_t i = 0; i < 16u; i++) {
+                        wr32(kPmuBase + 0x1c0u, (1u << 25) | (ca[i] & 0xffffu));
+                        cv[i] = rd32(kPmuBase + 0x1c4u);
+                    }
+                    char cb[256];
+                    uint32_t cpos = (uint32_t)snprintf(cb, sizeof cb,
+                        "1abc=%08x 1ad0=%08x 1ad4=%08x 1ad8=%08x 1adc=%08x 1ae0=%08x 1ae4=%08x 1ae8=%08x |",
+                        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]);
+                    for (uint32_t i = 8u; i < 16u; i++)
+                        cpos += (uint32_t)snprintf(cb + cpos, sizeof cb - cpos, " %08x", cv[i]);
+                    setProperty("PS-pmu580-ctx", cb);
+                }
+                {
+                    // 0.46.20: il puntatore in D[0x1abc] valeva 0x35f8 (0.46.19): 16 parole da li'
+                    uint32_t xv[16];
+                    for (uint32_t i = 0; i < 16u; i++) {
+                        wr32(kPmuBase + 0x1c0u, (1u << 25) | ((0x35f8u + i * 4u) & 0xffffu));
+                        xv[i] = rd32(kPmuBase + 0x1c4u);
+                    }
+                    char xb[256];
+                    uint32_t xpos = (uint32_t)snprintf(xb, sizeof xb, "d35f8:");
+                    for (uint32_t i = 0; i < 16u; i++)
+                        xpos += (uint32_t)snprintf(xb + xpos, sizeof xb - xpos, " %08x", xv[i]);
+                    setProperty("PS-pmu580-ctx2", xb);
+                }
+                {
+                    // 0.46.29: segue D[0x1abc] (in 0.46.28 = 0x2bb4): contesto salvato dal trap,
+                    // poi lo stack interrotto (in cima il $pc del trap) e la catena dei ritorni.
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | 0x1abcu);
+                    const uint32_t cptr = rd32(kPmuBase + 0x1c4u);
+                    uint32_t pv[8] = {};
+                    uint32_t ssp = 0;
+                    if (cptr >= 0x100u && cptr < 0xff00u) {
+                        wr32(kPmuBase + 0x1c0u, (1u << 25) | (cptr & 0xfffcu));
+                        for (uint32_t i = 0; i < 8u; i++) pv[i] = rd32(kPmuBase + 0x1c4u);
+                        ssp = pv[0];
+                    }
+                    char pb2[256];
+                    uint32_t pp2 = (uint32_t)snprintf(pb2, sizeof pb2, "ptr=%04x", cptr);
+                    for (uint32_t i = 0; i < 8u; i++) pp2 += (uint32_t)snprintf(pb2 + pp2, sizeof pb2 - pp2, " %08x", pv[i]);
+                    setProperty("PS-pmu580-ctxptr", pb2);
+                    char ib3[320];
+                    uint32_t ip3 = (uint32_t)snprintf(ib3, sizeof ib3, "sp=%04x:", ssp);
+                    if (ssp >= 0x100u && ssp <= 0xfe00u) {
+                        wr32(kPmuBase + 0x1c0u, (1u << 25) | (ssp & 0xfffcu));
+                        for (uint32_t i = 0; i < 24u; i++) ip3 += (uint32_t)snprintf(ib3 + ip3, sizeof ib3 - ip3, " %08x", rd32(kPmuBase + 0x1c4u));
+                    }
+                    setProperty("PS-pmu580-stk-irq", ib3);
+                    // 0.46.29: struct corrente D[0x1c34] (=0xf90) e tabella handler (0x1ad0 count, 0x1ad4 entry x0x14)
+                    char fb[256];
+                    uint32_t fp = (uint32_t)snprintf(fb, sizeof fb, "s0f90:");
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | 0x0f90u);
+                    for (uint32_t i = 0; i < 16u; i++) fp += (uint32_t)snprintf(fb + fp, sizeof fb - fp, " %08x", rd32(kPmuBase + 0x1c4u));
+                    setProperty("PS-pmu580-struct-f90", fb);
+                    char hb[320];
+                    uint32_t hp = (uint32_t)snprintf(hb, sizeof hb, "htab:");
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | 0x1ad0u);
+                    for (uint32_t i = 0; i < 21u; i++) hp += (uint32_t)snprintf(hb + hp, sizeof hb - hp, " %08x", rd32(kPmuBase + 0x1c4u));
+                    setProperty("PS-pmu580-htab", hb);
+                    // 0.46.29: VTLB delle pagine 0x5f..0x62 (il $pc del trap e' 0x5f58)
+                    char vh3[160];
+                    uint32_t vv3[4];
+                    for (uint32_t i = 0; i < 4u; i++) {
+                        wr32(kPmuBase + 0x140u, (3u << 24) | ((0x5fu + i) << 8));
+                        vv3[i] = rd32(kPmuBase + 0x144u);
+                    }
+                    snprintf(vh3, sizeof vh3, "v5f=%08x v60=%08x v61=%08x v62=%08x", vv3[0], vv3[1], vv3[2], vv3[3]);
+                    setProperty("PS-pmu580-vtlb-hi3", vh3);
+                    // 0.46.30: bitmap classi D[0x1c44..0x1c50], bump D[0x1224], VTLB 0x63..0x66
+                    {
+                        uint32_t bmv[4];
+                        for (uint32_t i = 0; i < 4u; i++) {
+                            wr32(kPmuBase + 0x1c0u, (1u << 25) | ((0x1c44u + i * 4u) & 0xffffu));
+                            bmv[i] = rd32(kPmuBase + 0x1c4u);
+                        }
+                        wr32(kPmuBase + 0x1c0u, (1u << 25) | 0x1224u);
+                        const uint32_t bumpv = rd32(kPmuBase + 0x1c4u);
+                        char bm2[200];
+                        snprintf(bm2, sizeof bm2, "bmp=%08x %08x %08x %08x bump=%08x", bmv[0], bmv[1], bmv[2], bmv[3], bumpv);
+                        setProperty("PS-pmu580-bmpost", bm2);
+                        char vh4[160];
+                        uint32_t vv4[4];
+                        for (uint32_t i = 0; i < 4u; i++) {
+                            wr32(kPmuBase + 0x140u, (3u << 24) | ((0x63u + i) << 8));
+                            vv4[i] = rd32(kPmuBase + 0x144u);
+                        }
+                        snprintf(vh4, sizeof vh4, "v63=%08x v64=%08x v65=%08x v66=%08x", vv4[0], vv4[1], vv4[2], vv4[3]);
+                        setProperty("PS-pmu580-vtlb-hi4", vh4);
+                    }
+                    // 0.46.31: bitmap completo (8 word), stato handler trap, dati 0x22ac
+                    {
+                        uint32_t bm8[8];
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            wr32(kPmuBase + 0x1c0u, (1u << 25) | ((0x1c44u + i * 4u) & 0xffffu));
+                            bm8[i] = rd32(kPmuBase + 0x1c4u);
+                        }
+                        char bb8[256];
+                        uint32_t bp8 = (uint32_t)snprintf(bb8, sizeof bb8, "bm:");
+                        for (uint32_t i = 0; i < 8u; i++) bp8 += (uint32_t)snprintf(bb8 + bp8, sizeof bb8 - bp8, " %08x", bm8[i]);
+                        setProperty("PS-pmu580-bm8", bb8);
+                        const uint32_t ad3[8] = { 0x1b24u, 0x1ad0u, 0x1accu, 0x1b88u, 0x1ac0u, 0x1ac4u, 0x22acu, 0x22b0u };
+                        uint32_t av3[8];
+                        for (uint32_t i = 0; i < 8u; i++) {
+                            wr32(kPmuBase + 0x1c0u, (1u << 25) | (ad3[i] & 0xffffu));
+                            av3[i] = rd32(kPmuBase + 0x1c4u);
+                        }
+                        char ab3[256];
+                        snprintf(ab3, sizeof ab3, "1b24=%08x 1ad0=%08x 1acc=%08x 1b88=%08x 1ac0=%08x 1ac4=%08x 22ac=%08x 22b0=%08x",
+                                 av3[0], av3[1], av3[2], av3[3], av3[4], av3[5], av3[6], av3[7]);
+                        setProperty("PS-pmu580-st31", ab3);
+                    }
+                }
+                {
+                    // 0.46.21: registri interrupt / timer / breakpoint del falcon (per capire il cause 0x10)
+                    const uint32_t ra[16] = { 0x08u, 0x0cu, 0x10u, 0x14u, 0x18u, 0x1cu, 0x20u, 0x24u,
+                                              0x28u, 0x38u, 0x98u, 0x9cu, 0xb0u, 0xb4u, 0xb8u, 0xa4u };
+                    char ib2[256];
+                    uint32_t ip2 = (uint32_t)snprintf(ib2, sizeof ib2, "r:");
+                    for (uint32_t i = 0; i < 16u; i++) {
+                        const uint32_t v = rd32(kPmuBase + ra[i]);
+                        ip2 += (uint32_t)snprintf(ib2 + ip2, sizeof ib2 - ip2, " %02x=%08x", ra[i], v);
+                    }
+                    setProperty("PS-pmu580-irqregs", ib2);
+                }
+                uint32_t sv[16];
+                for (uint32_t i = 0; i < 16u; i++) {
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | ((0x6088u + i * 4u) & 0xffffu));
+                    sv[i] = rd32(kPmuBase + 0x1c4u);
+                }
+                char sb[256];
+                uint32_t spos = (uint32_t)snprintf(sb, sizeof sb, "stk6088:");
+                for (uint32_t i = 0; i < 16u; i++)
+                    spos += (uint32_t)snprintf(sb + spos, sizeof sb - spos, " %08x", sv[i]);
+                setProperty("PS-pmu580-stk", sb);
+            }
+            {
+                // 0.46.14: risolve la contraddizione vtlb/pagina: PTLB per phys 0x39..0x5a, VTLB per virt 0x39..0x5a,
+                // e prima parola della pagina fisica (CODE window) per phys 0x39..0x5a + globals/stato slot
+                char p1[256], p2[256];
+                uint32_t pos1 = (uint32_t)snprintf(p1, sizeof p1, "ptlb:");
+                for (uint32_t pg = 0x39u; pg <= 0x47u; pg++) {
+                    wr32(kPmuBase + 0x140u, (2u << 24) | pg);
+                    const uint32_t r = rd32(kPmuBase + 0x144u);
+                    pos1 += (uint32_t)snprintf(p1 + pos1, sizeof p1 - pos1, " %02x:%04x/%u", pg, (r >> 8) & 0xffffu, (r >> 24) & 7u);
+                }
+                setProperty("PS-pmu580-ptlb1", p1);
+                uint32_t pos2 = (uint32_t)snprintf(p2, sizeof p2, "ptlb:");
+                for (uint32_t pg = 0x48u; pg <= 0x5au; pg++) {
+                    wr32(kPmuBase + 0x140u, (2u << 24) | pg);
+                    const uint32_t r = rd32(kPmuBase + 0x144u);
+                    pos2 += (uint32_t)snprintf(p2 + pos2, sizeof p2 - pos2, " %02x:%04x/%u", pg, (r >> 8) & 0xffffu, (r >> 24) & 7u);
+                }
+                setProperty("PS-pmu580-ptlb2", p2);
+                char v1[256], v2[256];
+                uint32_t q1 = (uint32_t)snprintf(v1, sizeof v1, "vtlb:");
+                for (uint32_t vp = 0x39u; vp <= 0x47u; vp++) {
+                    wr32(kPmuBase + 0x140u, (3u << 24) | (vp << 8));
+                    q1 += (uint32_t)snprintf(v1 + q1, sizeof v1 - q1, " %02x:%08x", vp, rd32(kPmuBase + 0x144u));
+                }
+                setProperty("PS-pmu580-vtlb1", v1);
+                uint32_t q2 = (uint32_t)snprintf(v2, sizeof v2, "vtlb:");
+                for (uint32_t vp = 0x48u; vp <= 0x5au; vp++) {
+                    wr32(kPmuBase + 0x140u, (3u << 24) | (vp << 8));
+                    q2 += (uint32_t)snprintf(v2 + q2, sizeof v2 - q2, " %02x:%08x", vp, rd32(kPmuBase + 0x144u));
+                }
+                setProperty("PS-pmu580-vtlb2", v2);
+                char w1[256], w2[256];
+                uint32_t r1 = (uint32_t)snprintf(w1, sizeof w1, "pgw0:");
+                for (uint32_t pg = 0x39u; pg <= 0x47u; pg++) {
+                    wr32(kPmuBase + 0x180u, (1u << 25) | (pg << 8));
+                    r1 += (uint32_t)snprintf(w1 + r1, sizeof w1 - r1, " %02x:%08x", pg, rd32(kPmuBase + 0x184u));
+                }
+                setProperty("PS-pmu580-pgw0a", w1);
+                uint32_t r2 = (uint32_t)snprintf(w2, sizeof w2, "pgw0:");
+                for (uint32_t pg = 0x48u; pg <= 0x5au; pg++) {
+                    wr32(kPmuBase + 0x180u, (1u << 25) | (pg << 8));
+                    r2 += (uint32_t)snprintf(w2 + r2, sizeof w2 - r2, " %02x:%08x", pg, rd32(kPmuBase + 0x184u));
+                }
+                setProperty("PS-pmu580-pgw0b", w2);
+                const uint32_t ga[12] = { 0x1c08u, 0x226cu, 0x1c3cu, 0x1c40u, 0x1c44u, 0x1c64u, 0x1c68u, 0x1c6cu, 0x1c70u, 0x1c74u, 0x1c78u, 0x1c7cu };
+                uint32_t gv[12];
+                for (uint32_t i = 0; i < 12u; i++) {
+                    wr32(kPmuBase + 0x1c0u, (1u << 25) | (ga[i] & 0xffffu));
+                    gv[i] = rd32(kPmuBase + 0x1c4u);
+                }
+                char gb[256];
+                snprintf(gb, sizeof gb, "d1c08=%08x d226c=%08x | st3c:%08x %08x %08x | st64:%08x %08x %08x %08x %08x %08x %08x",
+                         gv[0], gv[1], gv[2], gv[3], gv[4], gv[5], gv[6], gv[7], gv[8], gv[9], gv[10], gv[11]);
+                setProperty("PS-pmu580-glob", gb);
+            }
+            {
+                // 0.46.15: class2 (virt 0x5b..0x5d) e 0x5e: VTLB hit? + confronto automatico
+                // del contenuto delle pagine (CODE window) con il blob WPR (0x1100 + virt*0x100)
+                char vh[192];
+                uint32_t vv[4];
+                for (uint32_t i = 0; i < 4u; i++) {
+                    wr32(kPmuBase + 0x140u, (3u << 24) | ((0x5bu + i) << 8));
+                    vv[i] = rd32(kPmuBase + 0x144u);
+                }
+                snprintf(vh, sizeof vh, "v5b=%08x v5c=%08x v5d=%08x v5e=%08x", vv[0], vv[1], vv[2], vv[3]);
+                setProperty("PS-pmu580-vtlb-hi", vh);
+                {
+                    // 0.46.18: probe VTLB per virt 0x116, 0x124, 0x12d (classe 0x22 pre-caricata) e 0x311 (stub)
+                    const uint32_t vp2[4] = { 0x116u, 0x124u, 0x12du, 0x311u };
+                    uint32_t vv2[4];
+                    for (uint32_t i = 0; i < 4u; i++) {
+                        wr32(kPmuBase + 0x140u, (3u << 24) | (vp2[i] << 8));
+                        vv2[i] = rd32(kPmuBase + 0x144u);
+                    }
+                    char vh2[160];
+                    snprintf(vh2, sizeof vh2, "v116=%08x v124=%08x v12d=%08x v311=%08x", vv2[0], vv2[1], vv2[2], vv2[3]);
+                    setProperty("PS-pmu580-vtlb-hi2", vh2);
+                }
+                {
+                    // 0.46.19: VTLB delle 18 pagine della classe 0x62 (0x2ca..0x2db) caricate dal loader
+                    // (dove gira il pc del secondo trap 0x2d0d0) + flag usable/busy/secret
+                    char v3[256];
+                    uint32_t q3 = (uint32_t)snprintf(v3, sizeof v3, "c62:");
+                    for (uint32_t vp = 0x2cau; vp <= 0x2dbu; vp++) {
+                        wr32(kPmuBase + 0x140u, (3u << 24) | (vp << 8));
+                        q3 += (uint32_t)snprintf(v3 + q3, sizeof v3 - q3, " %02x:%08x", vp, rd32(kPmuBase + 0x144u));
+                    }
+                    setProperty("PS-pmu580-vtlb-c62", v3);
+                }
+                if (fWpr) {
+                    const uint8_t *w = (const uint8_t *)fWpr->getBytesNoCopy();
+                    const uint32_t wn = fWpr->getLength();
+                    uint32_t match = 0, nonzero = 0, mismatch = 0;
+                    char mm[256];
+                    uint32_t mp = (uint32_t)snprintf(mm, sizeof mm, "mm:");
+                    for (uint32_t pg = 0x39u; pg <= 0x5au; pg++) {
+                        wr32(kPmuBase + 0x140u, (2u << 24) | pg);
+                        const uint32_t pr = rd32(kPmuBase + 0x144u);
+                        const uint32_t vp = (pr >> 8) & 0xffffu;
+                        wr32(kPmuBase + 0x180u, (1u << 25) | (pg << 8));
+                        const uint32_t got = rd32(kPmuBase + 0x184u);
+                        const uint32_t off = 0x1100u + vp * 0x100u;
+                        const uint32_t exp = (off + 4u <= wn) ? le32(w, off) : 0u;
+                        if (got) nonzero++;
+                        if (got == exp) match++;
+                        else {
+                            mismatch++;
+                            if (mismatch <= 4u)
+                                mp += (uint32_t)snprintf(mm + mp, sizeof mm - mp, " p%02x/v%02x=%08x/%08x", pg, vp, got, exp);
+                        }
+                    }
+                    char m2[352];
+                    snprintf(m2, sizeof m2, "match=%u/34 nonzero=%u mismatch=%u |%s", match, nonzero, mismatch, mm);
+                    setProperty("PS-pmu580-pgwmatch", m2);
+                }
+            }
+            uint8_t vrb[16] = {};
+            pmu580VramReadBytes(0x7fec4400u, vrb, 16u);
+            const uint32_t *vw = (const uint32_t *)vrb;
+            char vb[160];
+            snprintf(vb, sizeof vb, "%08x %08x %08x %08x exp=%08x", vw[0], vw[1], vw[2], vw[3], 0x1e02708fu);
+            setProperty("PS-pmu580-vram-p44", vb);
+        }
+        {
+            // 0.46.10: verifica che il blob WPR in VRAM (0x7fe00000 = ombra scritta da acrTest) sia ancora
+            // intatto e che xcld possa leggerlo: confronto con fWpr + lettura regione WPR 0x7fec0000
+            if (fWpr) {
+                const uint8_t *w = (const uint8_t *)fWpr->getBytesNoCopy();
+                const uint32_t sWin = rd32(NV_PBUS_BAR0_WINDOW);
+                fPraminWin = 0xffffffffu;
+                const uint32_t a_0    = pmu580VramRd(0x7fe00000u);          // WPR[0]
+                const uint32_t a_1100 = pmu580VramRd(0x7fe01100u);          // WPR[0x1100] entry app
+                const uint32_t a_4a00 = pmu580VramRd(0x7fe01100u + 0x3900u); // WPR[0x4a00] pagina virt 0x39
+                const uint32_t a_5500 = pmu580VramRd(0x7fe01100u + 0x4400u); // WPR[0x5500] pagina virt 0x44
+                const uint32_t b_0000 = pmu580VramRd(0x7fec0000u);
+                const uint32_t b_1100 = pmu580VramRd(0x7fec1100u);
+                const uint32_t b_4400 = pmu580VramRd(0x7fec4400u);
+                wr32(NV_PBUS_BAR0_WINDOW, sWin); (void)rd32(NV_PBUS_BAR0_WINDOW); fPraminWin = 0xffffffffu;
+                char vb[288];
+                snprintf(vb, sizeof vb,
+                         "ash0=%08x/%08x ash1100=%08x/%08x ash4a00=%08x/%08x ash5500=%08x/%08x | wpr0=%08x wpr1100=%08x wpr4400=%08x",
+                         a_0, le32(w, 0), a_1100, le32(w, 0x1100), a_4a00, le32(w, 0x4a00), a_5500, le32(w, 0x5500),
+                         b_0000, b_1100, b_4400);
+                setProperty("PS-pmu580-vram-diag", vb);
+            }
+        }
         put32("PS-pmu580-halt-exci", rd32(kPmuBase + 0x0d0u));
+        put32("PS-pmu580-uc-caps2", rd32(kPmuBase + 0x12cu));
+        put32("PS-pmu580-uc-caps", rd32(kPmuBase + 0x108u));
         char dbuf[224];
         const uint32_t tidx = rd32(kPmuBase + 0x148u);
         uint32_t tnr = (tidx >> 16) & 0xffu;
-        if (tnr > 16u) tnr = 16u;
-        char tbuf[224]; uint32_t tpos = (uint32_t)snprintf(tbuf, sizeof tbuf, "tidx=%08x:", tidx);
+        if (tnr > 32u) tnr = 32u;
+        char tbuf[224], tbuf2[224]; uint32_t tpos = (uint32_t)snprintf(tbuf, sizeof tbuf, "tidx=%08x:", tidx);
+        uint32_t tpos2 = (uint32_t)snprintf(tbuf2, sizeof tbuf2, "t2:");
         uint32_t tpcLast = 0;
         for (uint32_t ti = 0; ti < tnr; ti++) {
             wr32(kPmuBase + 0x148u, ti);
             const uint32_t tpc = rd32(kPmuBase + 0x14cu);
             if (ti == 0) tpcLast = tpc;
-            tpos += (uint32_t)snprintf(tbuf + tpos, sizeof tbuf - tpos, " %05x", tpc);
+            if (ti < 16u) tpos += (uint32_t)snprintf(tbuf + tpos, sizeof tbuf - tpos, " %05x", tpc);
+            else tpos2 += (uint32_t)snprintf(tbuf2 + tpos2, sizeof tbuf2 - tpos2, " %05x", tpc);
         }
         setProperty("PS-pmu580-tracepc", tbuf);
+        if (tnr > 16u) setProperty("PS-pmu580-tracepc2", tbuf2);
         snprintf(dbuf, sizeof dbuf, "bar0err=%08x exterr=%08x@%08x ctx=%08x cur=%08x nxt=%08x dmactl=%08x bootvec=%08x irq=%08x tc0=%08x tc1=%08x tpc=%05x(%u)",
                  rd32(kPmuBase + 0x7b0u), rd32(kPmuBase + 0x16cu), rd32(kPmuBase + 0x168u),
                  rd32(kPmuBase + 0x0dcu), rd32(kPmuBase + 0x050u), rd32(kPmuBase + 0x054u),
@@ -6764,6 +7753,16 @@ IOReturn PascalGPU::pmu580Boot(uint64_t out[4], bool skipSec2) {
                  rd32(NV_PFIFO_MMU_FAULT_ID), rd32(0x009400u), rd32(kPmuBase + 0x080u), rd32(kPmuBase + 0x084u),
                  ssHdr0, ssMsg0, ar[7], ar[8], ar[9], ar[10], ar[11]);
         setProperty("PS-pmu580-halt-diag3", dbuf3);
+        {
+            // 0.46.4: dopo lo start, il bootloader ha caricato l'app in IMEM[0] (codice) / DMEM[0]?
+            wr32(kPmuBase + 0x180u, (1u << 25) | 0u);
+            const uint32_t j0 = rd32(kPmuBase + 0x184u), j1 = rd32(kPmuBase + 0x184u);
+            wr32(kPmuBase + 0x1c0u, (1u << 25) | 0u);
+            const uint32_t k0 = rd32(kPmuBase + 0x1c4u), k1 = rd32(kPmuBase + 0x1c4u);
+            char jb[112];
+            snprintf(jb, sizeof jb, "imem0=[%08x %08x] dmem0=[%08x %08x]", j0, j1, k0, k1);
+            setProperty("PS-pmu580-post-diag", jb);
+        }
         setProperty("PS-pmu580-state", halted ? "boot-halted" : "boot-timeout");
         out[0] = 0; out[1] = halted ? 1 : 2; out[2] = rd32(kPmuBase + 0x040u); out[3] = irqStat;
         (void)pmu580RestorePreOs();
