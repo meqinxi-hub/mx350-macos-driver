@@ -50,6 +50,18 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
     - Integrates 4 correctness fixes: **#821** (unroll constant pointer byte-fill loops), **#823** (buffer memory-type mismatch classification), **#828** (multi-index local pointer selects), **#829** (pointer nullness across raw phis).
     - Verified live on MX350 (`10de:1c94`, macOS Tahoe 26.7.3) with **full transparency / Liquid Glass enabled**: **`59.5 FPS`** (`119` frames / `2.00 s`), `ram_wait = 16.44 ms/frame`, `ram_copy = 4.54 ms/frame`, **`0` dropped flips / `0` timeouts / `0` GPU faults**.
   - **Community Hardware Support**: Merged PR #10 (`@tfytdyit`) adding **GTX 1050 3GB Max-Q (`10de:1c91`)** + `tools/pmu580/pascalgpuctl.c`.
+  - **Global Latency Evolution (Live MX350 1080p, macOS 26.7.3, `12,746` frames)**:
+
+    | Metric | Early v6.20 / v6.21 | v7.1 (Transparency OFF) | **v7.2.1 (Full Liquid Glass Transparency ON)** |
+    | --- | --- | --- | --- |
+    | GPU Render Wait (`ram_wait`, steady 3s) | `37.33 → 19.07 ms` | `12.44–18.31 ms` | **`12.82 ms/frame`** (12,746-frame avg `14.58 ms`) |
+    | CPU Scanout Copy (`ram_copy`, steady 3s) | `~6.0–6.5 ms` | `4.8–6.0 ms` | **`3.81 ms/frame`** (12,746-frame avg `3.99 ms`, **-20–33%**) |
+    | GGTT Hardware Flip (`ram_flip`) | `~10–15 µs` | `~10 µs` | **`8.35 µs`** (`0.008 ms`) |
+    | End-to-End Frame Pipeline (`wait + copy + flip`) | `~25–43 ms` | `~18.5–24 ms` | **`16.64 ms/frame`** (peak **`59.5 FPS`**, inside 60 Hz `16.67 ms` budget) |
+    | 100× Empty `MTLCommandBuffer` (`PR #843`) | `~6.0 ms` | `5.78–6.23 ms` | **`2.30–3.60 ms`** (**~2–2.6× faster**) |
+    | 4× Managed Buffer + `half4` Readback (`PR #842/#850`) | Zeroed readback bug | **FAIL** (`1024/1024` mismatches) | **PASS** (`0` mismatches, `4.92 ms`) |
+    | Stability / VRAM / Temp (`12,746` frames) | Occasional artifacts | `46 °C` / `491 MB` / 0 faults | **`49 °C` / `392 MB` / 0 drops / 0 timeouts / 0 faults** |
+
   - See [docs/v7.2.1-translator-ca-liquid-glass-speedup.md](docs/v7.2.1-translator-ca-liquid-glass-speedup.md) and Release [`v7.2.1`](https://github.com/meqinxi-hub/mx350-macos-driver/releases/tag/v7.2.1).
 
 - **V7.2 (`NVMTLDriver` + `libnvmtl_translate.dylib` + Vcore/Blackbox Hardening) — O(1) Hash-Indexed Memory, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades**
