@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.46.3</string>
+	<string>0.46.40</string>
 	<key>CFBundleVersion</key>
-	<string>0.46.3</string>
+	<string>0.46.40</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>PascalGPU</key>
@@ -32,6 +32,23 @@
 			<string>0x1c9410de</string>
 			<key>IOPCIPrimaryMatch</key>
 			<string>0x1c9410de</string>
+			<key>IOProbeScore</key>
+			<integer>2000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+		<key>PascalGPUGTX1050</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.mx350.pascalgpu</string>
+			<key>IOClass</key>
+			<string>PascalGPU</string>
+			<key>IONameMatch</key>
+			<string>pci10de,1c91</string>
+			<key>IOPCIMatch</key>
+			<string>0x1c9110de</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x1c9110de</string>
 			<key>IOProbeScore</key>
 			<integer>2000</integer>
 			<key>IOProviderClass</key>
