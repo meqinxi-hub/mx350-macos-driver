@@ -1,4 +1,4 @@
-# MX350 macOS Driver — v7.1 (Vcore Safety, -71% Kernel Wakeups, Quiet Governor & Deadlock Fixes)
+# MX350 macOS Driver — v7.2 (NVMTL O(1) Hash Index, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades)
 
 > **免责与版权声明 / Disclaimer & Trademark Notice**
 >
@@ -8,7 +8,7 @@
 
 Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107, `10de:1c94`, 2048 MiB GDDR5, 256 MiB BAR1)** paired with an **Intel Gen9 Comet Lake-U eDP + HDMI bridge** (`1920x1080 @ 59.95 Hz` + native `2560x1440 @ 60 Hz`) on **macOS 26.7.3 (`25G342`)**.
 
-本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.1`**，主线已合入 **`v7.1.3` VT-d BAR2 `withSubRange` / ZCULL `0x41bfd4` / ACR 自动回退 / Scoped IOSurface 修复**，用户态包沿用 **`v7.0`**；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
+本项目开源整理了在无独显直连（muxless Optimus）笔记本上驱动 **NVIDIA MX350 (Pascal GP107)** + **Intel Gen9 核显（NMIntelFB）** 的完整源码、补丁、配置与版本说明（最新稳定发行版 **`v7.2`**，集成 `NVMTLDriver` O(1) 哈希显存索引 / Managed Buffer 批量回读修复 / 空 CB 内联 / IOSurface 映射保护页校验 / Compute 屏障与 4 MB 首池、`libnvmtl_translate` 翻译器 5 项升级，以及 `v7.1.3` 主线内核与 Vcore 800mV 黑匣子安全加固；日用流畅稳定、零报错、零丢帧），欢迎社区开发者一起协作优化！
 
 ## Hardware & Environment / 测试环境
 
@@ -41,7 +41,7 @@ Open-source Hackintosh graphics driver for **NVIDIA GeForce MX350 (Pascal GP107,
 - **Maxwell（GTX 750 / 750 Ti / 950 / 960 / 970 / 980 / 980 Ti、GTX 950M–980M、MX110 / MX130）**：缺少 Pascal NAFLL / 580 PMU 架构，不兼容 `PascalGPU.kext`。
 - **Kepler / Fermi 及更早架构（GT 710 / GTX 600 / 700 等）**：不支持 Vulkan/NVK 与 Metal 3。
 
-## Latest Release (`v7.1` + `v7.1.3-test` Mainline Fixes) / 最新进展
+## Latest Release (`v7.2`) / 最新进展
 
 - **V7.2 (`NVMTLDriver` + `libnvmtl_translate.dylib` + Vcore/Blackbox Hardening) — O(1) Hash-Indexed Memory, Managed-Buffer Batch Sync, IOSurface Guard & Translator Upgrades**
   - **`NVMTLDriver.bundle` (`patches/nvmtl-v7.2-hashindex-batchsync-guard-barriers.patch`, Release `minos 15.0`)**:
